@@ -10195,6 +10195,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "virt_hv"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "build_rs_guest_arch",
+ "hvdef",
+ "inspect",
+ "libc",
+ "libhv",
+ "pal",
+ "parking_lot",
+ "signal-hook",
+ "thiserror 2.0.16",
+ "virt",
+ "virt_support_apic",
+ "virt_support_x86emu",
+ "vm_topology",
+ "vmcore",
+ "x86defs",
+ "x86emu",
+ "zerocopy",
+]
+
+[[package]]
 name = "virt_hvf"
 version = "0.0.0"
 dependencies = [

@@ -69,8 +69,8 @@ members = [
   # TDISP
   # Temporary: remove once a workspace member depends on this crate.
   "vm/devices/tdisp_lstoraccel",
-  # Temporary: remove once virt_hv depends on this crate.
-  "vm/libhv",
+  # Temporary: remove once openvmm depends on this crate.
+  "vmm_core/virt_hv",
 ]
 exclude = [
   "xsync",
@@ -468,6 +468,7 @@ vmcore = { path = "vm/vmcore" }
 hyperv_dump = { path = "vmm_core/hyperv_dump" }
 state_unit = { path = "vmm_core/state_unit" }
 virt = { path = "vmm_core/virt" }
+virt_hv = { path = "vmm_core/virt_hv" }
 virt_hvf = { path = "vmm_core/virt_hvf" }
 virt_kvm = { path = "vmm_core/virt_kvm" }
 virt_mshv = { path = "vmm_core/virt_mshv" }
