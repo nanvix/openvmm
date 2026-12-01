@@ -54,6 +54,18 @@ impl ResourceId<HypervisorKind> for MshvHandle {
     const ID: &'static str = "mshv";
 }
 
+/// Handle for the hv hypervisor backend.
+#[derive(MeshPayload)]
+pub struct HvHandle {
+    /// An open `/dev/hv` file descriptor, open with read and write
+    /// permissions.
+    pub hv: std::fs::File,
+}
+
+impl ResourceId<HypervisorKind> for HvHandle {
+    const ID: &'static str = "hv";
+}
+
 /// Handle for the WHP hypervisor backend.
 #[derive(MeshPayload)]
 pub struct WhpHandle {

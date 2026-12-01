@@ -29,6 +29,7 @@ tpm = [
   "dep:ms-tpm-20-ref",
   "dep:ms-tcg-tpm-sys",
 ]
+virt_hv = ["openvmm_resources/virt_hv", "openvmm_hypervisors/virt_hv"]
 virt_hvf = ["openvmm_resources/virt_hvf", "openvmm_hypervisors/virt_hvf"]
 virt_kvm = ["openvmm_resources/virt_kvm", "openvmm_hypervisors/virt_kvm"]
 virt_mshv = ["openvmm_resources/virt_mshv", "openvmm_hypervisors/virt_mshv"]

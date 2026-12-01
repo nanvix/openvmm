@@ -13,6 +13,9 @@ gdb = ["openvmm_core/gdb", "dep:debug_worker"]
 # Enable building with TPM device support.
 tpm = ["dep:tpm_device"]
 
+# Enable building with hv (/dev/hv) support.
+virt_hv = ["dep:virt_hv"]
+
 # Enable building with /dev/mshv support.
 virt_mshv = ["dep:virt_mshv"]
 
@@ -122,6 +125,7 @@ virt_hvf = { workspace = true, optional = true }
 net_tap = { workspace = true, optional = true }
 vhost_user_frontend.workspace = true
 disk_blockdevice.workspace = true
+virt_hv = { workspace = true, optional = true }
 virt_kvm = { workspace = true, optional = true }
 virt_mshv = { workspace = true, optional = true }
 

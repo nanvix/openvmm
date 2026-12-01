@@ -7,6 +7,9 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
+# Enable building with hv (/dev/hv) support.
+virt_hv = ["dep:virt_hv"]
+
 # Enable building with /dev/mshv support.
 virt_mshv = ["dep:virt_mshv"]
 
@@ -26,6 +29,7 @@ hypervisor_resources.workspace = true
 vm_resource.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+virt_hv = { workspace = true, optional = true }
 virt_kvm = { workspace = true, optional = true }
 virt_mshv = { workspace = true, optional = true }
 

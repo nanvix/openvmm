@@ -69,8 +69,6 @@ members = [
   # TDISP
   # Temporary: remove once a workspace member depends on this crate.
   "vm/devices/tdisp_lstoraccel",
-  # Temporary: remove once openvmm depends on this crate.
-  "vmm_core/virt_hv",
 ]
 exclude = [
   "xsync",
