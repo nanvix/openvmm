@@ -4419,6 +4419,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "libhv"
+version = "0.0.0"
+dependencies = [
+ "thiserror 2.0.16",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"

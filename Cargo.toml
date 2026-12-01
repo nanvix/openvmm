@@ -69,6 +69,8 @@ members = [
   # TDISP
   # Temporary: remove once a workspace member depends on this crate.
   "vm/devices/tdisp_lstoraccel",
+  # Temporary: remove once virt_hv depends on this crate.
+  "vm/libhv",
 ]
 exclude = [
   "xsync",
@@ -435,6 +437,7 @@ hv1_structs = { path = "vm/hv1/hv1_structs" }
 hvdef = { path = "vm/hv1/hvdef" }
 vhd1_defs = { path = "vm/vhd1_defs" }
 kvm = { path = "vm/kvm" }
+libhv = { path = "vm/libhv" }
 loader = { path = "vm/loader" }
 igvmfilegen_config = { path = "vm/loader/igvmfilegen_config" }
 loader_defs = { path = "vm/loader/loader_defs" }

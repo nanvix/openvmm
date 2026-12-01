@@ -1,0 +1,13 @@
+# Copyright (c) 2026 Pedro Henrique Penna.
+# Licensed under the MIT License.
+
+[package]
+name = "libhv"
+edition.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true
