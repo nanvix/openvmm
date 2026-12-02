@@ -96,9 +96,16 @@ impl MicrovmLaunch {
     pub(crate) fn new(
         opt: &Options,
         vm_config: &Config,
-        resources: MicrovmResources,
+        mut resources: MicrovmResources,
         mut restore: MicrovmRestore,
     ) -> anyhow::Result<Self> {
+        if let Some(contract) = &restore.machine_contract {
+            resources.console_attachment = super::restore::restore_console_contract_attachment(
+                &contract.attachments,
+                resources.console_attachment.as_ref(),
+            )
+            .cloned();
+        }
         let effective_command_line = match &vm_config.load_mode {
             LoadMode::Linux {
                 cmdline,

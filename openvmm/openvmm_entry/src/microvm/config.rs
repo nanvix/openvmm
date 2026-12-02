@@ -182,21 +182,14 @@ impl<'a> MicrovmConfigBuilder<'a> {
                 "microVM boot and control consoles require distinct endpoints"
             );
         }
-        if let Some((_, _, attachment)) = &console
-            && let Some(snapshot_dir) = opt
-                .restore_snapshot
-                .as_deref()
-                .or(opt.microvm.snapshot_destination.as_deref())
+        for snapshot_dir in opt
+            .restore_snapshot
+            .iter()
+            .chain(opt.microvm.snapshot_destination.iter())
         {
-            validate_microvm_console_attachment_namespace(attachment, snapshot_dir)?;
-        }
-        if let Some((_, _, attachment)) = &control_console
-            && let Some(snapshot_dir) = opt
-                .restore_snapshot
-                .as_deref()
-                .or(opt.microvm.snapshot_destination.as_deref())
-        {
-            validate_microvm_console_attachment_namespace(attachment, snapshot_dir)?;
+            for (_, _, attachment) in console.iter().chain(control_console.iter()) {
+                validate_microvm_console_attachment_namespace(attachment, snapshot_dir)?;
+            }
         }
 
         let resources = MicrovmResources {

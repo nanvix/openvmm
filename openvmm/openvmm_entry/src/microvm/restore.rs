@@ -87,7 +87,7 @@ fn align_restore_console_listener_attachments(
 /// attachment, if the restore attached a listener to it, which discards guest
 /// output while no client is connected as the disconnected attachment does,
 /// and `expected`, the restore's own attachment, otherwise.
-fn restore_console_contract_attachment<'a>(
+pub(super) fn restore_console_contract_attachment<'a>(
     saved: &'a [SnapshotAttachment],
     expected: Option<&'a SnapshotAttachment>,
 ) -> Option<&'a SnapshotAttachment> {

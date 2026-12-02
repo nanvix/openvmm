@@ -25,7 +25,7 @@ pub(crate) use console::MICROVM_CONTROL_CONSOLE_ATTACHMENT_KIND;
 #[cfg(any(feature = "ttrpc", feature = "grpc"))]
 pub(crate) use console::MICROVM_CONTROL_CONSOLE_STABLE_ID;
 pub(crate) use console::MicrovmConsoleSocketCleanup;
-#[cfg(all(test, any(feature = "ttrpc", feature = "grpc")))]
+#[cfg(test)]
 pub(crate) use console::microvm_console_attachment_from_snapshot;
 #[cfg(all(test, any(feature = "ttrpc", feature = "grpc")))]
 pub(crate) use console::microvm_console_disconnect_policy;
@@ -91,7 +91,8 @@ pub(crate) struct MicrovmResources {
     pub(crate) snapshot_requests: Option<mesh::Receiver<MicrovmSnapshotBoundaryRequest>>,
     /// Snapshot sources of the fixed-role sandbox blocks, in role order.
     pub(crate) sandbox_block_sources: Vec<MicrovmSandboxBlockSource>,
-    /// Snapshot identity of the boot virtio-console endpoint.
+    /// Boot virtio-console contract identity, retaining a saved disconnected
+    /// attachment when a restore substitutes a discarding listener.
     pub(crate) console_attachment: Option<SnapshotAttachment>,
     /// Removes the boot console Unix socket on teardown.
     pub(crate) console_socket_cleanup: Option<MicrovmConsoleSocketCleanup>,

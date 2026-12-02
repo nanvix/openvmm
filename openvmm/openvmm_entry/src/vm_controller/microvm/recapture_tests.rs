@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::cli_args::DiskCliKind;
+use crate::cli_args::SerialConfigCli;
 use crate::cli_args::microvm::SnapshotTierCli;
 use crate::microvm::MicrovmLaunch;
 use crate::microvm::RecaptureFixture;
@@ -40,8 +41,28 @@ fn restored_controller(fixture: &RecaptureFixture) -> MicrovmController {
 fn restored_controller_at(fixture: &RecaptureFixture, destination: &Path) -> MicrovmController {
     let mut opt = fixture.options();
     opt.microvm.snapshot_destination = Some(destination.to_owned());
+    restored_controller_with_options(fixture, opt)
+}
+
+fn restored_controller_with_options(
+    fixture: &RecaptureFixture,
+    mut opt: crate::Options,
+) -> MicrovmController {
     let restore = crate::microvm::prepare_restore(&mut opt, Some(&fixture.opened())).unwrap();
+    crate::microvm::MicrovmConfigBuilder::new(&opt, &restore).unwrap();
     let saved = fixture.manifest.machine_contract.as_ref().unwrap();
+    let console_attachment = saved
+        .attachments
+        .iter()
+        .find(|attachment| attachment.stable_id == crate::microvm::MICROVM_CONSOLE_STABLE_ID)
+        .map(|attachment| {
+            crate::microvm::microvm_console_attachment_from_snapshot(
+                attachment,
+                opt.virtio_console.as_ref(),
+            )
+            .unwrap()
+            .2
+        });
     let mut sources = Vec::new();
     for block in &saved.microvm_sandbox_blocks {
         let role = if block.role == "scratch" {
@@ -88,6 +109,7 @@ fn restored_controller_at(fixture: &RecaptureFixture, destination: &Path) -> Mic
         &config,
         MicrovmResources {
             sandbox_block_sources: sources,
+            console_attachment,
             ..Default::default()
         },
         restore,
@@ -283,6 +305,86 @@ fn assert_no_capture_temporaries(fixture: &RecaptureFixture) {
         assert!(!name.starts_with(".openvmm-microvm-memory-"), "{name}");
         assert!(!name.contains(".staging-"), "{name}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn recapture_keeps_a_substituted_consoles_saved_attachment() {
+    block_on(async {
+        let fixture = RecaptureFixture::with_disconnected_console();
+        let mut opt = fixture.options();
+        opt.virtio_console = Some(SerialConfigCli::Pipe(
+            fixture.directory.path().join("console.sock"),
+        ));
+        let mut microvm = restored_controller_with_options(&fixture, opt);
+        let response = next_capture(&fixture);
+        let (action, _) = capture(
+            &mut microvm,
+            fixture.manifest.memory_size_bytes,
+            response,
+            CaptureFault::None,
+        )
+        .await;
+        assert!(matches!(
+            action,
+            GuestSnapshotAction::Terminate { exit_code: 0 }
+        ));
+        let destination = microvm.snapshot_destination.as_ref().unwrap();
+        let opened = OpenedSnapshot::open(destination).unwrap();
+        let saved = &fixture
+            .manifest
+            .machine_contract
+            .as_ref()
+            .unwrap()
+            .attachments;
+        assert_eq!(
+            &opened
+                .manifest()
+                .machine_contract
+                .as_ref()
+                .unwrap()
+                .attachments,
+            saved
+        );
+        let mut opt = fixture.options();
+        opt.restore_snapshot = Some(destination.clone());
+        opt.microvm.snapshot_destination = None;
+        let restore = crate::microvm::prepare_restore(&mut opt, Some(&opened)).unwrap();
+        crate::microvm::MicrovmConfigBuilder::new(&opt, &restore).unwrap();
+        opt.virtio_console = Some(SerialConfigCli::Pipe(
+            fixture.directory.path().join("another.sock"),
+        ));
+        crate::microvm::MicrovmConfigBuilder::new(&opt, &restore).unwrap();
+        assert_no_capture_temporaries(&fixture);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn recapture_listener_must_be_beside_both_snapshot_directories() {
+    let fixture = RecaptureFixture::with_disconnected_console();
+    let mut opt = fixture.options();
+    opt.virtio_console = Some(SerialConfigCli::Pipe(
+        fixture.directory.path().join("console.sock"),
+    ));
+    let restore = crate::microvm::prepare_restore(&mut opt, Some(&fixture.opened())).unwrap();
+    crate::microvm::MicrovmConfigBuilder::new(&opt, &restore).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    opt.microvm.snapshot_destination = Some(elsewhere.path().join("B"));
+    let error = crate::microvm::MicrovmConfigBuilder::new(&opt, &restore)
+        .err()
+        .expect("destination outside the listener namespace must be refused");
+    assert!(
+        error
+            .to_string()
+            .contains("console socket must be inside the snapshot parent namespace")
+    );
+    assert!(!opt.microvm.snapshot_destination.as_ref().unwrap().exists());
+    std::mem::swap(
+        &mut opt.restore_snapshot,
+        &mut opt.microvm.snapshot_destination,
+    );
+    assert!(crate::microvm::MicrovmConfigBuilder::new(&opt, &restore).is_err());
 }
 
 #[test]

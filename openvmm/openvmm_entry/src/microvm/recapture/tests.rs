@@ -38,6 +38,32 @@ impl RecaptureFixture {
         capacity: Option<u64>,
         filesystem: Option<microvm::MicrovmFilesystemSource<'_>>,
     ) -> Self {
+        Self::with_attachments(tier, ram_upper, capacity, filesystem, None)
+    }
+
+    pub(crate) fn with_disconnected_console() -> Self {
+        let opt = Options::try_parse_from([
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--virtio-console",
+            "none",
+        ])
+        .unwrap();
+        let (_, _, attachment) = super::super::console::microvm_console_attachment_from_cli(
+            opt.virtio_console.as_ref().unwrap(),
+        )
+        .unwrap();
+        Self::with_attachments(None, false, None, None, Some(attachment))
+    }
+
+    fn with_attachments(
+        tier: Option<SnapshotTierCli>,
+        ram_upper: bool,
+        capacity: Option<u64>,
+        filesystem: Option<microvm::MicrovmFilesystemSource<'_>>,
+        console: Option<microvm::SnapshotAttachment>,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("A");
         let mut command_line = format!(
@@ -69,6 +95,15 @@ impl RecaptureFixture {
             "virtiofs-{}",
             MICROVM_FILESYSTEM_SLOTS[0].mmio_base
         ));
+        if console.is_some() {
+            use openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_IRQ;
+            use openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_MMIO_BASE;
+            use openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN;
+            command_line.push_str(&format!(
+                " console=hvc1 virtio_mmio.device={MICROVM_VIRTIO_MMIO_LEN:#x}@{MICROVM_VIRTIO_CONSOLE_MMIO_BASE:#x}:{MICROVM_VIRTIO_CONSOLE_IRQ}"
+            ));
+            state_units.push(format!("virtio-console-{MICROVM_VIRTIO_CONSOLE_MMIO_BASE}"));
+        }
         let mut blocks = Vec::new();
         if let Some(tier) = tier {
             command_line.push_str(&format!(" nvx_snapshot_tier={}", tier.manifest_name()));
@@ -128,7 +163,7 @@ impl RecaptureFixture {
             command_line,
             None,
             filesystem,
-            None,
+            console,
             None,
             blocks,
             1,
