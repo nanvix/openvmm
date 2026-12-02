@@ -98,10 +98,10 @@ impl MicrovmReportPlan {
             matches!(backend, "auto" | "kvm" | "mshv" | "whp"),
             "microVM report backend category is unsupported"
         );
-        let operation = if opt.restore_snapshot.is_some() {
-            "restore"
-        } else if opt.microvm.snapshot_destination.is_some() {
+        let operation = if opt.microvm.snapshot_destination.is_some() {
             "capture"
+        } else if opt.restore_snapshot.is_some() {
+            "restore"
         } else if opt.microvm.microvm_lifecycle == Some(MicrovmLifecycleCli::Managed) {
             "managed"
         } else {
@@ -318,6 +318,7 @@ mod tests {
     use super::*;
     use crate::vm_controller::MicrovmTeardownError;
     use crate::vm_controller::MicrovmTeardownStatus;
+    use clap::Parser;
     use serde_json::Value;
     use test_with_tracing::test;
 
@@ -398,6 +399,29 @@ mod tests {
                 !encoded.contains(forbidden),
                 "report exposed forbidden field category {forbidden:?}"
             );
+        }
+    }
+
+    #[test]
+    fn recapture_reports_the_capture_operation() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut opt = Options::try_parse_from(["openvmm", "--machine", "microvm"]).unwrap();
+        opt.restore_snapshot = Some(directory.path().join("A"));
+        opt.microvm.snapshot_destination = Some(directory.path().join("B"));
+        for (result, category) in [
+            (Ok(0), "success"),
+            (Err(anyhow::anyhow!("capture failed")), "vmm-failure"),
+        ] {
+            let path = directory.path().join(format!("{category}.json"));
+            opt.microvm.microvm_report = Some(path.clone());
+            MicrovmReportPlan::from_options(&opt)
+                .unwrap()
+                .unwrap()
+                .write(&result)
+                .unwrap();
+            let report = read_report(&path);
+            assert_eq!(report["outcome"]["operation"], "capture");
+            assert_eq!(report["outcome"]["category"], category);
         }
     }
 
