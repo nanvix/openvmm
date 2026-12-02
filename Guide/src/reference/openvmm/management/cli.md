@@ -94,16 +94,23 @@ describes the source definitions.
   `microvm` uses one socket and one die,
   with one core per vCPU, no SMT, xAPIC mode, and contiguous APIC IDs from 0.
   Guest-requested snapshot capture and new-process restore are available for
-  blockless and fixed-block machines on Linux/KVM, Linux/MSHV, and Windows/WHP,
-  except for the RAM-backed overlay layout.
+  blockless and fixed-block machines on Linux/KVM, Linux/MSHV, and Windows/WHP.
 
   A non-empty `--microvm-sandbox-block` topology must end with the writable
   `scratch` block unless the command line carries exactly one
   `nvx_overlay_upper=ramfs` token. That RAM-backed overlay layout, for a guest
   that keeps its overlay upper in RAM, requires exactly one read-only `distro`
-  block and no other block, and it rejects `--snapshot-destination` and
-  `--restore-snapshot`. Any other `nvx_overlay_upper` token, including a bare
-  or repeated one, is rejected.
+  block and no other block. Any other `nvx_overlay_upper` token, including a
+  bare or repeated one, is rejected.
+
+  Capture with this layout requires `--snapshot-tier workload-start` or
+  `--snapshot-tier instance-checkpoint` and `--snapshot-generation-id`.
+  Platform and untiered captures remain refused, as does
+  `--snapshot-scratch-restore-mode`: there is no scratch device or `scratch.img`.
+  A restore takes its command line from the snapshot, attaches only the bound
+  `distro` at its exact length, and refuses a scratch block and
+  `--restore-absent-scratch`. See
+  [Snapshots](../../../user_guide/openvmm/snapshots.md).
 
   Snapshots record microVM ABI value 1 and boot layout value 1, and restore
   refuses a snapshot of any other value.
@@ -511,6 +518,8 @@ describes the source definitions.
   a process-private copy of `scratch.img`; passing another scratch is
   rejected. A fresh-scratch snapshot instead requires a writable scratch
   argument with matching geometry, or `--restore-absent-scratch`.
+  A RAM-upper workload snapshot attaches only the bound `distro` at its exact
+  length, with no scratch device.
 
   `--restore-memory <SIZE>` selects the total RAM for this launch. It requires
   an expansion-capable snapshot and a 128-MiB-aligned value from the exact
@@ -609,9 +618,9 @@ describes the source definitions.
   that is empty or longer than 1024 bytes.
 * `--restore-generation-id <32-HEX-DIGITS>`: State the immutable storage
   generation of this restore's sandbox blocks. A `workload-start` or
-  `instance-checkpoint` snapshot binds its read-only layers and paired scratch
-  to the generation that its capture recorded, and its restore requires the
-  same one: OpenVMM rejects a missing or different generation before it
+  `instance-checkpoint` snapshot binds its read-only layers and any paired
+  scratch to the generation that its capture recorded, and its restore requires
+  the same one: OpenVMM rejects a missing or different generation before it
   materializes scratch or starts a vCPU. A platform snapshot binds no block, so
   its restore checks no generation. OpenVMM rejects the option for a cold boot
   and for a snapshot without sandbox blocks.
@@ -652,7 +661,7 @@ describes the source definitions.
 * `--snapshot-generation-id <32-HEX-DIGITS>`: Supply the immutable storage
   generation of the capture's sandbox blocks. A `workload-start` or
   `instance-checkpoint` capture requires it and records it as the identity of
-  every read-only layer and of the paired scratch, instead of reading them; a
+  every read-only layer and of any paired scratch, instead of reading them; a
   restore must state it again with `--restore-generation-id`. A platform
   capture binds no block and records none. The storage owner must keep the
   generation bound to the exact immutable artifacts supplied at restore.
@@ -663,7 +672,8 @@ describes the source definitions.
   destination filesystem cannot reflink. Direct-claimed is valid only for
   single-use instance checkpoints: the restore attaches the snapshot's own
   `scratch.img` in place, without copying it or giving it another name, and
-  the guest writes it only after the restore's claim.
+  the guest writes it only after the restore's claim. RAM-upper captures have
+  no scratch and refuse this option.
 
 A committed snapshot contains `manifest.bin`, `state.bin`, `memory.bin`, and
 optionally the manifest-declared `scratch.img`. Restore rejects unknown files,

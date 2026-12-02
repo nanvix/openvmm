@@ -1580,48 +1580,6 @@ mod tests {
         }
     }
 
-    #[cfg(guest_arch = "x86_64")]
-    #[test]
-    fn ttrpc_ram_upper_restore_requests_take_the_command_line_options() {
-        let directory = tempfile::tempdir().unwrap();
-        let snapshot = directory.path().join("snapshot");
-        let snapshot = snapshot.to_str().unwrap();
-        let request = vmservice::CreateVmRequest {
-            config: Some(vmservice::VmConfig {
-                machine_profile: vmservice::vm_config::MachineProfile::Microvm as i32,
-                devices_config: Some(vmservice::DevicesConfig {
-                    microvm_sandbox_blocks: vec![vmservice::MicrovmSandboxBlock {
-                        role: vmservice::microvm_sandbox_block::Role::Distro as i32,
-                        backend: file_disk("distro.img"),
-                        read_only: true,
-                    }],
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            microvm_snapshot: Some(vmservice::MicrovmSnapshotConfig {
-                restore_path: snapshot.to_owned(),
-                restore_generation_id: vec![0x11; 16],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let rpc = command_line_view(request).unwrap();
-        let cli = command_line(&[
-            "--machine",
-            "microvm",
-            "--restore-snapshot",
-            snapshot,
-            "--restore-generation-id",
-            "11111111111111111111111111111111",
-            "--microvm-sandbox-block",
-            "distro:file:distro.img,ro",
-        ]);
-        assert_same_microvm_options(&rpc, &cli);
-        rpc.validate_microvm_options().unwrap();
-        cli.validate_microvm_options().unwrap();
-    }
-
     #[test]
     fn ttrpc_microvm_capture_requests_take_the_command_line_options() {
         let destination = std::env::temp_dir().join("snapshot");

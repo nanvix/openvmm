@@ -43,7 +43,7 @@ workload-start snapshots are reusable clones; instance checkpoints are
 single-use resumes.
 
 A workload-start or instance-checkpoint capture binds its read-only layers and
-paired scratch to the storage generation that
+any paired scratch to the storage generation that
 `--snapshot-generation-id <32-HEX-DIGITS>` supplies, and each restore of the
 snapshot states that generation again with `--restore-generation-id`. OpenVMM
 never reads a block to identify it, and the generation does not authenticate

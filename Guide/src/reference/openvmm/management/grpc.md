@@ -394,8 +394,12 @@ restore flow over both transports:
   its kernel command line, `kernel_cmdline` included, may hold only the
   tokens that all its clones share, so it leaves the filesystem slot dormant;
   the `workload-start` and `instance-checkpoint` tiers bind the blocks to
-  `snapshot_generation_id` and publish the paired scratch, whose restore-time
-  materialization `snapshot_scratch_restore_mode` records.
+  `snapshot_generation_id`. A scratch upper publishes paired scratch, whose
+  restore-time materialization `snapshot_scratch_restore_mode` records.
+  A RAM upper instead carries exactly one `nvx_overlay_upper=ramfs` token in
+  `kernel_cmdline` and only one read-only, bound `distro` block, with no scratch
+  or scratch restore mode. See
+  [Snapshots](../../../user_guide/openvmm/snapshots.md).
 * `restore_path` selects manifest-authoritative restore. `config` may be
   absent, or may contain only the matching microVM profile, an optional exact
   processor-count assertion, a `cpu_profile` that the restore accepts (see
@@ -408,10 +412,13 @@ restore flow over both transports:
   the manifest; a saved client requires the matching path configuration. A
   restore attaches the read-only layers again, and a scratch device, or
   `restore_absent_scratch`, only for a platform snapshot, whose scratch is
-  fresh; the paired scratch of a later tier comes from the snapshot, and its
-  restore requires `restore_generation_id`. A networked restore repeats the
-  snapshot's network policy, which `restore_network_policy` replaces for the
-  NIC template of a platform snapshot or of a snapshot without a tier.
+  fresh. A scratch-upper workload snapshot supplies its paired scratch from
+  the snapshot. A RAM-upper restore attaches only the bound `distro` at its
+  exact length and refuses a scratch block and `restore_absent_scratch`.
+  Both workload tiers require `restore_generation_id`. A networked restore
+  repeats the snapshot's network policy, which `restore_network_policy`
+  replaces for the NIC template of a platform snapshot or of a snapshot
+  without a tier.
 * Every restore delivers the restore packet with fresh entropy, and every
   microVM process receives a fresh, non-serialized 16-byte generation ID
   through the fixed portb selector. On restore, the ID is the first 16 bytes

@@ -38,9 +38,8 @@ To run these examples using a pre-compiled copy of OpenVMM, swap `cargo run
 
 ### microVM sandbox block devices
 
-`--machine microvm` is the only microVM profile. It assigns one read-only
-`distro` layer and one writable scratch device to fixed virtio-mmio
-locations:
+`--machine microvm` is the only microVM profile. It reserves fixed virtio-mmio
+slots for one read-only `distro` layer and one writable scratch device:
 
 | Role | Access | MMIO address | IRQ |
 | --- | --- | ---: | ---: |
@@ -63,12 +62,14 @@ openvmm --machine microvm --kernel vmlinux --initrd initramfs.cpio.gz \
   --microvm-sandbox-block scratch:file:scratch.img
 ```
 
-Capture and restore support cached regular raw files. Capture records
-the role, access mode, exact geometry, and SHA-256 of the read-only `distro`
-layer. A normal snapshot request pairs the writable scratch as `scratch.img`;
-restore accepts the `distro` argument again and creates a private scratch copy
-from that artifact. A pre-mount request may select fresh-scratch policy instead,
-in which case restore requires a new writable scratch file of matching size.
+Capture and restore support cached regular raw files. Capture records each
+block's role, access mode and exact geometry. Workload tiers also record the
+caller-supplied storage generation, without reading blocks to identify them.
+When writable scratch is present, a paired request publishes it as
+`scratch.img`; restore accepts the `distro` argument again and by default
+creates a private scratch copy from that artifact. A platform pre-mount request
+may select fresh-scratch policy instead, in which case restore requires a new
+writable scratch file of matching geometry or `--restore-absent-scratch`.
 
 A guest that keeps its overlay upper in RAM can boot from one read-only image
 without scratch. Pass exactly one `nvx_overlay_upper=ramfs` token on the kernel
@@ -81,8 +82,14 @@ openvmm --machine microvm --kernel vmlinux --initrd initramfs.cpio.gz \
 ```
 
 OpenVMM rejects any other `nvx_overlay_upper` token, including a bare or
-repeated one, and any other block in this layout. The layout supports neither
-`--snapshot-destination` nor `--restore-snapshot`.
+repeated one, and any other block in this layout. Capture with this layout
+requires `--snapshot-tier workload-start` or
+`--snapshot-tier instance-checkpoint` and `--snapshot-generation-id`.
+Platform and untiered captures remain refused, as does
+`--snapshot-scratch-restore-mode`: there is no scratch device or `scratch.img`.
+A restore takes its command line from the snapshot, attaches only the bound
+`distro` at its exact length, and refuses a scratch block and
+`--restore-absent-scratch`. See [Snapshots](snapshots.md).
 
 ### microVM deterministic SMP
 
