@@ -27,6 +27,52 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// The only authoritative source of RAM for a guest-requested capture.
+pub(crate) enum CaptureMemory {
+    ColdSharedFile {
+        handle: std::fs::File,
+        automatic_file: Option<tempfile::NamedTempFile>,
+    },
+    RestoredWorkerMapping(super::RecapturePlan),
+}
+
+impl CaptureMemory {
+    pub(crate) fn source_directory(&self) -> Option<&Path> {
+        match self {
+            Self::ColdSharedFile { .. } => None,
+            Self::RestoredWorkerMapping(plan) => Some(&plan.source_directory),
+        }
+    }
+
+    pub(crate) fn validate(&self, memory_path: Option<&Path>, memory: u64) -> anyhow::Result<()> {
+        match self {
+            Self::ColdSharedFile {
+                handle,
+                automatic_file,
+            } => {
+                let path =
+                    memory_path.context("microVM snapshot capture requires file-backed RAM")?;
+                anyhow::ensure!(
+                    handle
+                        .metadata()
+                        .context("failed to inspect snapshot RAM handle")?
+                        .len()
+                        == memory,
+                    "snapshot RAM handle size does not match the VM"
+                );
+                if let Some(file) = automatic_file {
+                    anyhow::ensure!(
+                        file.path() == path,
+                        "automatic snapshot memory backing path changed unexpectedly"
+                    );
+                }
+            }
+            Self::RestoredWorkerMapping(_) => {}
+        }
+        Ok(())
+    }
+}
+
 /// MicroVM state derived from the VM configuration before the VM worker is
 /// launched.
 pub(crate) struct MicrovmLaunch {
@@ -40,8 +86,7 @@ pub(crate) struct MicrovmLaunch {
     memory_capacity: Option<u64>,
     snapshot_generation_id: Option<[u8; 16]>,
     snapshot_scratch_restore_mode: SnapshotScratchRestoreModeCli,
-    snapshot_memory_file: Option<tempfile::NamedTempFile>,
-    snapshot_memory_handle: Option<std::fs::File>,
+    capture_memory: Option<CaptureMemory>,
     restore: MicrovmRestore,
 }
 
@@ -52,7 +97,7 @@ impl MicrovmLaunch {
         opt: &Options,
         vm_config: &Config,
         resources: MicrovmResources,
-        restore: MicrovmRestore,
+        mut restore: MicrovmRestore,
     ) -> anyhow::Result<Self> {
         let effective_command_line = match &vm_config.load_mode {
             LoadMode::Linux {
@@ -91,6 +136,7 @@ impl MicrovmLaunch {
             )?;
         }
         let snapshot_memory_file = if let Some(destination) = &snapshot_destination
+            && opt.restore_snapshot.is_none()
             && opt.memory_backing_file().is_none()
         {
             let parent = destination
@@ -110,25 +156,26 @@ impl MicrovmLaunch {
         } else {
             None
         };
-        let snapshot_memory_handle = if snapshot_destination.is_some() {
-            if let Some(file) = &snapshot_memory_file {
-                Some(
-                    file.reopen()
-                        .context("failed to duplicate automatic snapshot RAM handle")?,
-                )
+        let snapshot_memory_handle =
+            if snapshot_destination.is_some() && opt.restore_snapshot.is_none() {
+                if let Some(file) = &snapshot_memory_file {
+                    Some(
+                        file.reopen()
+                            .context("failed to duplicate automatic snapshot RAM handle")?,
+                    )
+                } else {
+                    opt.memory_backing_file()
+                        .map(|path| {
+                            openvmm_helpers::shared_memory::open_memory_backing_file_handle(
+                                path,
+                                opt.memory_size(),
+                            )
+                        })
+                        .transpose()?
+                }
             } else {
-                opt.memory_backing_file()
-                    .map(|path| {
-                        openvmm_helpers::shared_memory::open_memory_backing_file_handle(
-                            path,
-                            opt.memory_size(),
-                        )
-                    })
-                    .transpose()?
-            }
-        } else {
-            None
-        };
+                None
+            };
 
         let (snapshot_tier, snapshot_generation_id, snapshot_scratch_restore_mode, memory_capacity) =
             if let Some(plan) = &restore.recapture {
@@ -150,6 +197,22 @@ impl MicrovmLaunch {
                     opt.microvm.memory_capacity.map(|capacity| capacity.0),
                 )
             };
+        let capture_memory = if snapshot_destination.is_none() {
+            None
+        } else if opt.restore_snapshot.is_some() {
+            Some(CaptureMemory::RestoredWorkerMapping(
+                restore
+                    .recapture
+                    .take()
+                    .context("restored capture requires a validated recapture plan")?,
+            ))
+        } else {
+            Some(CaptureMemory::ColdSharedFile {
+                handle: snapshot_memory_handle
+                    .context("microVM snapshot capture lost its exact RAM handle")?,
+                automatic_file: snapshot_memory_file,
+            })
+        };
         Ok(Self {
             active: opt.machine == MachineProfileCli::Microvm,
             effective_command_line,
@@ -161,8 +224,7 @@ impl MicrovmLaunch {
             memory_capacity,
             snapshot_generation_id,
             snapshot_scratch_restore_mode,
-            snapshot_memory_file,
-            snapshot_memory_handle,
+            capture_memory,
             restore,
         })
     }
@@ -170,7 +232,7 @@ impl MicrovmLaunch {
     /// Duplicates the exact RAM handle used for guest-requested snapshot
     /// capture, as the VM worker's shared guest RAM.
     pub(crate) fn capture_shared_memory(&self) -> anyhow::Result<Option<SharedMemoryFd>> {
-        let Some(file) = &self.snapshot_memory_handle else {
+        let Some(CaptureMemory::ColdSharedFile { handle: file, .. }) = &self.capture_memory else {
             return Ok(None);
         };
         let file = file
@@ -293,11 +355,18 @@ impl MicrovmLaunch {
     /// Returns the path of the file backing guest RAM, including the automatic
     /// snapshot RAM backing.
     pub(crate) fn memory_backing_file(&self, opt: &Options) -> Option<PathBuf> {
-        opt.memory_backing_file().cloned().or_else(|| {
-            self.snapshot_memory_file
-                .as_ref()
-                .map(|file| file.path().to_owned())
-        })
+        if opt.restore_snapshot.is_some() {
+            return None;
+        }
+        opt.memory_backing_file()
+            .cloned()
+            .or_else(|| match &self.capture_memory {
+                Some(CaptureMemory::ColdSharedFile {
+                    automatic_file: Some(file),
+                    ..
+                }) => Some(file.path().to_owned()),
+                _ => None,
+            })
     }
 
     /// Hands the microVM state over to the VM controller.
@@ -309,7 +378,7 @@ impl MicrovmLaunch {
     ) -> MicrovmController {
         MicrovmController {
             active: self.active,
-            snapshot_memory_handle: self.snapshot_memory_handle,
+            capture_memory: self.capture_memory,
             memory_capacity: self.memory_capacity,
             snapshot_requests,
             snapshot_destination: self.snapshot_destination,
@@ -321,9 +390,10 @@ impl MicrovmLaunch {
             resources: self.resources,
             network: self.network,
             filesystems: self.filesystems,
-            snapshot_memory_file: self.snapshot_memory_file,
-            recapture: self.restore.recapture,
             _private_scratch_dir: self.restore.private_scratch_dir,
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

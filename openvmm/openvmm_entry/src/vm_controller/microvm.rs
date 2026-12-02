@@ -5,6 +5,7 @@
 
 use super::VmController;
 use super::VmControllerEvent;
+use crate::microvm::CaptureMemory;
 use crate::microvm::MicrovmResources;
 use anyhow::Context;
 use chipset_resources::microvm::MicrovmSnapshotBoundary;
@@ -19,10 +20,8 @@ use std::path::PathBuf;
 pub(crate) struct MicrovmController {
     /// Whether the microVM machine profile is selected.
     pub(crate) active: bool,
-    /// Exact open handle of the file backing guest RAM for snapshot capture.
-    pub(crate) snapshot_memory_handle: Option<std::fs::File>,
-    /// Manifest-aware successor policy, absent on a cold capture.
-    pub(crate) recapture: Option<crate::microvm::RecapturePlan>,
+    /// Exact shared RAM file on cold boots, or the restoring worker's private mapping.
+    pub(crate) capture_memory: Option<CaptureMemory>,
     /// Immutable RAM capacity reserved in captured snapshots.
     pub(crate) memory_capacity: Option<u64>,
     /// Restore-acknowledgement or capture boundaries established by the VM worker.
@@ -48,8 +47,6 @@ pub(crate) struct MicrovmController {
     /// Guest-visible policies of the active microVM filesystems, in virtio-fs
     /// slot order.
     pub(crate) filesystems: Vec<openvmm_defs::microvm::MicrovmFilesystemConfig>,
-    /// Automatic RAM backing created for snapshot capture.
-    pub(crate) snapshot_memory_file: Option<tempfile::NamedTempFile>,
     /// Private copy of a paired scratch image, kept alive for the VM lifetime.
     pub(crate) _private_scratch_dir: Option<tempfile::TempDir>,
 }
@@ -265,35 +262,16 @@ impl SnapshotBoundaryController<'_> {
 
         let preflight = (|| -> anyhow::Result<()> {
             self.microvm.validate_snapshot_capture(scratch_policy)?;
+            let capture_memory = self
+                .microvm
+                .capture_memory
+                .as_ref()
+                .context("microVM snapshot capture lost its RAM provenance")?;
             crate::microvm::validate_snapshot_destination(
                 &destination,
-                self.microvm
-                    .recapture
-                    .as_ref()
-                    .map(|plan| plan.source_directory.as_path()),
+                capture_memory.source_directory(),
             )?;
-            let memory_path = self
-                .memory_backing_file
-                .context("microVM snapshot capture requires file-backed RAM")?;
-            let memory_file = self
-                .microvm
-                .snapshot_memory_handle
-                .as_ref()
-                .context("microVM snapshot capture lost its exact RAM handle")?;
-            anyhow::ensure!(
-                memory_file
-                    .metadata()
-                    .context("failed to inspect snapshot RAM handle")?
-                    .len()
-                    == self.memory,
-                "snapshot RAM handle size does not match the VM"
-            );
-            if let Some(file) = &self.microvm.snapshot_memory_file {
-                anyhow::ensure!(
-                    file.path() == memory_path,
-                    "automatic snapshot memory backing path changed unexpectedly"
-                );
-            }
+            capture_memory.validate(self.memory_backing_file, self.memory)?;
             Ok(())
         })();
         if let Err(error) = preflight {
@@ -446,11 +424,13 @@ impl SnapshotBoundaryController<'_> {
                 snapshot_id: guid::Guid::ZERO,
             };
             let saved_state_bytes = mesh::payload::encode(response.saved_state);
-            let memory_file = self
-                .microvm
-                .snapshot_memory_handle
-                .as_ref()
-                .context("microVM snapshot capture lost its exact RAM handle")?;
+            let Some(CaptureMemory::ColdSharedFile {
+                handle: memory_file,
+                automatic_file,
+            }) = self.microvm.capture_memory.as_ref()
+            else {
+                anyhow::bail!("restored microVM capture requires a worker memory export");
+            };
             let memory_handle_flush = openvmm_defs::profile::ProfileSpan::start();
             memory_file
                 .sync_all()
@@ -464,7 +444,7 @@ impl SnapshotBoundaryController<'_> {
                 },
             );
             let publication = openvmm_defs::profile::ProfileSpan::start();
-            let write_result = if self.microvm.snapshot_memory_file.is_some() {
+            let write_result = if automatic_file.is_some() {
                 openvmm_helpers::snapshot::publish::write_snapshot_from_owned_memory_and_scratch_files(
                     &destination,
                     &manifest,
@@ -641,7 +621,10 @@ mod tests {
             source_hypervisor: "kvm".to_owned(),
             effective_command_line: Some("init=/test".to_owned()),
             snapshot_destination: destination.map(std::path::Path::to_owned),
-            snapshot_memory_handle: Some(memory.reopen().unwrap()),
+            capture_memory: Some(CaptureMemory::ColdSharedFile {
+                handle: memory.reopen().unwrap(),
+                automatic_file: None,
+            }),
             resources: MicrovmResources {
                 output_drain: Some(drain),
                 ..Default::default()

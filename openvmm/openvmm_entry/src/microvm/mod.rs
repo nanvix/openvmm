@@ -30,8 +30,11 @@ pub(crate) use console::microvm_console_attachment_from_snapshot;
 #[cfg(all(test, any(feature = "ttrpc", feature = "grpc")))]
 pub(crate) use console::microvm_console_disconnect_policy;
 pub(crate) use filesystem::validate_microvm_filesystem_private_storage;
+pub(crate) use launch::CaptureMemory;
 pub(crate) use launch::MicrovmLaunch;
 pub(crate) use recapture::RecapturePlan;
+#[cfg(test)]
+pub(crate) use recapture::tests::RecaptureFixture;
 pub(crate) use recapture::validate_snapshot_destination;
 pub(crate) use restore::ExpectedRestoreContract;
 pub(crate) use restore::MicrovmRestore;
