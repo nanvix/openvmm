@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Pedro Henrique Penna.
+// Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
 //! Stub of hv's `libhv`, the safe API over hvdrv's `/dev/hv`.
