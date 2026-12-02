@@ -1654,6 +1654,56 @@ pub fn validate_microvm_machine_contract(
     Ok(())
 }
 
+/// Validates the distro-only block shape selected by the RAM-overlay token.
+///
+/// The caller must separately authorize the snapshot tier. Without the token,
+/// this returns `false` rather than inferring a RAM upper from missing scratch.
+pub fn is_ram_upper_snapshot(
+    command_line: &str,
+    blocks: &[SnapshotMicrovmSandboxBlock],
+) -> anyhow::Result<bool> {
+    if !openvmm_defs::microvm::ramfs_overlay_requested(command_line)? {
+        return Ok(false);
+    }
+    let [distro] = blocks else {
+        anyhow::bail!(
+            "RAM-upper workload snapshot requires exactly one read-only generation-bound distro block and no scratch"
+        );
+    };
+    anyhow::ensure!(
+        distro.role == "distro"
+            && distro.read_only
+            && distro.artifact.is_empty()
+            && distro.restore_mode.is_empty()
+            && distro.identity_kind == SNAPSHOT_BLOCK_IDENTITY_GENERATION
+            && distro.identity.len() == SNAPSHOT_GENERATION_ID_SIZE
+            && distro.identity.iter().any(|byte| *byte != 0),
+        "RAM-upper workload snapshot requires exactly one read-only generation-bound distro block and no scratch"
+    );
+    validate_sandbox_block_geometry(distro)?;
+    Ok(true)
+}
+
+fn validate_sandbox_block_geometry(block: &SnapshotMicrovmSandboxBlock) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        block.length != 0 && block.length.is_multiple_of(512),
+        "snapshot sandbox block '{}' has invalid geometry",
+        block.role
+    );
+    anyhow::ensure!(
+        block.logical_block_size >= 512
+            && block.logical_block_size.is_power_of_two()
+            && block.physical_block_size >= block.logical_block_size
+            && block.physical_block_size.is_power_of_two()
+            && block
+                .length
+                .is_multiple_of(u64::from(block.logical_block_size)),
+        "snapshot sandbox block '{}' has invalid block geometry",
+        block.role
+    );
+    Ok(())
+}
+
 pub(super) fn validate_machine_contract_shape(
     contract: &SnapshotMachineContract,
     memory_size: u64,
@@ -1912,9 +1962,13 @@ pub(super) fn validate_machine_contract_shape(
         "snapshot reserved microVM filesystem slot, policy, and attachment inventories disagree"
     );
 
+    let ram_upper = is_ram_upper_snapshot(
+        &contract.effective_command_line,
+        &contract.microvm_sandbox_blocks,
+    )?;
     if !contract.microvm_sandbox_blocks.is_empty() {
         anyhow::ensure!(
-            contract.microvm_sandbox_blocks.len() == 2,
+            ram_upper || contract.microvm_sandbox_blocks.len() == 2,
             "microVM snapshot must contain a distro layer and scratch"
         );
         let mut previous_role = None;
@@ -1934,20 +1988,7 @@ pub(super) fn validate_machine_contract_shape(
                 "snapshot sandbox block '{}' has an invalid access mode",
                 block.role
             );
-            anyhow::ensure!(
-                block.length != 0 && block.length % 512 == 0,
-                "snapshot sandbox block '{}' has invalid geometry",
-                block.role
-            );
-            anyhow::ensure!(
-                block.logical_block_size >= 512
-                    && block.logical_block_size.is_power_of_two()
-                    && block.physical_block_size >= block.logical_block_size
-                    && block.physical_block_size.is_power_of_two()
-                    && block.length % u64::from(block.logical_block_size) == 0,
-                "snapshot sandbox block '{}' has invalid block geometry",
-                block.role
-            );
+            validate_sandbox_block_geometry(block)?;
             if role == openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch {
                 anyhow::ensure!(
                     block.artifact.is_empty() || block.artifact == SCRATCH_FILE_NAME,
@@ -2022,7 +2063,8 @@ pub(super) fn validate_machine_contract_shape(
             }
         }
         anyhow::ensure!(
-            previous_role == Some(openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch),
+            ram_upper
+                || previous_role == Some(openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch),
             "microVM snapshot is missing its scratch role"
         );
         let mut generations = contract
@@ -2172,6 +2214,10 @@ pub(super) fn validate_snapshot_tier(manifest: &SnapshotManifest) -> anyhow::Res
         );
         return Ok(());
     };
+    let ram_upper = is_ram_upper_snapshot(
+        &contract.effective_command_line,
+        &contract.microvm_sandbox_blocks,
+    )?;
     if contract.microvm_sandbox_blocks.is_empty() {
         anyhow::ensure!(
             manifest.snapshot_tier.is_empty()
@@ -2193,7 +2239,7 @@ pub(super) fn validate_snapshot_tier(manifest: &SnapshotManifest) -> anyhow::Res
             (
                 manifest.snapshot_tier.as_str(),
                 manifest.restore_policy.as_str(),
-                paired_scratch,
+                paired_scratch || ram_upper,
             ),
             (SNAPSHOT_TIER_PLATFORM, SNAPSHOT_RESTORE_POLICY_CLONE, false)
                 | (
@@ -2441,6 +2487,17 @@ pub(super) fn paired_scratch_manifest(scratch: &[u8]) -> SnapshotManifest {
 }
 
 #[cfg(test)]
+pub(super) fn ram_upper_workload_manifest() -> SnapshotManifest {
+    let mut manifest = paired_scratch_manifest(&[0; 512]);
+    let contract = manifest.machine_contract.as_mut().unwrap();
+    contract.microvm_sandbox_blocks.truncate(1);
+    contract.set_effective_command_line(
+        "console=hvc0 nvx_overlay_upper=ramfs nvx_snapshot_tier=workload-start".to_owned(),
+    );
+    manifest
+}
+
+#[cfg(test)]
 pub(super) fn test_machine_contract() -> SnapshotMachineContract {
     let mut contract = SnapshotMachineContract {
         machine_profile: "microvm".to_owned(),
@@ -2529,6 +2586,7 @@ mod tests {
     use super::super::format::validate_manifest_contents;
     use super::super::tests::test_manifest;
     use super::*;
+    use test_with_tracing::test;
 
     fn virtio_state_unit_name(kind: &str, mmio_base: u64) -> String {
         format!("{kind}-{mmio_base}")
@@ -4359,6 +4417,140 @@ mod tests {
 
         make_platform_snapshot(&mut manifest);
         validate_manifest_contents(&manifest).unwrap();
+    }
+
+    #[test]
+    fn ram_upper_workload_tier_contract_is_canonical() {
+        let validate = |manifest: &SnapshotManifest| -> anyhow::Result<()> {
+            super::super::validate_manifest(
+                manifest,
+                &manifest.architecture,
+                manifest.memory_size_bytes,
+                manifest.vp_count,
+                manifest.page_size,
+            )?;
+            validate_machine_contract_shape(
+                manifest.machine_contract.as_ref().unwrap(),
+                manifest.memory_size_bytes,
+                manifest.vp_count,
+            )
+        };
+        for (tier, policy) in [
+            (SNAPSHOT_TIER_WORKLOAD_START, SNAPSHOT_RESTORE_POLICY_CLONE),
+            (
+                SNAPSHOT_TIER_INSTANCE_CHECKPOINT,
+                SNAPSHOT_RESTORE_POLICY_RESUME,
+            ),
+        ] {
+            let mut manifest = ram_upper_workload_manifest();
+            manifest.snapshot_tier = tier.to_owned();
+            manifest.restore_policy = policy.to_owned();
+            manifest
+                .machine_contract
+                .as_mut()
+                .unwrap()
+                .set_effective_command_line(format!(
+                    "console=hvc0 nvx_overlay_upper=ramfs nvx_snapshot_tier={tier}"
+                ));
+            validate(&manifest).unwrap();
+
+            for command_line in [
+                format!("console=hvc0 nvx_snapshot_tier={tier}"),
+                format!("nvx_overlay_upper=ramfs nvx_overlay_upper=ramfs nvx_snapshot_tier={tier}"),
+                format!("nvx_overlay_upper nvx_snapshot_tier={tier}"),
+                format!("nvx_overlay_upper=scratch nvx_snapshot_tier={tier}"),
+                "nvx_overlay_upper=ramfs".to_owned(),
+                format!(
+                    "nvx_overlay_upper=ramfs nvx_snapshot_tier={tier} nvx_snapshot_tier={tier}"
+                ),
+                "nvx_overlay_upper=ramfs nvx_snapshot_tier=platform".to_owned(),
+            ] {
+                let mut invalid = manifest.clone();
+                invalid
+                    .machine_contract
+                    .as_mut()
+                    .unwrap()
+                    .set_effective_command_line(command_line.clone());
+                assert!(validate(&invalid).is_err(), "{command_line}");
+            }
+
+            let mutations: &[(&str, fn(&mut SnapshotMicrovmSandboxBlock))] = &[
+                ("wrong role", |block| block.role = "scratch".to_owned()),
+                ("writable distro", |block| block.read_only = false),
+                ("missing generation", |block| block.identity.clear()),
+                ("short generation", |block| block.identity.truncate(15)),
+                ("zero generation", |block| block.identity.fill(0)),
+                ("unbound distro", |block| {
+                    block.identity_kind = "unbound".to_owned();
+                    block.identity.clear();
+                }),
+                ("foreign identity", |block| {
+                    block.identity_kind = "other".to_owned()
+                }),
+                ("artifact", |block| {
+                    block.artifact = SCRATCH_FILE_NAME.to_owned()
+                }),
+                ("restore mode", |block| {
+                    block.restore_mode = SNAPSHOT_SCRATCH_RESTORE_PRIVATE_COPY.to_owned();
+                }),
+                ("zero length", |block| block.length = 0),
+                ("unaligned length", |block| block.length = 513),
+                ("logical geometry", |block| block.logical_block_size = 256),
+                ("physical geometry", |block| block.physical_block_size = 256),
+            ];
+            for (case, change) in mutations {
+                let mut invalid = manifest.clone();
+                change(
+                    &mut invalid
+                        .machine_contract
+                        .as_mut()
+                        .unwrap()
+                        .microvm_sandbox_blocks[0],
+                );
+                assert!(validate(&invalid).is_err(), "{case}");
+            }
+            for blocks in [
+                Vec::new(),
+                paired_scratch_manifest(&[0; 512])
+                    .machine_contract
+                    .unwrap()
+                    .microvm_sandbox_blocks,
+            ] {
+                let mut invalid = manifest.clone();
+                invalid
+                    .machine_contract
+                    .as_mut()
+                    .unwrap()
+                    .microvm_sandbox_blocks = blocks;
+                assert!(validate(&invalid).is_err());
+            }
+            let mut invalid = manifest.clone();
+            invalid.consumed_config_sections = SNAPSHOT_CONFIG_INVARIANTS;
+            assert!(validate(&invalid).is_err());
+            let mut invalid = manifest;
+            invalid.restore_policy = if policy == SNAPSHOT_RESTORE_POLICY_CLONE {
+                SNAPSHOT_RESTORE_POLICY_RESUME
+            } else {
+                SNAPSHOT_RESTORE_POLICY_CLONE
+            }
+            .to_owned();
+            assert!(validate(&invalid).is_err());
+        }
+
+        for tier in ["", SNAPSHOT_TIER_PLATFORM] {
+            let mut invalid = ram_upper_workload_manifest();
+            invalid.snapshot_tier = tier.to_owned();
+            invalid.restore_policy = SNAPSHOT_RESTORE_POLICY_CLONE.to_owned();
+            invalid.consumed_config_sections = SNAPSHOT_CONFIG_INVARIANTS;
+            invalid
+                .machine_contract
+                .as_mut()
+                .unwrap()
+                .set_effective_command_line(format!(
+                    "console=hvc0 nvx_overlay_upper=ramfs nvx_snapshot_tier={tier}"
+                ));
+            assert!(validate(&invalid).is_err());
+        }
     }
 
     #[test]

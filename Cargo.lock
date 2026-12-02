@@ -6444,6 +6444,7 @@ dependencies = [
  "sha2",
  "sparse_mmap",
  "tempfile",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
  "virt",

@@ -610,6 +610,7 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     use super::super::fs::initialize_snapshot_memory_backing_file;
     use super::super::microvm::paired_scratch_manifest;
+    use super::super::microvm::ram_upper_workload_manifest;
     use super::super::restore::open_paired_scratch_file;
     use super::super::restore::read_snapshot_manifest;
     use super::super::tests::test_manifest;
@@ -620,6 +621,76 @@ mod tests {
     use std::io::SeekFrom;
     #[cfg(any(target_os = "linux", windows))]
     use std::io::Write;
+    use test_with_tracing::test;
+
+    #[test]
+    fn ram_upper_workload_snapshot_publishes_without_scratch() {
+        use super::super::format::SNAPSHOT_RESTORE_POLICY_CLONE;
+        use super::super::format::SNAPSHOT_RESTORE_POLICY_RESUME;
+        use super::super::format::SNAPSHOT_TIER_INSTANCE_CHECKPOINT;
+        use super::super::format::SNAPSHOT_TIER_WORKLOAD_START;
+
+        for (tier, policy) in [
+            (SNAPSHOT_TIER_WORKLOAD_START, SNAPSHOT_RESTORE_POLICY_CLONE),
+            (
+                SNAPSHOT_TIER_INSTANCE_CHECKPOINT,
+                SNAPSHOT_RESTORE_POLICY_RESUME,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let snap_dir = dir.path().join("snap");
+            let memory_path = dir.path().join("memory.bin");
+            std::fs::write(&memory_path, vec![0xa5; 1024]).unwrap();
+            let memory_file = std::fs::File::open(memory_path).unwrap();
+            let mut manifest = ram_upper_workload_manifest();
+            manifest.snapshot_tier = tier.to_owned();
+            manifest.restore_policy = policy.to_owned();
+            let contract = manifest.machine_contract.as_mut().unwrap();
+            contract.set_effective_command_line(format!(
+                "console=hvc0 nvx_overlay_upper=ramfs nvx_snapshot_tier={tier}"
+            ));
+            microvm::validate_machine_contract_shape(
+                contract,
+                manifest.memory_size_bytes,
+                manifest.vp_count,
+            )
+            .unwrap();
+
+            write_snapshot_from_memory_and_scratch_files(
+                &snap_dir,
+                &manifest,
+                b"state",
+                &memory_file,
+                None,
+            )
+            .unwrap();
+
+            let opened = read_snapshot_manifest(&snap_dir).unwrap();
+            assert_eq!(opened.snapshot_tier, tier);
+            assert_eq!(opened.restore_policy, policy);
+            assert!(
+                open_paired_scratch_file(&snap_dir, &opened)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                std::fs::read(snap_dir.join(STATE_FILE_NAME)).unwrap(),
+                b"state"
+            );
+            assert_eq!(
+                std::fs::read(snap_dir.join(MEMORY_FILE_NAME)).unwrap(),
+                vec![0xa5; 1024]
+            );
+            let mut entries = std::fs::read_dir(&snap_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>();
+            entries.sort();
+            let mut expected = [MANIFEST_FILE_NAME, MEMORY_FILE_NAME, STATE_FILE_NAME];
+            expected.sort();
+            assert_eq!(entries, expected);
+        }
+    }
 
     #[test]
     fn paired_scratch_is_published_exactly() {
