@@ -620,8 +620,9 @@ impl PetriVmInner {
             .context("the VM worker closed its snapshot boundary channel")
     }
 
-    /// Quiesces the VM for the snapshot of its boundary, as a snapshot
-    /// controller does, and returns the VM worker's response.
+    /// Quiesces the VM at a capture boundary and returns the worker's response.
+    /// An acknowledgement boundary is rejected without stopping state units
+    /// or consuming the boundary.
     pub(super) async fn quiesce_microvm_for_snapshot(
         &self,
     ) -> anyhow::Result<Result<SnapshotSaveResponse, SnapshotQuiesceError>> {

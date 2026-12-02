@@ -7,6 +7,8 @@ use super::VmController;
 use super::VmControllerEvent;
 use crate::microvm::MicrovmResources;
 use anyhow::Context;
+use chipset_resources::microvm::MicrovmSnapshotBoundary;
+use chipset_resources::microvm::MicrovmSnapshotBoundaryKind;
 use mesh::rpc::RpcSend;
 use openvmm_defs::rpc::SnapshotQuiesceError;
 use openvmm_defs::rpc::VmRpc;
@@ -22,8 +24,7 @@ pub(crate) struct MicrovmController {
     /// Immutable RAM capacity reserved in captured snapshots.
     pub(crate) memory_capacity: Option<u64>,
     /// Restore-acknowledgement or capture boundaries established by the VM worker.
-    pub(crate) snapshot_requests:
-        Option<mesh::Receiver<chipset_resources::microvm::MicrovmSnapshotBoundary>>,
+    pub(crate) snapshot_requests: Option<mesh::Receiver<MicrovmSnapshotBoundary>>,
     /// Directory receiving a guest-requested snapshot.
     pub(crate) snapshot_destination: Option<PathBuf>,
     /// Sandbox capture tier of a guest-requested snapshot.
@@ -193,6 +194,14 @@ pub(super) enum GuestSnapshotAction {
     Terminate { exit_code: i32 },
 }
 
+struct SnapshotBoundaryController<'a> {
+    microvm: &'a mut MicrovmController,
+    vm_rpc: &'a mesh::Sender<VmRpc>,
+    memory_backing_file: Option<&'a std::path::Path>,
+    memory: u64,
+    processors: u32,
+}
+
 async fn guest_exit_event(
     code: i32,
     drain: Option<crate::microvm::output::MicrovmOutputDrain>,
@@ -222,8 +231,28 @@ impl VmController {
 
     pub(super) async fn handle_guest_snapshot_request(
         &mut self,
-        boundary: chipset_resources::microvm::MicrovmSnapshotBoundary,
+        boundary: MicrovmSnapshotBoundary,
     ) -> GuestSnapshotAction {
+        SnapshotBoundaryController {
+            microvm: &mut self.microvm,
+            vm_rpc: &self.vm_rpc,
+            memory_backing_file: self.memory_backing_file.as_deref(),
+            memory: self.memory,
+            processors: self.processors,
+        }
+        .handle_guest_snapshot_request(boundary)
+        .await
+    }
+}
+
+impl SnapshotBoundaryController<'_> {
+    async fn handle_guest_snapshot_request(
+        &mut self,
+        boundary: MicrovmSnapshotBoundary,
+    ) -> GuestSnapshotAction {
+        if boundary.kind == MicrovmSnapshotBoundaryKind::RestoreAck {
+            return self.release_snapshot_boundary_without_capture().await;
+        }
         let scratch_policy = boundary.scratch_policy;
         let Some(destination) = self.microvm.snapshot_destination.clone() else {
             tracelimit::warn_ratelimited!(
@@ -242,7 +271,6 @@ impl VmController {
             );
             let memory_path = self
                 .memory_backing_file
-                .clone()
                 .context("microVM snapshot capture requires file-backed RAM")?;
             let memory_file = self
                 .microvm
@@ -581,10 +609,149 @@ mod tests {
     use crate::microvm::output::MicrovmOutputDrain;
     use crate::storage_builder::microvm::MicrovmSandboxBlockSource;
     use crate::storage_builder::microvm::capture_snapshot_block_contract;
+    use chipset_resources::microvm::MicrovmPortbDrain;
     use chipset_resources::microvm::MicrovmSnapshotScratchPolicy;
+    use futures::StreamExt;
     use futures::executor::block_on;
+    use mesh::error::RemoteError;
+    use mesh::rpc::FailableRpc;
     use openvmm_defs::microvm::MicrovmSandboxBlockRole;
     use test_with_tracing::test;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum SnapshotOperation {
+        OutputFlush,
+        Quiesce,
+        Release,
+    }
+
+    async fn handle_boundary(
+        boundary: MicrovmSnapshotBoundary,
+        destination: Option<&std::path::Path>,
+    ) -> (GuestSnapshotAction, Vec<SnapshotOperation>) {
+        let memory = tempfile::NamedTempFile::new().unwrap();
+        memory.as_file().set_len(4096).unwrap();
+        let (vm_rpc, vm_requests) = mesh::channel();
+        let (drain, output_requests) = MicrovmOutputDrain::new(None, None);
+        let mut microvm = MicrovmController {
+            active: true,
+            source_hypervisor: "kvm".to_owned(),
+            effective_command_line: Some("init=/test".to_owned()),
+            snapshot_destination: destination.map(std::path::Path::to_owned),
+            snapshot_memory_handle: Some(memory.reopen().unwrap()),
+            resources: MicrovmResources {
+                output_drain: Some(drain),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut controller = SnapshotBoundaryController {
+            microvm: &mut microvm,
+            vm_rpc: &vm_rpc,
+            memory_backing_file: Some(memory.path()),
+            memory: 4096,
+            processors: 1,
+        };
+        enum Request {
+            Vm(VmRpc),
+            Output(FailableRpc<MicrovmPortbDrain, ()>),
+        }
+        let mut requests = futures::stream::select(
+            vm_requests.map(Request::Vm),
+            output_requests.map(Request::Output),
+        );
+        futures::join!(controller.handle_guest_snapshot_request(boundary), async {
+            let mut operations = Vec::new();
+            while let Some(request) = requests.next().await {
+                match request {
+                    Request::Output(rpc) => {
+                        assert_eq!(*rpc.input(), MicrovmPortbDrain::Flush);
+                        operations.push(SnapshotOperation::OutputFlush);
+                        rpc.complete(Ok(()));
+                    }
+                    Request::Vm(VmRpc::QuiesceForSnapshot(rpc)) => {
+                        operations.push(SnapshotOperation::Quiesce);
+                        rpc.complete(Err(SnapshotQuiesceError::Rejected(RemoteError::new(
+                            anyhow::anyhow!("test stops before saving or publishing"),
+                        ))));
+                    }
+                    Request::Vm(VmRpc::ReleaseSnapshotBoundary(rpc)) => {
+                        operations.push(SnapshotOperation::Release);
+                        rpc.complete(Ok(()));
+                        break;
+                    }
+                    Request::Vm(_) => panic!("unexpected snapshot RPC"),
+                }
+            }
+            operations
+        })
+    }
+
+    #[test]
+    fn restore_ack_with_capture_destination_only_releases_boundary() {
+        block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let destination = directory.path().join("capture");
+            for scratch_policy in [
+                MicrovmSnapshotScratchPolicy::Fresh,
+                MicrovmSnapshotScratchPolicy::Paired,
+            ] {
+                let (action, operations) = handle_boundary(
+                    MicrovmSnapshotBoundary {
+                        kind: MicrovmSnapshotBoundaryKind::RestoreAck,
+                        scratch_policy,
+                    },
+                    Some(&destination),
+                )
+                .await;
+                assert!(matches!(action, GuestSnapshotAction::Continue));
+                assert_eq!(operations, [SnapshotOperation::Release]);
+                assert!(!destination.exists());
+            }
+        });
+    }
+
+    #[test]
+    fn restore_ack_without_capture_destination_only_releases_boundary() {
+        block_on(async {
+            let (action, operations) = handle_boundary(
+                MicrovmSnapshotBoundary {
+                    kind: MicrovmSnapshotBoundaryKind::RestoreAck,
+                    scratch_policy: MicrovmSnapshotScratchPolicy::Paired,
+                },
+                None,
+            )
+            .await;
+            assert!(matches!(action, GuestSnapshotAction::Continue));
+            assert_eq!(operations, [SnapshotOperation::Release]);
+        });
+    }
+
+    #[test]
+    fn capture_boundary_with_destination_reaches_quiesce() {
+        block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let destination = directory.path().join("capture");
+            let (action, operations) = handle_boundary(
+                MicrovmSnapshotBoundary {
+                    kind: MicrovmSnapshotBoundaryKind::CaptureRequest,
+                    scratch_policy: MicrovmSnapshotScratchPolicy::Paired,
+                },
+                Some(&destination),
+            )
+            .await;
+            assert!(matches!(action, GuestSnapshotAction::Continue));
+            assert_eq!(
+                operations,
+                [
+                    SnapshotOperation::OutputFlush,
+                    SnapshotOperation::Quiesce,
+                    SnapshotOperation::Release,
+                ]
+            );
+            assert!(!destination.exists());
+        });
+    }
 
     fn block_source(role: MicrovmSandboxBlockRole) -> MicrovmSandboxBlockSource {
         let file = tempfile::tempfile().unwrap();

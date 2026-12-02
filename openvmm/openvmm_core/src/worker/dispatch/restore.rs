@@ -251,6 +251,14 @@ impl SnapshotRestore {
         }
         true
     }
+
+    /// Ends the restore gate after host input has resumed at the boundary.
+    pub(super) fn release_input_gate(&mut self) -> Option<ProfileSpan> {
+        self.gate_timeout = None;
+        self.gate_deadline = None;
+        self.input_gated = false;
+        self.gate_profile.take()
+    }
 }
 
 /// Checks that the saved state of a time ABI restore holds the partition

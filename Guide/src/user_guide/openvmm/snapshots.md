@@ -203,12 +203,16 @@ requests report a reply-channel error because their result types cannot carry
 an application error. Retry a rejected operation after the boundary is
 released; ordinary paused VMs are not subject to this restriction.
 
-The snapshot lifecycle RPCs must follow the capture's order. The worker
-rejects a snapshot quiesce outside a guest-requested boundary, without
-stopping the VM, and refuses to release the boundary of a VM that it has
-quiesced, which only the rollback of a failed capture runs again. It also
-rejects a rollback outside a boundary without starting the VM, so a paused VM
-runs again only through a resume.
+The snapshot lifecycle RPCs must follow the capture's order. The first
+snapshot-port write under a restore's host-input gate acknowledges the
+restore: the controller releases that boundary without a capture, even if a
+capture destination is configured. Only a subsequent write after release
+requests a capture. The worker rejects a snapshot quiesce outside a
+guest-requested capture boundary, including at an acknowledgement boundary,
+without stopping state units or consuming the boundary. It refuses to
+release the boundary of a VM that it has quiesced, which only the rollback of
+a failed capture runs again. It also rejects a rollback outside a boundary
+without starting the VM, so a paused VM runs again only through a resume.
 
 ## Restoring a snapshot
 

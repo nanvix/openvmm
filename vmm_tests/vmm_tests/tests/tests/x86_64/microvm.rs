@@ -451,6 +451,79 @@ async fn restore_gate_stops_a_late_acknowledgement(
     vm.teardown().await
 }
 
+/// A microVM's restore-acknowledgement boundary cannot be captured. Rejecting
+/// its quiesce leaves the state units running and the boundary releasable;
+/// the guest's next request after release is a capture boundary.
+#[openvmm_test_no_agent(linux_direct_x64)]
+async fn restore_ack_boundary_cannot_be_quiesced(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+) -> anyhow::Result<()> {
+    const ACK_RELEASED: &[u8] = b"RESTORE-ACK-RELEASED\n";
+    const CAPTURE_ROLLED_BACK: &[u8] = b"CAPTURE-ROLLED-BACK\n";
+
+    let mut vm = run_snapshot_controller_guest(
+        config.modify_backend(|config| config.with_microvm_restore_gate(BOOT_TIMEOUT)),
+        &format!(
+            "{SNAPSHOT_REQUEST}{}{SNAPSHOT_REQUEST}{}{}",
+            portb_output(ACK_RELEASED)?,
+            portb_output(CAPTURE_ROLLED_BACK)?,
+            power_off(GUEST_STATUS),
+        ),
+    )
+    .await?;
+
+    assert_eq!(
+        wait_for_snapshot_boundary(&mut vm).await?,
+        MicrovmSnapshotBoundary {
+            kind: MicrovmSnapshotBoundaryKind::RestoreAck,
+            scratch_policy: MicrovmSnapshotScratchPolicy::Fresh,
+        }
+    );
+    let quiesce = vm.backend().quiesce_microvm_for_snapshot().await?;
+    assert!(
+        matches!(
+            quiesce,
+            Err(SnapshotQuiesceError::Rejected(error))
+                if error.to_string()
+                    == "restore acknowledgement boundary cannot be used for snapshot capture"
+        ),
+        "the restore acknowledgement was not rejected before quiesce"
+    );
+    assert_eq!(partition_unit_state(&vm).await?, "running");
+    vm.backend()
+        .resume()
+        .await
+        .expect_err("the rejected quiesce consumed the acknowledgement boundary");
+    vm.backend().release_microvm_snapshot_boundary().await?;
+    wait_for_guest_output(
+        &mut vm,
+        ACK_RELEASED,
+        "the guest did not continue after its acknowledgement's release",
+    )
+    .await?;
+
+    assert_eq!(
+        wait_for_snapshot_boundary(&mut vm).await?.kind,
+        MicrovmSnapshotBoundaryKind::CaptureRequest
+    );
+    let snapshot = vm
+        .backend()
+        .quiesce_microvm_for_snapshot()
+        .await?
+        .context("the request after acknowledgement did not quiesce")?;
+    assert!(!snapshot.state_unit_names.is_empty());
+    assert_eq!(partition_unit_state(&vm).await?, "stopped");
+    vm.backend().resume_microvm_after_failed_snapshot().await?;
+    wait_for_guest_output(
+        &mut vm,
+        CAPTURE_ROLLED_BACK,
+        "the guest did not continue after capture rollback",
+    )
+    .await?;
+    wait_for_power_off(&mut vm, GUEST_STATUS).await?;
+    vm.teardown().await
+}
+
 /// The timeout of a microVM's post-restore input gate bounds only the guest's
 /// acknowledgement: the snapshot boundary that holds the acknowledgement holds
 /// the VM, with host input still gated, until the VM's snapshot controller

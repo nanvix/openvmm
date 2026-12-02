@@ -416,8 +416,8 @@ impl PetriVmOpenVmm {
     petri_vm_fn!(
         /// Wait for the VM worker to hold a guest snapshot request of a microVM
         /// at its snapshot boundary, with the vCPUs stopped, and return the
-        /// boundary's kind and requested scratch policy. The test must be the VM's snapshot
-        /// controller, as
+        /// boundary's kind and requested scratch policy. The test must be the
+        /// VM's snapshot controller, as
         /// [`PetriVmConfigOpenVmm::with_microvm_snapshot_boundary`](super::PetriVmConfigOpenVmm::with_microvm_snapshot_boundary)
         /// makes it.
         pub async fn wait_for_microvm_snapshot_boundary(&mut self) -> anyhow::Result<MicrovmSnapshotBoundary>
@@ -425,7 +425,8 @@ impl PetriVmOpenVmm {
     petri_vm_fn!(
         /// Quiesce a microVM for the snapshot of its boundary, as a snapshot
         /// controller does, and return the VM worker's response: the saved
-        /// state, or why the worker did not save it.
+        /// state, or why the worker did not save it. An acknowledgement
+        /// boundary is rejected without stopping units or consuming it.
         pub async fn quiesce_microvm_for_snapshot(&mut self) -> anyhow::Result<Result<SnapshotSaveResponse, SnapshotQuiesceError>>
     );
     petri_vm_fn!(

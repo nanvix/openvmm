@@ -133,8 +133,18 @@ pub(super) struct SnapshotBoundary {
     ready: Option<mesh::Sender<MicrovmSnapshotBoundary>>,
     /// Holds the vCPUs stopped while a boundary is active.
     stop_guard: Option<StopGuard>,
+    /// The established boundary's kind, fixed until release or cancellation.
+    kind: Option<MicrovmSnapshotBoundaryKind>,
     /// Completes the guest's snapshot transaction when the boundary is released.
     transaction_complete: Option<Rpc<(), ()>>,
+}
+
+fn snapshot_boundary_kind(input_gated: bool) -> MicrovmSnapshotBoundaryKind {
+    if input_gated {
+        MicrovmSnapshotBoundaryKind::RestoreAck
+    } else {
+        MicrovmSnapshotBoundaryKind::CaptureRequest
+    }
 }
 
 impl SnapshotBoundary {
@@ -145,6 +155,51 @@ impl SnapshotBoundary {
             Some(requests) => requests.recv().await,
             None => std::future::pending().await,
         }
+    }
+
+    fn establish_transaction(
+        &mut self,
+        kind: MicrovmSnapshotBoundaryKind,
+        transaction_complete: Rpc<(), ()>,
+    ) {
+        self.kind = Some(kind);
+        self.transaction_complete = Some(transaction_complete);
+    }
+
+    /// Rejects an acknowledgement before changing the VM's running state.
+    fn begin_capture(
+        &self,
+        running: &mut bool,
+    ) -> Result<(), openvmm_defs::rpc::SnapshotQuiesceError> {
+        let rejection = match self.kind {
+            Some(MicrovmSnapshotBoundaryKind::CaptureRequest) => None,
+            Some(MicrovmSnapshotBoundaryKind::RestoreAck) => {
+                Some("restore acknowledgement boundary cannot be used for snapshot capture")
+            }
+            None => Some("snapshot boundary is missing its kind"),
+        };
+        if let Some(rejection) = rejection {
+            return Err(openvmm_defs::rpc::SnapshotQuiesceError::Rejected(
+                RemoteError::new(anyhow::anyhow!(rejection)),
+            ));
+        }
+        *running = false;
+        Ok(())
+    }
+
+    fn take_transaction(&mut self) -> anyhow::Result<Rpc<(), ()>> {
+        let transaction = self
+            .transaction_complete
+            .take()
+            .context("no active microVM snapshot boundary")?;
+        self.kind = None;
+        Ok(transaction)
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.kind = None;
+        self.transaction_complete = None;
+        self.stop_guard = None;
     }
 }
 
@@ -210,12 +265,8 @@ impl LoadedVm {
             return true;
         };
 
-        let kind = if self.snapshot_restore.input_gated {
-            MicrovmSnapshotBoundaryKind::RestoreAck
-        } else {
-            MicrovmSnapshotBoundaryKind::CaptureRequest
-        };
-        if self.snapshot_restore.input_gated {
+        let kind = snapshot_boundary_kind(self.snapshot_restore.input_gated);
+        if kind == MicrovmSnapshotBoundaryKind::RestoreAck {
             // A boundary under the armed post-restore input gate is the
             // guest's acknowledgement of the restore. One that the run loop
             // handles only after the gate's deadline is too late, and stops
@@ -230,7 +281,7 @@ impl LoadedVm {
                 return false;
             }
         }
-        if !self.snapshot_restore.input_gated {
+        if kind == MicrovmSnapshotBoundaryKind::CaptureRequest {
             // The gate waits for every unit. When a unit fails it, roll it
             // back and let the guest continue without a snapshot; only a
             // failed rollback ends the VM.
@@ -269,7 +320,8 @@ impl LoadedVm {
                     Default::default(),
                 );
                 self.snapshot_boundary.stop_guard = Some(stop_guard);
-                self.snapshot_boundary.transaction_complete = Some(request.transaction_complete);
+                self.snapshot_boundary
+                    .establish_transaction(kind, request.transaction_complete);
                 snapshot_ready.send(MicrovmSnapshotBoundary {
                     kind,
                     scratch_policy: request.scratch_policy,
@@ -306,20 +358,13 @@ impl LoadedVm {
             "the snapshot boundary of a quiesced microVM is released only by its rollback"
         );
         self.state_units.resume_input_after_save().await?;
-        let transaction_complete = self
-            .snapshot_boundary
-            .transaction_complete
-            .take()
-            .context("no active microVM snapshot boundary")?;
+        let transaction_complete = self.snapshot_boundary.take_transaction()?;
         let stop_guard = self
             .snapshot_boundary
             .stop_guard
             .take()
             .context("snapshot boundary is missing its vCPU stop guard")?;
-        let restore_gate_profile = self.snapshot_restore.gate_profile.take();
-        self.snapshot_restore.gate_timeout = None;
-        self.snapshot_restore.gate_deadline = None;
-        self.snapshot_restore.input_gated = false;
+        let restore_gate_profile = self.snapshot_restore.release_input_gate();
         transaction_complete.complete(());
         drop(stop_guard);
         if let Some(profile) = restore_gate_profile {
@@ -331,10 +376,10 @@ impl LoadedVm {
     /// Quiesces the VM for a guest-requested snapshot and saves its state,
     /// leaving it stopped.
     ///
-    /// The VM must be running at a snapshot boundary that its guest requested,
-    /// which holds the stopped VM until the snapshot's rollback: outside one,
-    /// the request is rejected and changes nothing, since an ordinary resume
-    /// would run the VM again after its state was saved.
+    /// The VM must be running at a capture boundary that its guest requested,
+    /// which holds the stopped VM until the snapshot's rollback. Outside one,
+    /// or at a restore-acknowledgement boundary, the request is rejected and
+    /// changes nothing.
     ///
     /// The quiesce stops every state unit and has no deadline: a unit that
     /// never stops stalls the capture until the process that drives the VM
@@ -369,10 +414,10 @@ impl LoadedVm {
             ));
         }
 
-        let quiesce = openvmm_defs::profile::ProfileSpan::start();
         // The VM no longer runs even if a unit does not stop, which leaves
         // the units running for the worker to tear down.
-        self.running = false;
+        self.snapshot_boundary.begin_capture(&mut self.running)?;
+        let quiesce = openvmm_defs::profile::ProfileSpan::start();
         self.state_units.stop().await.map_err(|error| {
             openvmm_defs::rpc::SnapshotQuiesceError::Unrecoverable(RemoteError::new(error))
         })?;
@@ -879,17 +924,30 @@ pub(super) fn x86_topology_builder(
 // The microVM runs on Linux and Windows hosts alone.
 #[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
+    use super::SnapshotBoundary;
+    use super::snapshot_boundary_kind;
     use super::virtio_mmio_config;
+    use crate::worker::dispatch::restore::SnapshotRestore;
     use crate::worker::memory_layout::ChipsetMmioRanges;
     use chipset_device::io::IoResult;
     use chipset_device::mmio::MmioIntercept;
+    use chipset_resources::microvm::MicrovmSnapshotBoundaryKind;
+    use futures::FutureExt;
+    use futures::executor::block_on;
     use guestmem::GuestMemory;
     use inspect::InspectMut;
     use memory_range::MemoryRange;
+    use mesh::rpc::PendingRpc;
+    use mesh::rpc::Rpc;
+    use mesh::rpc::RpcSend;
     use openvmm_defs::microvm::MicrovmSandboxBlockConfig;
     use openvmm_defs::microvm::MicrovmSandboxBlockRole;
+    use openvmm_defs::rpc::SnapshotQuiesceError;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
+    use pal_async::timer::Instant;
+    use std::time::Duration;
+    use test_with_tracing::test;
     use virtio::DeviceTraits;
     use virtio::QueueResources;
     use virtio::VirtioDevice;
@@ -900,6 +958,100 @@ mod tests {
     use vmcore::line_interrupt::LineInterrupt;
     use vmcore::vm_task::SingleDriverBackend;
     use vmcore::vm_task::VmTaskDriverSource;
+
+    fn hold_transaction(
+        boundary: &mut SnapshotBoundary,
+        kind: MicrovmSnapshotBoundaryKind,
+    ) -> PendingRpc<()> {
+        let (send, mut requests) = mesh::channel::<Rpc<(), ()>>();
+        let completion = send.call(std::convert::identity, ());
+        boundary.establish_transaction(kind, requests.try_recv().unwrap());
+        completion
+    }
+
+    #[test]
+    fn restore_ack_boundary_is_not_capturable() {
+        let mut restore = SnapshotRestore::default();
+        restore.input_gated = true;
+        restore.gate_timeout = Some(Duration::from_secs(10));
+        restore.gate_deadline = Some(Instant::now() + Duration::from_secs(10));
+        let kind = snapshot_boundary_kind(restore.input_gated);
+        assert!(restore.restore_acknowledged());
+
+        let mut boundary = SnapshotBoundary::default();
+        let mut completion = hold_transaction(&mut boundary, kind);
+        let mut running = true;
+        let error = boundary.begin_capture(&mut running).unwrap_err();
+        assert!(matches!(
+            error,
+            SnapshotQuiesceError::Rejected(error)
+                if error.to_string()
+                    == "restore acknowledgement boundary cannot be used for snapshot capture"
+        ));
+        assert!(running);
+        assert!(restore.input_gated);
+        assert_eq!(restore.gate_timeout, Some(Duration::from_secs(10)));
+        assert!(restore.gate_deadline.is_none());
+        assert_eq!(boundary.kind, Some(MicrovmSnapshotBoundaryKind::RestoreAck));
+        assert!(boundary.transaction_complete.is_some());
+        assert!((&mut completion).now_or_never().is_none());
+
+        boundary.take_transaction().unwrap().complete(());
+        let _ = restore.release_input_gate();
+        block_on(completion).unwrap();
+        assert!(boundary.kind.is_none());
+        assert!(boundary.transaction_complete.is_none());
+        assert!(!restore.input_gated);
+        assert!(restore.gate_timeout.is_none());
+        assert!(restore.gate_deadline.is_none());
+    }
+
+    #[test]
+    fn boundary_kind_changes_from_restore_ack_to_capture_after_release() {
+        let mut restore = SnapshotRestore::default();
+        restore.input_gated = true;
+        let mut boundary = SnapshotBoundary::default();
+        let acknowledgement =
+            hold_transaction(&mut boundary, snapshot_boundary_kind(restore.input_gated));
+        assert_eq!(boundary.kind, Some(MicrovmSnapshotBoundaryKind::RestoreAck));
+        boundary.take_transaction().unwrap().complete(());
+        let _ = restore.release_input_gate();
+        block_on(acknowledgement).unwrap();
+        assert!(boundary.kind.is_none());
+
+        let mut capture =
+            hold_transaction(&mut boundary, snapshot_boundary_kind(restore.input_gated));
+        let mut running = true;
+        boundary.begin_capture(&mut running).unwrap();
+        assert!(!running);
+        assert_eq!(
+            boundary.kind,
+            Some(MicrovmSnapshotBoundaryKind::CaptureRequest)
+        );
+        assert!(boundary.transaction_complete.is_some());
+        assert!((&mut capture).now_or_never().is_none());
+
+        boundary.take_transaction().unwrap().complete(());
+        let _ = restore.release_input_gate();
+        block_on(capture).unwrap();
+        assert!(boundary.kind.is_none());
+        assert!(boundary.transaction_complete.is_none());
+    }
+
+    #[test]
+    fn reset_cancels_the_active_boundary_kind() {
+        for kind in [
+            MicrovmSnapshotBoundaryKind::RestoreAck,
+            MicrovmSnapshotBoundaryKind::CaptureRequest,
+        ] {
+            let mut boundary = SnapshotBoundary::default();
+            let completion = hold_transaction(&mut boundary, kind);
+            boundary.reset();
+            assert!(boundary.kind.is_none());
+            assert!(boundary.transaction_complete.is_none());
+            assert!(block_on(completion).is_err());
+        }
+    }
 
     /// A device that offers every feature, so that its transport offers the
     /// guest exactly the features that the microVM configuration admits.

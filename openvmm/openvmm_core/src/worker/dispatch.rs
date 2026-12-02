@@ -4684,6 +4684,7 @@ impl LoadedVm {
         self.running = false;
         self.teardown_chipset_devices().await;
         self.inner.partition_unit.teardown().await;
+        self.snapshot_boundary.reset();
         if let Some(vmbus) = self.inner.vmbus_server {
             vmbus.remove().await.shutdown().await;
         }
@@ -4890,6 +4891,7 @@ impl LoadedVm {
         let resume = self.pause().await?;
 
         self.state_units.reset().await?;
+        self.snapshot_boundary.reset();
         // TODO: _vmnic
         // TODO: gdb?
 
