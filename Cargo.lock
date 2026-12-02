@@ -6304,6 +6304,7 @@ dependencies = [
  "inspect",
  "inspect_proto",
  "libc",
+ "membacking",
  "memory_range",
  "mesh",
  "mesh_process",

@@ -867,7 +867,15 @@ pub fn validate_restore_memory_target(
     )
 }
 
-fn canonical_microvm_memory_ranges(memory_size: u64) -> anyhow::Result<Vec<SnapshotMemoryRange>> {
+/// Returns the complete RAM backing layout for a microVM capture or mapping.
+///
+/// Low RAM includes the reserved interrupt-status page and ISA-reserved bytes;
+/// this is deliberately not the firmware's usable-RAM (e820) inventory. RAM
+/// above 3 GiB starts at GPA 4 GiB and file offset 3 GiB, so `memory.bin` has
+/// exactly `memory_size` bytes and never includes the 3–4 GiB MMIO gap.
+pub fn canonical_microvm_memory_ranges(
+    memory_size: u64,
+) -> anyhow::Result<Vec<SnapshotMemoryRange>> {
     const LOW_RAM_END: u64 = 3 * 1024 * 1024 * 1024;
     const HIGH_RAM_START: u64 = 4 * 1024 * 1024 * 1024;
     anyhow::ensure!(memory_size != 0, "microVM RAM size must be nonzero");

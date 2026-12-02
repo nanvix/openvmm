@@ -136,6 +136,7 @@ features = [
 build_rs_guest_arch.workspace = true
 
 [dev-dependencies]
+membacking.workspace = true
 test_with_tracing.workspace = true
 
 [lints]

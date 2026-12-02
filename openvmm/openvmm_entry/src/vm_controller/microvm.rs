@@ -3,6 +3,9 @@
 
 //! MicroVM snapshot capture, guest exit, and teardown handling of the VM controller.
 
+#[cfg(test)]
+mod memory;
+
 use super::VmController;
 use super::VmControllerEvent;
 use crate::microvm::CaptureMemory;
