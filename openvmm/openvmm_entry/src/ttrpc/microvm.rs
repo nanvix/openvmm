@@ -1430,6 +1430,198 @@ mod tests {
         (request, arguments)
     }
 
+    fn direct_boot(request: &mut vmservice::CreateVmRequest) -> &mut vmservice::DirectBoot {
+        match request
+            .config
+            .as_mut()
+            .unwrap()
+            .boot_config
+            .as_mut()
+            .unwrap()
+        {
+            vmservice::vm_config::BootConfig::DirectBoot(boot) => boot,
+            _ => panic!("expected direct boot"),
+        }
+    }
+
+    fn ram_upper_capture_request(destination: &str) -> (vmservice::CreateVmRequest, Vec<String>) {
+        let (mut request, mut arguments) = capture_request(destination);
+        devices(&mut request).microvm_sandbox_blocks.truncate(1);
+        snapshot_options(&mut request).snapshot_scratch_restore_mode = 0;
+        direct_boot(&mut request)
+            .kernel_cmdline
+            .push_str(" nvx_overlay_upper=ramfs");
+        for (flag, value) in [
+            ("--microvm-sandbox-block", "scratch:file:scratch.img"),
+            ("--snapshot-scratch-restore-mode", "private-copy"),
+        ] {
+            let index = arguments
+                .windows(2)
+                .position(|pair| pair[0] == flag && pair[1] == value)
+                .unwrap();
+            drop(arguments.drain(index..index + 2));
+        }
+        let command_line = arguments.iter().position(|value| value == "-c").unwrap() + 1;
+        arguments[command_line].push_str(" nvx_overlay_upper=ramfs");
+        (request, arguments)
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn ttrpc_ram_upper_capture_requests_take_the_command_line_options() {
+        use vmservice::microvm_snapshot_config::SnapshotTier;
+
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("snapshot");
+        let destination = destination.to_str().unwrap();
+        for (tier, name) in [
+            (SnapshotTier::WorkloadStart, "workload-start"),
+            (SnapshotTier::InstanceCheckpoint, "instance-checkpoint"),
+        ] {
+            let (mut request, mut arguments) = ram_upper_capture_request(destination);
+            snapshot_options(&mut request).snapshot_tier = tier as i32;
+            let index = arguments
+                .iter()
+                .position(|value| value == "--snapshot-tier")
+                .unwrap()
+                + 1;
+            arguments[index] = name.to_owned();
+            let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+            let rpc = command_line_view(request).unwrap();
+            let cli = command_line(&arguments);
+            assert_same_microvm_options(&rpc, &cli);
+            rpc.validate_microvm_options().unwrap();
+            cli.validate_microvm_options().unwrap();
+        }
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn ttrpc_ram_upper_requests_follow_the_command_line_rules() {
+        use vmservice::microvm_snapshot_config::ScratchRestoreMode;
+        use vmservice::microvm_snapshot_config::SnapshotTier;
+
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("snapshot");
+        let destination = destination.to_str().unwrap();
+        let check = |change: fn(&mut vmservice::CreateVmRequest, &mut Options)| {
+            let (mut request, arguments) = ram_upper_capture_request(destination);
+            let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+            let mut cli = command_line(&arguments);
+            change(&mut request, &mut cli);
+            assert_eq!(
+                command_line_error(request),
+                format!("{:#}", cli.validate_microvm_options().unwrap_err())
+            );
+        };
+        check(|request, cli| {
+            snapshot_options(request).snapshot_tier = 0;
+            cli.microvm.snapshot_tier = None;
+        });
+        check(|request, cli| {
+            snapshot_options(request).snapshot_tier = SnapshotTier::Platform as i32;
+            cli.microvm.snapshot_tier = Some(SnapshotTierCli::Platform);
+        });
+        check(|request, cli| {
+            snapshot_options(request).snapshot_generation_id.clear();
+            cli.microvm.snapshot_generation_id = None;
+        });
+        check(|request, cli| {
+            devices(request).microvm_sandbox_blocks[0].read_only = false;
+            cli.microvm.microvm_sandbox_block[0].disk.read_only = false;
+        });
+        check(|request, cli| {
+            devices(request)
+                .microvm_sandbox_blocks
+                .push(vmservice::MicrovmSandboxBlock {
+                    role: vmservice::microvm_sandbox_block::Role::Scratch as i32,
+                    backend: file_disk("scratch.img"),
+                    read_only: false,
+                });
+            cli.microvm
+                .microvm_sandbox_block
+                .push("scratch:file:scratch.img".parse().unwrap());
+        });
+        check(|request, cli| {
+            direct_boot(request).kernel_cmdline = "nvx_overlay_upper".to_owned();
+            cli.cmdline = vec!["nvx_overlay_upper".to_owned()];
+        });
+        check(|request, cli| {
+            direct_boot(request)
+                .kernel_cmdline
+                .push_str(" nvx_overlay_upper=ramfs");
+            cli.cmdline[0].push_str(" nvx_overlay_upper=ramfs");
+        });
+        check(|request, cli| {
+            direct_boot(request).kernel_cmdline = "rdinit=/init quiet".to_owned();
+            cli.cmdline = vec!["rdinit=/init quiet".to_owned()];
+        });
+        for (rpc_mode, cli_mode) in [
+            (ScratchRestoreMode::PrivateCopy, "private-copy"),
+            (ScratchRestoreMode::CopyOnWrite, "copy-on-write"),
+            (ScratchRestoreMode::DirectClaimed, "direct-claimed"),
+        ] {
+            let (mut request, mut arguments) = ram_upper_capture_request(destination);
+            snapshot_options(&mut request).snapshot_scratch_restore_mode = rpc_mode as i32;
+            arguments.extend([
+                "--snapshot-scratch-restore-mode".to_owned(),
+                cli_mode.to_owned(),
+            ]);
+            let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+            assert_eq!(
+                command_line_error(request),
+                format!(
+                    "{:#}",
+                    command_line(&arguments)
+                        .validate_microvm_options()
+                        .unwrap_err()
+                )
+            );
+        }
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn ttrpc_ram_upper_restore_requests_take_the_command_line_options() {
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot = directory.path().join("snapshot");
+        let snapshot = snapshot.to_str().unwrap();
+        let request = vmservice::CreateVmRequest {
+            config: Some(vmservice::VmConfig {
+                machine_profile: vmservice::vm_config::MachineProfile::Microvm as i32,
+                devices_config: Some(vmservice::DevicesConfig {
+                    microvm_sandbox_blocks: vec![vmservice::MicrovmSandboxBlock {
+                        role: vmservice::microvm_sandbox_block::Role::Distro as i32,
+                        backend: file_disk("distro.img"),
+                        read_only: true,
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            microvm_snapshot: Some(vmservice::MicrovmSnapshotConfig {
+                restore_path: snapshot.to_owned(),
+                restore_generation_id: vec![0x11; 16],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rpc = command_line_view(request).unwrap();
+        let cli = command_line(&[
+            "--machine",
+            "microvm",
+            "--restore-snapshot",
+            snapshot,
+            "--restore-generation-id",
+            "11111111111111111111111111111111",
+            "--microvm-sandbox-block",
+            "distro:file:distro.img,ro",
+        ]);
+        assert_same_microvm_options(&rpc, &cli);
+        rpc.validate_microvm_options().unwrap();
+        cli.validate_microvm_options().unwrap();
+    }
+
     #[test]
     fn ttrpc_microvm_capture_requests_take_the_command_line_options() {
         let destination = std::env::temp_dir().join("snapshot");

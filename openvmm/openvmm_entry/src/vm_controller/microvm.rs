@@ -51,6 +51,108 @@ pub(crate) struct MicrovmController {
     pub(crate) _private_scratch_dir: Option<tempfile::TempDir>,
 }
 
+impl MicrovmController {
+    fn validate_snapshot_capture(
+        &self,
+        scratch_policy: chipset_resources::microvm::MicrovmSnapshotScratchPolicy,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.active,
+            "guest-requested snapshot capture requires the microVM profile"
+        );
+        anyhow::ensure!(
+            matches!(self.source_hypervisor.as_str(), "kvm" | "mshv" | "whp"),
+            "microVM snapshot source backend must be KVM, MSHV, or WHP"
+        );
+        let command_line = self
+            .effective_command_line
+            .as_deref()
+            .context("microVM snapshot capture requires an effective command line")?;
+        let ram_upper = openvmm_defs::microvm::ramfs_overlay_requested(command_line)?;
+        let sources = &self.resources.sandbox_block_sources;
+        if ram_upper {
+            anyhow::ensure!(
+                sources.len() == 1
+                    && sources[0].role == openvmm_defs::microvm::MicrovmSandboxBlockRole::Distro
+                    && sources[0].read_only
+                    && sources[0].file.is_some(),
+                "RAM-upper workload snapshot requires exactly one read-only file-backed distro block and no scratch"
+            );
+        } else {
+            anyhow::ensure!(
+                sources.is_empty()
+                    || (sources.len() == 2
+                        && sources.last().is_some_and(|source| {
+                            source.role == openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch
+                        })),
+                "microVM snapshot requires either no blocks or a distro layer and scratch"
+            );
+        }
+        if sources.is_empty() {
+            anyhow::ensure!(
+                self.snapshot_tier.is_none(),
+                "blockless microVM snapshot capture does not use a tier"
+            );
+        } else {
+            let tier = self
+                .snapshot_tier
+                .context("microVM sandbox snapshot capture requires a tier")?;
+            let paired_scratch =
+                scratch_policy == chipset_resources::microvm::MicrovmSnapshotScratchPolicy::Paired;
+            anyhow::ensure!(
+                paired_scratch == tier.requires_paired_scratch(),
+                "snapshot tier '{}' requires {} scratch capture",
+                tier.manifest_name(),
+                if tier.requires_paired_scratch() {
+                    "paired"
+                } else {
+                    "fresh"
+                }
+            );
+            if ram_upper {
+                anyhow::ensure!(
+                    tier.binds_blocks(),
+                    "RAM-upper snapshot capture requires a workload tier"
+                );
+                let generation = self
+                    .snapshot_generation_id
+                    .context("RAM-upper snapshot capture requires a storage generation")?;
+                let blocks = crate::storage_builder::microvm::capture_snapshot_block_contract(
+                    sources,
+                    scratch_policy,
+                    Some(generation),
+                    self.snapshot_scratch_restore_mode.manifest_name(),
+                )?;
+                openvmm_helpers::snapshot::microvm::is_ram_upper_snapshot(command_line, &blocks)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn snapshot_scratch_file(
+        &self,
+        blocks: &[openvmm_helpers::snapshot::microvm::SnapshotMicrovmSandboxBlock],
+    ) -> anyhow::Result<Option<&std::fs::File>> {
+        blocks
+            .iter()
+            .any(|block| {
+                block.role == "scratch"
+                    && block.artifact == openvmm_helpers::snapshot::format::SCRATCH_FILE_NAME
+            })
+            .then(|| {
+                self.resources
+                    .sandbox_block_sources
+                    .iter()
+                    .find(|source| {
+                        source.role == openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch
+                    })
+                    .and_then(|source| source.file.as_ref())
+                    .context("paired snapshot lost its scratch backing handle")
+            })
+            .transpose()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MicrovmTeardownStatus {
     pub(crate) vm_worker_stopped: bool,
@@ -130,54 +232,7 @@ impl VmController {
         };
 
         let preflight = (|| -> anyhow::Result<()> {
-            anyhow::ensure!(
-                self.microvm.active,
-                "guest-requested snapshot capture requires the microVM profile"
-            );
-            anyhow::ensure!(
-                matches!(
-                    self.microvm.source_hypervisor.as_str(),
-                    "kvm" | "mshv" | "whp"
-                ),
-                "microVM snapshot source backend must be KVM, MSHV, or WHP"
-            );
-            anyhow::ensure!(
-                self.microvm.resources.sandbox_block_sources.is_empty()
-                    || (self.microvm.resources.sandbox_block_sources.len() == 2
-                        && self
-                            .microvm
-                            .resources
-                            .sandbox_block_sources
-                            .last()
-                            .is_some_and(|source| {
-                                source.role
-                                    == openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch
-                            })),
-                "microVM snapshot requires either no blocks or a distro layer and scratch"
-            );
-            if self.microvm.resources.sandbox_block_sources.is_empty() {
-                anyhow::ensure!(
-                    self.microvm.snapshot_tier.is_none(),
-                    "blockless microVM snapshot capture does not use a tier"
-                );
-            } else {
-                let tier = self
-                    .microvm
-                    .snapshot_tier
-                    .context("microVM sandbox snapshot capture requires a tier")?;
-                let paired_scratch = scratch_policy
-                    == chipset_resources::microvm::MicrovmSnapshotScratchPolicy::Paired;
-                anyhow::ensure!(
-                    paired_scratch == tier.requires_paired_scratch(),
-                    "snapshot tier '{}' requires {} scratch capture",
-                    tier.manifest_name(),
-                    if tier.requires_paired_scratch() {
-                        "paired"
-                    } else {
-                        "fresh"
-                    }
-                );
-            }
+            self.microvm.validate_snapshot_capture(scratch_policy)?;
             anyhow::ensure!(
                 fs_err::symlink_metadata(&destination)
                     .is_err_and(|error| { error.kind() == std::io::ErrorKind::NotFound }),
@@ -207,10 +262,6 @@ impl VmController {
                     "automatic snapshot memory backing path changed unexpectedly"
                 );
             }
-            anyhow::ensure!(
-                self.microvm.effective_command_line.is_some(),
-                "microVM snapshot capture requires an effective command line"
-            );
             Ok(())
         })();
         if let Err(error) = preflight {
@@ -301,6 +352,7 @@ impl VmController {
                 generation,
                 self.microvm.snapshot_scratch_restore_mode.manifest_name(),
             )?;
+            let scratch_file = self.microvm.snapshot_scratch_file(&blocks)?;
             let machine_contract = openvmm_helpers::snapshot::microvm::microvm_machine_contract(
                 &self.microvm.source_hypervisor,
                 openvmm_helpers::snapshot::microvm::MICROVM_BOOT_LAYOUT_VERSION,
@@ -379,21 +431,6 @@ impl VmController {
                     ..Default::default()
                 },
             );
-            let scratch_file = (!self.microvm.resources.sandbox_block_sources.is_empty()
-                && scratch_policy
-                    == chipset_resources::microvm::MicrovmSnapshotScratchPolicy::Paired)
-                .then(|| {
-                    self.microvm
-                        .resources
-                        .sandbox_block_sources
-                        .iter()
-                        .find(|source| {
-                            source.role == openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch
-                        })
-                        .and_then(|source| source.file.as_ref())
-                        .context("paired snapshot lost its scratch backing handle")
-                })
-                .transpose()?;
             let publication = openvmm_defs::profile::ProfileSpan::start();
             let write_result = if self.microvm.snapshot_memory_file.is_some() {
                 openvmm_helpers::snapshot::publish::write_snapshot_from_owned_memory_and_scratch_files(
@@ -539,9 +576,181 @@ impl VmController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli_args::microvm::SnapshotTierCli;
     use crate::microvm::output::MicrovmOutputDrain;
+    use crate::storage_builder::microvm::MicrovmSandboxBlockSource;
+    use crate::storage_builder::microvm::capture_snapshot_block_contract;
+    use chipset_resources::microvm::MicrovmSnapshotScratchPolicy;
     use futures::executor::block_on;
+    use openvmm_defs::microvm::MicrovmSandboxBlockRole;
     use test_with_tracing::test;
+
+    fn block_source(role: MicrovmSandboxBlockRole) -> MicrovmSandboxBlockSource {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(512).unwrap();
+        MicrovmSandboxBlockSource {
+            role,
+            read_only: role.is_read_only(),
+            length: 512,
+            logical_block_size: 512,
+            physical_block_size: 4096,
+            file: Some(file),
+        }
+    }
+
+    fn ram_upper_controller(tier: SnapshotTierCli) -> MicrovmController {
+        MicrovmController {
+            active: true,
+            source_hypervisor: "kvm".to_owned(),
+            effective_command_line: Some(format!(
+                "nvx_overlay_upper=ramfs nvx_snapshot_tier={}",
+                tier.manifest_name()
+            )),
+            snapshot_tier: Some(tier),
+            snapshot_generation_id: Some([0x11; 16]),
+            resources: MicrovmResources {
+                sandbox_block_sources: vec![block_source(MicrovmSandboxBlockRole::Distro)],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ram_upper_capture_preflight_requires_one_bound_distro() {
+        for tier in [
+            SnapshotTierCli::WorkloadStart,
+            SnapshotTierCli::InstanceCheckpoint,
+        ] {
+            let mut controller = ram_upper_controller(tier);
+            controller
+                .validate_snapshot_capture(MicrovmSnapshotScratchPolicy::Paired)
+                .unwrap();
+            assert!(
+                controller
+                    .validate_snapshot_capture(MicrovmSnapshotScratchPolicy::Fresh)
+                    .is_err()
+            );
+            for generation in [None, Some([0; 16])] {
+                controller.snapshot_generation_id = generation;
+                assert!(
+                    controller
+                        .validate_snapshot_capture(MicrovmSnapshotScratchPolicy::Paired)
+                        .is_err()
+                );
+            }
+            controller.snapshot_generation_id = Some([0x11; 16]);
+            controller
+                .resources
+                .sandbox_block_sources
+                .push(block_source(MicrovmSandboxBlockRole::Scratch));
+            assert!(
+                controller
+                    .validate_snapshot_capture(MicrovmSnapshotScratchPolicy::Paired)
+                    .is_err()
+            );
+            controller.resources.sandbox_block_sources.pop();
+            controller.resources.sandbox_block_sources[0].file = None;
+            assert!(
+                controller
+                    .validate_snapshot_capture(MicrovmSnapshotScratchPolicy::Paired)
+                    .is_err()
+            );
+        }
+        for tier in [None, Some(SnapshotTierCli::Platform)] {
+            let mut controller = ram_upper_controller(SnapshotTierCli::WorkloadStart);
+            controller.snapshot_tier = tier;
+            for policy in [
+                MicrovmSnapshotScratchPolicy::Fresh,
+                MicrovmSnapshotScratchPolicy::Paired,
+            ] {
+                assert!(controller.validate_snapshot_capture(policy).is_err());
+            }
+        }
+        for command_line in [
+            "nvx_snapshot_tier=workload-start",
+            "nvx_overlay_upper",
+            "nvx_overlay_upper=ramfs nvx_overlay_upper=ramfs",
+        ] {
+            let mut controller = ram_upper_controller(SnapshotTierCli::WorkloadStart);
+            controller.effective_command_line = Some(command_line.to_owned());
+            assert!(
+                controller
+                    .validate_snapshot_capture(MicrovmSnapshotScratchPolicy::Paired)
+                    .is_err()
+            );
+        }
+        let mut controller = ram_upper_controller(SnapshotTierCli::WorkloadStart);
+        controller.resources.sandbox_block_sources[0].read_only = false;
+        assert!(
+            controller
+                .validate_snapshot_capture(MicrovmSnapshotScratchPolicy::Paired)
+                .is_err()
+        );
+        controller.resources.sandbox_block_sources.clear();
+        assert!(
+            controller
+                .validate_snapshot_capture(MicrovmSnapshotScratchPolicy::Paired)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ram_upper_paired_request_supplies_no_scratch_file() {
+        for tier in [
+            SnapshotTierCli::WorkloadStart,
+            SnapshotTierCli::InstanceCheckpoint,
+        ] {
+            let controller = ram_upper_controller(tier);
+            controller
+                .validate_snapshot_capture(MicrovmSnapshotScratchPolicy::Paired)
+                .unwrap();
+            let blocks = capture_snapshot_block_contract(
+                &controller.resources.sandbox_block_sources,
+                MicrovmSnapshotScratchPolicy::Paired,
+                controller.snapshot_generation_id,
+                controller.snapshot_scratch_restore_mode.manifest_name(),
+            )
+            .unwrap();
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].identity, [0x11; 16]);
+            assert!(blocks[0].artifact.is_empty());
+            assert!(blocks[0].restore_mode.is_empty());
+            assert!(controller.snapshot_scratch_file(&blocks).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn paired_capture_requires_its_declared_scratch_file() {
+        let mut controller = ram_upper_controller(SnapshotTierCli::WorkloadStart);
+        controller
+            .resources
+            .sandbox_block_sources
+            .push(block_source(MicrovmSandboxBlockRole::Scratch));
+        let blocks = capture_snapshot_block_contract(
+            &controller.resources.sandbox_block_sources,
+            MicrovmSnapshotScratchPolicy::Paired,
+            controller.snapshot_generation_id,
+            controller.snapshot_scratch_restore_mode.manifest_name(),
+        )
+        .unwrap();
+        let scratch = controller.resources.sandbox_block_sources[1]
+            .file
+            .as_ref()
+            .unwrap();
+        assert!(std::ptr::eq(
+            controller.snapshot_scratch_file(&blocks).unwrap().unwrap(),
+            scratch
+        ));
+        controller.resources.sandbox_block_sources[1].file = None;
+        assert_eq!(
+            controller
+                .snapshot_scratch_file(&blocks)
+                .unwrap_err()
+                .to_string(),
+            "paired snapshot lost its scratch backing handle"
+        );
+    }
 
     #[test]
     fn successful_drain_preserves_guest_exit_status() {

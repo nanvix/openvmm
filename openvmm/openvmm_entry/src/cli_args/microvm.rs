@@ -364,6 +364,7 @@ pub struct MicrovmCli {
     pub snapshot_generation_id: Option<SnapshotGenerationIdCli>,
 
     /// Restore-time materialization policy recorded for paired scratch.
+    /// Not supported for RAM-upper snapshots, which have no scratch.
     #[clap(
         long,
         value_enum,
@@ -853,9 +854,22 @@ impl Options {
             openvmm_defs::microvm::ramfs_overlay_requested(&self.cmdline.join(" "))?;
         if ramfs_overlay {
             anyhow::ensure!(
-                self.microvm.snapshot_destination.is_none() && self.restore_snapshot.is_none(),
-                "microVM RAM-backed overlay does not support snapshot or restore"
+                self.restore_snapshot.is_none(),
+                "microVM restore takes its command line from the snapshot; do not pass --cmdline"
             );
+            anyhow::ensure!(
+                self.microvm.snapshot_scratch_restore_mode.is_none(),
+                "--snapshot-scratch-restore-mode does not apply to a RAM-upper snapshot"
+            );
+            if self.microvm.snapshot_destination.is_some() {
+                anyhow::ensure!(
+                    matches!(
+                        self.microvm.snapshot_tier,
+                        Some(SnapshotTierCli::WorkloadStart | SnapshotTierCli::InstanceCheckpoint)
+                    ),
+                    "microVM RAM-backed overlay snapshot requires --snapshot-tier workload-start or instance-checkpoint"
+                );
+            }
         }
         anyhow::ensure!(
             openvmm_defs::microvm::microvm_processor_count_supported(self.processors),
@@ -2035,7 +2049,7 @@ mod tests {
 
     #[cfg(guest_arch = "x86_64")]
     #[test]
-    fn test_microvm_ramfs_overlay_requires_one_distro_and_no_snapshot() {
+    fn test_microvm_ramfs_overlay_requires_one_distro_and_workload_snapshot() {
         let valid = Options::try_parse_from([
             "openvmm",
             "--machine",
@@ -2047,6 +2061,58 @@ mod tests {
         ])
         .unwrap();
         valid.validate_microvm_options().unwrap();
+
+        for tier in ["workload-start", "instance-checkpoint"] {
+            let mut capture = Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--cmdline",
+                "quiet nvx_overlay_upper=ramfs",
+                "--microvm-sandbox-block",
+                "distro:mem:1M,ro",
+                "--snapshot-destination",
+                "snapshot",
+                "--snapshot-tier",
+                tier,
+                "--snapshot-generation-id",
+                "00112233445566778899aabbccddeeff",
+            ])
+            .unwrap();
+            capture.validate_microvm_options().unwrap();
+            capture.microvm.snapshot_generation_id = None;
+            assert!(
+                capture
+                    .validate_microvm_options()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("requires --snapshot-generation-id")
+            );
+        }
+        for tier in [None, Some("platform")] {
+            let mut args = vec![
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--cmdline",
+                "nvx_overlay_upper=ramfs",
+                "--microvm-sandbox-block",
+                "distro:mem:1M,ro",
+                "--snapshot-destination",
+                "snapshot",
+                "--snapshot-generation-id",
+                "00112233445566778899aabbccddeeff",
+            ];
+            if let Some(tier) = tier {
+                args.extend(["--snapshot-tier", tier]);
+            }
+            assert!(
+                Options::try_parse_from(args)
+                    .unwrap()
+                    .validate_microvm_options()
+                    .is_err()
+            );
+        }
 
         for args in [
             vec![
@@ -2330,6 +2396,81 @@ mod tests {
         ))
         .unwrap();
         resume.validate_microvm_options().unwrap();
+
+        for tier in ["workload-start", "instance-checkpoint"] {
+            for mode in ["private-copy", "copy-on-write", "direct-claimed"] {
+                let mut ram_upper = Options::try_parse_from(capture(
+                    tier,
+                    &[
+                        "--snapshot-generation-id",
+                        GENERATION,
+                        "--snapshot-scratch-restore-mode",
+                        mode,
+                    ],
+                ))
+                .unwrap();
+                ram_upper.microvm.microvm_sandbox_block.truncate(1);
+                ram_upper.cmdline.push("nvx_overlay_upper=ramfs".to_owned());
+                assert_eq!(
+                    ram_upper
+                        .validate_microvm_options()
+                        .unwrap_err()
+                        .to_string(),
+                    "--snapshot-scratch-restore-mode does not apply to a RAM-upper snapshot"
+                );
+            }
+        }
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_workload_capture_refuses_live_network_attachments() {
+        let capture = [
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--snapshot-destination",
+            "snapshot",
+            "--snapshot-tier",
+            "workload-start",
+            "--snapshot-generation-id",
+            "00112233445566778899aabbccddeeff",
+            "--cmdline",
+            "nvx_overlay_upper=ramfs",
+            "--microvm-sandbox-block",
+            "distro:mem:1M,ro",
+            "--net",
+            "10.0.0.2/24",
+            "--network-profile",
+            "portable",
+            "--network-egress",
+            "allow",
+        ];
+        Options::try_parse_from(capture)
+            .unwrap()
+            .validate_microvm_options()
+            .unwrap();
+        for extra in [
+            &["--network-ingress", "allow"][..],
+            &["--host-loopback", "allow"],
+            &[
+                "--host-loopback",
+                "allow",
+                "--host-loopback-forward",
+                "tcp:3000:8080",
+            ],
+        ] {
+            let options =
+                Options::try_parse_from(capture.into_iter().chain(extra.iter().copied())).unwrap();
+            assert!(
+                options
+                    .validate_microvm_options()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("live host attachments"),
+                "{extra:?}"
+            );
+        }
     }
 
     #[cfg(guest_arch = "x86_64")]
