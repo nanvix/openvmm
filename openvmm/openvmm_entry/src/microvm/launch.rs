@@ -13,6 +13,7 @@ use crate::cli_args::microvm::MachineProfileCli;
 use crate::cli_args::microvm::SnapshotScratchRestoreModeCli;
 use crate::vm_controller::MicrovmController;
 use anyhow::Context;
+use chipset_resources::microvm::MicrovmSnapshotBoundary;
 use chipset_resources::microvm::MicrovmSnapshotBoundaryRequest;
 use chipset_resources::microvm::MicrovmSnapshotScratchPolicy;
 use openvmm_defs::config::Config;
@@ -188,14 +189,14 @@ impl MicrovmLaunch {
         self.resources.restore_packet_selected.take()
     }
 
-    /// Creates the channels that carry guest-requested snapshot boundaries from
-    /// the VM worker to the VM controller.
+    /// Creates the channels that carry restore-acknowledgement and capture
+    /// boundaries from the VM worker to the VM controller.
     pub(crate) fn snapshot_channels(
         &mut self,
     ) -> (
         Option<mesh::Receiver<MicrovmSnapshotBoundaryRequest>>,
-        Option<mesh::Sender<MicrovmSnapshotScratchPolicy>>,
-        Option<mesh::Receiver<MicrovmSnapshotScratchPolicy>>,
+        Option<mesh::Sender<MicrovmSnapshotBoundary>>,
+        Option<mesh::Receiver<MicrovmSnapshotBoundary>>,
     ) {
         let snapshot_boundary_requests = self.resources.snapshot_requests.take();
         let (snapshot_ready, snapshot_requests) = if snapshot_boundary_requests.is_some() {
@@ -292,7 +293,7 @@ impl MicrovmLaunch {
         self,
         opt: &Options,
         source_hypervisor: String,
-        snapshot_requests: Option<mesh::Receiver<MicrovmSnapshotScratchPolicy>>,
+        snapshot_requests: Option<mesh::Receiver<MicrovmSnapshotBoundary>>,
     ) -> MicrovmController {
         MicrovmController {
             active: self.active,

@@ -18,6 +18,24 @@ pub enum MicrovmSnapshotScratchPolicy {
     Paired,
 }
 
+/// Why the worker holds a microVM at an exact post-OUT boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, MeshPayload)]
+pub enum MicrovmSnapshotBoundaryKind {
+    /// The guest acknowledged a restore while host input was gated.
+    RestoreAck,
+    /// The guest requested a capture while host input was not restore-gated.
+    CaptureRequest,
+}
+
+/// An established microVM boundary reported by the worker to its controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, MeshPayload)]
+pub struct MicrovmSnapshotBoundary {
+    /// Whether this boundary acknowledges a restore or requests a capture.
+    pub kind: MicrovmSnapshotBoundaryKind,
+    /// Scratch handling requested by the guest at this boundary.
+    pub scratch_policy: MicrovmSnapshotScratchPolicy,
+}
+
 /// Worker-local request used to establish the exact post-OUT snapshot boundary.
 #[derive(MeshPayload)]
 pub struct MicrovmSnapshotBoundaryRequest {

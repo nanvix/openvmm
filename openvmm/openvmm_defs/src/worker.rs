@@ -74,9 +74,8 @@ pub struct VmWorkerParameters {
     /// Deferred microVM PMIO requests awaiting an exact post-OUT boundary.
     pub snapshot_boundary_requests:
         Option<mesh::Receiver<chipset_resources::microvm::MicrovmSnapshotBoundaryRequest>>,
-    /// Notifies the controller after the worker establishes the boundary.
-    pub snapshot_ready:
-        Option<mesh::Sender<chipset_resources::microvm::MicrovmSnapshotScratchPolicy>>,
+    /// Reports an established restore-acknowledgement or capture boundary.
+    pub snapshot_ready: Option<mesh::Sender<chipset_resources::microvm::MicrovmSnapshotBoundary>>,
     /// The time ABI inputs of a restored microVM, validated by the
     /// controller.
     pub restore_time: Option<crate::time_abi::RestoreTimeInput>,

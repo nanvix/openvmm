@@ -14,8 +14,9 @@ use crate::partition::HvlitePartition;
 use crate::worker::memory_layout::ChipsetMmioRanges;
 use anyhow::Context;
 use chipset_device_resources::IRQ_LINE_SET;
+use chipset_resources::microvm::MicrovmSnapshotBoundary;
+use chipset_resources::microvm::MicrovmSnapshotBoundaryKind;
 use chipset_resources::microvm::MicrovmSnapshotBoundaryRequest;
-use chipset_resources::microvm::MicrovmSnapshotScratchPolicy;
 use guestmem::GuestMemory;
 use hvdef::Vtl;
 use membacking::FileMappingMode;
@@ -128,8 +129,8 @@ pub(super) type SnapshotBoundaryEvent = Result<MicrovmSnapshotBoundaryRequest, m
 pub(super) struct SnapshotBoundary {
     /// Deferred snapshot PMIO requests awaiting an exact post-OUT boundary.
     requests: Option<mesh::Receiver<MicrovmSnapshotBoundaryRequest>>,
-    /// Notifies the controller after the worker establishes a boundary.
-    ready: Option<mesh::Sender<MicrovmSnapshotScratchPolicy>>,
+    /// Reports an established restore-acknowledgement or capture boundary.
+    ready: Option<mesh::Sender<MicrovmSnapshotBoundary>>,
     /// Holds the vCPUs stopped while a boundary is active.
     stop_guard: Option<StopGuard>,
     /// Completes the guest's snapshot transaction when the boundary is released.
@@ -209,6 +210,11 @@ impl LoadedVm {
             return true;
         };
 
+        let kind = if self.snapshot_restore.input_gated {
+            MicrovmSnapshotBoundaryKind::RestoreAck
+        } else {
+            MicrovmSnapshotBoundaryKind::CaptureRequest
+        };
         if self.snapshot_restore.input_gated {
             // A boundary under the armed post-restore input gate is the
             // guest's acknowledgement of the restore. One that the run loop
@@ -264,7 +270,10 @@ impl LoadedVm {
                 );
                 self.snapshot_boundary.stop_guard = Some(stop_guard);
                 self.snapshot_boundary.transaction_complete = Some(request.transaction_complete);
-                snapshot_ready.send(request.scratch_policy);
+                snapshot_ready.send(MicrovmSnapshotBoundary {
+                    kind,
+                    scratch_policy: request.scratch_policy,
+                });
                 true
             }
             Err(error) => {

@@ -21,9 +21,9 @@ pub(crate) struct MicrovmController {
     pub(crate) snapshot_memory_handle: Option<std::fs::File>,
     /// Immutable RAM capacity reserved in captured snapshots.
     pub(crate) memory_capacity: Option<u64>,
-    /// Guest-requested snapshot boundaries released by the VM worker.
+    /// Restore-acknowledgement or capture boundaries established by the VM worker.
     pub(crate) snapshot_requests:
-        Option<mesh::Receiver<chipset_resources::microvm::MicrovmSnapshotScratchPolicy>>,
+        Option<mesh::Receiver<chipset_resources::microvm::MicrovmSnapshotBoundary>>,
     /// Directory receiving a guest-requested snapshot.
     pub(crate) snapshot_destination: Option<PathBuf>,
     /// Sandbox capture tier of a guest-requested snapshot.
@@ -222,8 +222,9 @@ impl VmController {
 
     pub(super) async fn handle_guest_snapshot_request(
         &mut self,
-        scratch_policy: chipset_resources::microvm::MicrovmSnapshotScratchPolicy,
+        boundary: chipset_resources::microvm::MicrovmSnapshotBoundary,
     ) -> GuestSnapshotAction {
+        let scratch_policy = boundary.scratch_policy;
         let Some(destination) = self.microvm.snapshot_destination.clone() else {
             tracelimit::warn_ratelimited!(
                 "ignoring microVM snapshot request because no destination is configured"

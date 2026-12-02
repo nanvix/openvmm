@@ -13,9 +13,9 @@ use anyhow::Context;
 use chipset_resources::microvm::MicrovmPortbHandle;
 use chipset_resources::microvm::MicrovmPortbTimeAbi;
 use chipset_resources::microvm::MicrovmShutdownHandle;
+use chipset_resources::microvm::MicrovmSnapshotBoundary;
 use chipset_resources::microvm::MicrovmSnapshotBoundaryRequest;
 use chipset_resources::microvm::MicrovmSnapshotRequestHandle;
-use chipset_resources::microvm::MicrovmSnapshotScratchPolicy;
 use chipset_resources::pit::PitDeviceHandle;
 use cpu_profile::HostCpuSignature;
 use mesh::rpc::RpcSend;
@@ -48,9 +48,9 @@ pub(super) struct RuntimeResources {
     output: mesh::Receiver<Vec<u8>>,
     /// The output that followed the marker of the latest wait.
     unread: Vec<u8>,
-    /// The guest-requested snapshot boundaries that the VM worker reports,
+    /// The restore-acknowledgement or capture boundaries that the VM worker reports,
     /// when the test is the VM's snapshot controller.
-    snapshot_boundaries: Option<mesh::Receiver<MicrovmSnapshotScratchPolicy>>,
+    snapshot_boundaries: Option<mesh::Receiver<MicrovmSnapshotBoundary>>,
     /// The VM worker's ends of the snapshot boundary channels, until the
     /// worker launches.
     worker_snapshot_channels: Option<SnapshotBoundaryChannels>,
@@ -64,9 +64,8 @@ pub(super) struct RuntimeResources {
 pub(crate) struct SnapshotBoundaryChannels {
     /// The guest's snapshot requests, from the snapshot-request port.
     pub(crate) requests: mesh::Receiver<MicrovmSnapshotBoundaryRequest>,
-    /// Reports each boundary that the worker establishes to the snapshot
-    /// controller.
-    pub(crate) ready: mesh::Sender<MicrovmSnapshotScratchPolicy>,
+    /// Reports each restore-acknowledgement or capture boundary to the controller.
+    pub(crate) ready: mesh::Sender<MicrovmSnapshotBoundary>,
 }
 
 impl PetriVmConfigOpenVmm {
@@ -605,10 +604,10 @@ impl PetriVmInner {
     }
 
     /// Waits for the VM worker to hold a guest snapshot request at its
-    /// snapshot boundary, and returns the request's scratch policy.
+    /// snapshot boundary, and returns its kind and requested scratch policy.
     pub(super) async fn wait_for_microvm_snapshot_boundary(
         &mut self,
-    ) -> anyhow::Result<MicrovmSnapshotScratchPolicy> {
+    ) -> anyhow::Result<MicrovmSnapshotBoundary> {
         let boundaries = self
             .resources
             .microvm

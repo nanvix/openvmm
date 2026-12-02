@@ -33,6 +33,7 @@ inspect_proto.workspace = true
 initrd_cpio.workspace = true
 
 get_resources.workspace = true
+chipset_resources.workspace = true
 openvmm_defs.workspace = true
 openvmm_helpers.workspace = true
 disk_backend_resources.workspace = true

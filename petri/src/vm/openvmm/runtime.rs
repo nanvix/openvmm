@@ -17,7 +17,7 @@ use crate::worker::Worker;
 use anyhow::Context;
 use async_trait::async_trait;
 use chipset_resources::acpi_power_button::PowerButtonRpc;
-use chipset_resources::microvm::MicrovmSnapshotScratchPolicy;
+use chipset_resources::microvm::MicrovmSnapshotBoundary;
 use framebuffer::View;
 use futures::FutureExt;
 use futures_concurrency::future::Race;
@@ -416,11 +416,11 @@ impl PetriVmOpenVmm {
     petri_vm_fn!(
         /// Wait for the VM worker to hold a guest snapshot request of a microVM
         /// at its snapshot boundary, with the vCPUs stopped, and return the
-        /// request's scratch policy. The test must be the VM's snapshot
+        /// boundary's kind and requested scratch policy. The test must be the VM's snapshot
         /// controller, as
         /// [`PetriVmConfigOpenVmm::with_microvm_snapshot_boundary`](super::PetriVmConfigOpenVmm::with_microvm_snapshot_boundary)
         /// makes it.
-        pub async fn wait_for_microvm_snapshot_boundary(&mut self) -> anyhow::Result<MicrovmSnapshotScratchPolicy>
+        pub async fn wait_for_microvm_snapshot_boundary(&mut self) -> anyhow::Result<MicrovmSnapshotBoundary>
     );
     petri_vm_fn!(
         /// Quiesce a microVM for the snapshot of its boundary, as a snapshot

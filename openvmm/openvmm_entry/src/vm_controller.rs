@@ -194,7 +194,7 @@ impl VmController {
             Worker(WorkerEvent),
             VncWorker(WorkerEvent),
             Halt(HaltReason),
-            SnapshotRequest(chipset_resources::microvm::MicrovmSnapshotScratchPolicy),
+            SnapshotRequest(chipset_resources::microvm::MicrovmSnapshotBoundary),
         }
 
         let mut quit = false;
@@ -351,8 +351,8 @@ impl VmController {
                         }
                     }
                 }
-                Event::SnapshotRequest(scratch_policy) => {
-                    let action = self.handle_guest_snapshot_request(scratch_policy).await;
+                Event::SnapshotRequest(boundary) => {
+                    let action = self.handle_guest_snapshot_request(boundary).await;
                     if let GuestSnapshotAction::Terminate { exit_code } = action {
                         event_send.send(VmControllerEvent::ExitRequested { code: exit_code });
                         break;

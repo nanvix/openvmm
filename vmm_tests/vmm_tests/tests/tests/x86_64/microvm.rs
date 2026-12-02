@@ -4,6 +4,9 @@
 //! microVM lifecycle integration tests.
 
 use anyhow::Context;
+use chipset_resources::microvm::MicrovmSnapshotBoundary;
+use chipset_resources::microvm::MicrovmSnapshotBoundaryKind;
+use chipset_resources::microvm::MicrovmSnapshotScratchPolicy;
 use mesh::CancelContext;
 use openvmm_defs::rpc::SnapshotQuiesceError;
 use pal_async::DefaultDriver;
@@ -163,14 +166,15 @@ async fn run_snapshot_controller_guest(
 }
 
 /// Waits for the VM worker to hold the guest's snapshot request at a snapshot
-/// boundary.
-async fn wait_for_snapshot_boundary(vm: &mut PetriVm<OpenVmmPetriBackend>) -> anyhow::Result<()> {
+/// boundary, returning its kind and requested scratch policy.
+async fn wait_for_snapshot_boundary(
+    vm: &mut PetriVm<OpenVmmPetriBackend>,
+) -> anyhow::Result<MicrovmSnapshotBoundary> {
     CancelContext::new()
         .with_timeout(BOOT_TIMEOUT)
         .until_cancelled(vm.backend().wait_for_microvm_snapshot_boundary())
         .await
-        .context("the guest's snapshot request reached no snapshot boundary")??;
-    Ok(())
+        .context("the guest's snapshot request reached no snapshot boundary")?
 }
 
 /// Waits for the guest to write `marker` to portb, failing with `failure`.
@@ -241,7 +245,13 @@ async fn snapshot_boundary_release_and_rollback(
     )
     .await?;
 
-    wait_for_snapshot_boundary(&mut vm).await?;
+    assert_eq!(
+        wait_for_snapshot_boundary(&mut vm).await?,
+        MicrovmSnapshotBoundary {
+            kind: MicrovmSnapshotBoundaryKind::CaptureRequest,
+            scratch_policy: MicrovmSnapshotScratchPolicy::Fresh,
+        }
+    );
     vm.backend()
         .resume()
         .await
@@ -254,7 +264,10 @@ async fn snapshot_boundary_release_and_rollback(
     )
     .await?;
 
-    wait_for_snapshot_boundary(&mut vm).await?;
+    assert_eq!(
+        wait_for_snapshot_boundary(&mut vm).await?.kind,
+        MicrovmSnapshotBoundaryKind::CaptureRequest
+    );
     let snapshot = vm
         .backend()
         .quiesce_microvm_for_snapshot()
@@ -300,7 +313,10 @@ async fn snapshot_quiesce_resumes_only_on_rollback(
     )
     .await?;
 
-    wait_for_snapshot_boundary(&mut vm).await?;
+    assert_eq!(
+        wait_for_snapshot_boundary(&mut vm).await?.kind,
+        MicrovmSnapshotBoundaryKind::CaptureRequest
+    );
     let snapshot = vm
         .backend()
         .quiesce_microvm_for_snapshot()
@@ -467,7 +483,10 @@ async fn restore_gate_deadline_ends_at_the_acknowledgement(
     // the launch returned.
     let deadline = Instant::now() + GATE_TIMEOUT;
 
-    wait_for_snapshot_boundary(&mut vm).await?;
+    assert_eq!(
+        wait_for_snapshot_boundary(&mut vm).await?.kind,
+        MicrovmSnapshotBoundaryKind::RestoreAck
+    );
     PolledTimer::new(&driver)
         .sleep_until(deadline + RELEASE_DELAY)
         .await;
