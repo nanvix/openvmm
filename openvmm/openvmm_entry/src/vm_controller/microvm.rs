@@ -21,6 +21,8 @@ pub(crate) struct MicrovmController {
     pub(crate) active: bool,
     /// Exact open handle of the file backing guest RAM for snapshot capture.
     pub(crate) snapshot_memory_handle: Option<std::fs::File>,
+    /// Manifest-aware successor policy, absent on a cold capture.
+    pub(crate) recapture: Option<crate::microvm::RecapturePlan>,
     /// Immutable RAM capacity reserved in captured snapshots.
     pub(crate) memory_capacity: Option<u64>,
     /// Restore-acknowledgement or capture boundaries established by the VM worker.
@@ -263,12 +265,13 @@ impl SnapshotBoundaryController<'_> {
 
         let preflight = (|| -> anyhow::Result<()> {
             self.microvm.validate_snapshot_capture(scratch_policy)?;
-            anyhow::ensure!(
-                fs_err::symlink_metadata(&destination)
-                    .is_err_and(|error| { error.kind() == std::io::ErrorKind::NotFound }),
-                "snapshot destination already exists or cannot be inspected: {}",
-                destination.display()
-            );
+            crate::microvm::validate_snapshot_destination(
+                &destination,
+                self.microvm
+                    .recapture
+                    .as_ref()
+                    .map(|plan| plan.source_directory.as_path()),
+            )?;
             let memory_path = self
                 .memory_backing_file
                 .context("microVM snapshot capture requires file-backed RAM")?;

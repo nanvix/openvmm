@@ -23,7 +23,6 @@ use openvmm_defs::microvm::MicrovmNetworkConfig;
 use openvmm_defs::worker::SharedMemoryFd;
 use openvmm_helpers::snapshot::SnapshotManifest;
 use openvmm_helpers::snapshot::microvm::MicrovmFilesystemSource;
-use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -37,6 +36,8 @@ pub(crate) struct MicrovmLaunch {
     network: Option<MicrovmNetworkConfig>,
     filesystems: Vec<MicrovmFilesystemConfig>,
     snapshot_destination: Option<PathBuf>,
+    snapshot_tier: Option<crate::cli_args::microvm::SnapshotTierCli>,
+    memory_capacity: Option<u64>,
     snapshot_generation_id: Option<[u8; 16]>,
     snapshot_scratch_restore_mode: SnapshotScratchRestoreModeCli,
     snapshot_memory_file: Option<tempfile::NamedTempFile>,
@@ -68,6 +69,15 @@ impl MicrovmLaunch {
                 std::env::current_dir().unwrap_or_default().join(path)
             }
         });
+        if let Some(destination) = &snapshot_destination {
+            super::validate_snapshot_destination(
+                destination,
+                restore
+                    .recapture
+                    .as_ref()
+                    .map(|plan| plan.source_directory.as_path()),
+            )?;
+        }
         for root_path in resources
             .filesystem
             .iter()
@@ -87,20 +97,6 @@ impl MicrovmLaunch {
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            let parent_metadata = fs_err::symlink_metadata(parent).with_context(|| {
-                format!("failed to inspect snapshot parent {}", parent.display())
-            })?;
-            anyhow::ensure!(
-                parent_metadata.file_type().is_dir(),
-                "snapshot parent is not a directory: {}",
-                parent.display()
-            );
-            anyhow::ensure!(
-                fs_err::symlink_metadata(destination)
-                    .is_err_and(|error| { error.kind() == io::ErrorKind::NotFound }),
-                "snapshot destination already exists or cannot be inspected: {}",
-                destination.display()
-            );
             let file = tempfile::Builder::new()
                 .prefix(".openvmm-microvm-memory-")
                 .tempfile_in(parent)
@@ -134,6 +130,26 @@ impl MicrovmLaunch {
             None
         };
 
+        let (snapshot_tier, snapshot_generation_id, snapshot_scratch_restore_mode, memory_capacity) =
+            if let Some(plan) = &restore.recapture {
+                (
+                    plan.tier,
+                    plan.generation,
+                    plan.scratch_restore_mode,
+                    plan.memory_capacity,
+                )
+            } else {
+                (
+                    opt.microvm.snapshot_tier,
+                    opt.microvm
+                        .snapshot_generation_id
+                        .map(|generation| generation.0),
+                    opt.microvm
+                        .snapshot_scratch_restore_mode
+                        .unwrap_or_default(),
+                    opt.microvm.memory_capacity.map(|capacity| capacity.0),
+                )
+            };
         Ok(Self {
             active: opt.machine == MachineProfileCli::Microvm,
             effective_command_line,
@@ -141,14 +157,10 @@ impl MicrovmLaunch {
             network: vm_config.microvm.network.clone(),
             filesystems: vm_config.microvm.filesystems.clone(),
             snapshot_destination,
-            snapshot_generation_id: opt
-                .microvm
-                .snapshot_generation_id
-                .map(|generation| generation.0),
-            snapshot_scratch_restore_mode: opt
-                .microvm
-                .snapshot_scratch_restore_mode
-                .unwrap_or(SnapshotScratchRestoreModeCli::PrivateCopy),
+            snapshot_tier,
+            memory_capacity,
+            snapshot_generation_id,
+            snapshot_scratch_restore_mode,
             snapshot_memory_file,
             snapshot_memory_handle,
             restore,
@@ -291,17 +303,17 @@ impl MicrovmLaunch {
     /// Hands the microVM state over to the VM controller.
     pub(crate) fn into_controller(
         self,
-        opt: &Options,
+        _opt: &Options,
         source_hypervisor: String,
         snapshot_requests: Option<mesh::Receiver<MicrovmSnapshotBoundary>>,
     ) -> MicrovmController {
         MicrovmController {
             active: self.active,
             snapshot_memory_handle: self.snapshot_memory_handle,
-            memory_capacity: opt.microvm.memory_capacity.map(|capacity| capacity.0),
+            memory_capacity: self.memory_capacity,
             snapshot_requests,
             snapshot_destination: self.snapshot_destination,
-            snapshot_tier: opt.microvm.snapshot_tier,
+            snapshot_tier: self.snapshot_tier,
             snapshot_generation_id: self.snapshot_generation_id,
             snapshot_scratch_restore_mode: self.snapshot_scratch_restore_mode,
             source_hypervisor,
@@ -310,6 +322,7 @@ impl MicrovmLaunch {
             network: self.network,
             filesystems: self.filesystems,
             snapshot_memory_file: self.snapshot_memory_file,
+            recapture: self.restore.recapture,
             _private_scratch_dir: self.restore.private_scratch_dir,
         }
     }

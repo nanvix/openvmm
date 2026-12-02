@@ -1,0 +1,454 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+use super::*;
+use crate::cli_args::microvm::MachineProfileCli;
+use crate::cli_args::microvm::SnapshotGenerationIdCli;
+use crate::microvm::prepare_restore;
+use clap::Parser;
+use openvmm_defs::microvm::MICROVM_FILESYSTEM_SLOTS;
+use openvmm_defs::microvm::MicrovmSandboxBlockRole;
+use openvmm_helpers::snapshot::format;
+use openvmm_helpers::snapshot::microvm;
+use openvmm_helpers::snapshot::restore::OpenedSnapshot;
+use test_with_tracing::test;
+
+pub(crate) const PARENT_GENERATION: [u8; 16] = [0x11; 16];
+pub(crate) const NEXT_GENERATION: [u8; 16] = [0x22; 16];
+pub(crate) const MEMORY_SIZE: u64 = 128 << 20;
+
+pub(crate) struct RecaptureFixture {
+    pub(crate) directory: tempfile::TempDir,
+    pub(crate) source: PathBuf,
+    pub(crate) manifest: SnapshotManifest,
+}
+
+impl RecaptureFixture {
+    pub(crate) fn new(
+        tier: Option<SnapshotTierCli>,
+        ram_upper: bool,
+        capacity: Option<u64>,
+    ) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("A");
+        let mut command_line = format!(
+            "earlycon=xe9 {}",
+            MICROVM_FILESYSTEM_SLOTS[0].discovery_token()
+        );
+        let mut state_units = [
+            "partition",
+            "vmtime",
+            "pic",
+            "ioapic",
+            "pit",
+            "rtc",
+            "microvm-portb",
+            "microvm-shutdown",
+            "microvm-snapshot-request",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        state_units.push(format!(
+            "virtiofs-{}",
+            MICROVM_FILESYSTEM_SLOTS[0].mmio_base
+        ));
+        let mut blocks = Vec::new();
+        if let Some(tier) = tier {
+            command_line.push_str(&format!(" nvx_snapshot_tier={}", tier.manifest_name()));
+            if ram_upper {
+                command_line.push_str(" nvx_overlay_upper=ramfs");
+            }
+            for role in [
+                MicrovmSandboxBlockRole::Distro,
+                MicrovmSandboxBlockRole::Scratch,
+            ] {
+                if ram_upper && role == MicrovmSandboxBlockRole::Scratch {
+                    continue;
+                }
+                command_line.push_str(&format!(
+                    " virtio_mmio.device={:#x}@{:#x}:{}",
+                    openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
+                    role.mmio_base(),
+                    role.irq()
+                ));
+                state_units.push(format!("virtio-blk-{}", role.mmio_base()));
+                let scratch = role == MicrovmSandboxBlockRole::Scratch;
+                blocks.push(microvm::SnapshotMicrovmSandboxBlock {
+                    role: role.as_str().to_owned(),
+                    read_only: !scratch,
+                    length: 4096,
+                    logical_block_size: 512,
+                    physical_block_size: 4096,
+                    identity_kind: if tier.binds_blocks() {
+                        microvm::SNAPSHOT_BLOCK_IDENTITY_GENERATION
+                    } else if scratch {
+                        "fresh"
+                    } else {
+                        "unbound"
+                    }
+                    .to_owned(),
+                    identity: if tier.binds_blocks() {
+                        PARENT_GENERATION.to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                    artifact: if scratch && tier.binds_blocks() {
+                        format::SCRATCH_FILE_NAME.to_owned()
+                    } else {
+                        String::new()
+                    },
+                    restore_mode: if scratch && tier.binds_blocks() {
+                        microvm::SNAPSHOT_SCRATCH_RESTORE_PRIVATE_COPY.to_owned()
+                    } else {
+                        String::new()
+                    },
+                });
+            }
+        }
+        let contract = microvm::microvm_machine_contract(
+            "kvm",
+            microvm::MICROVM_BOOT_LAYOUT_VERSION,
+            command_line,
+            None,
+            None,
+            None,
+            None,
+            blocks,
+            1,
+            MEMORY_SIZE,
+            capacity,
+            state_units,
+            crate::microvm::restore::tests::test_time_contract(),
+            crate::microvm::restore::tests::test_cpu_profile(),
+        )
+        .unwrap();
+        let manifest = SnapshotManifest {
+            version: openvmm_helpers::snapshot::MANIFEST_VERSION,
+            created_at: std::time::SystemTime::now().into(),
+            openvmm_version: env!("CARGO_PKG_VERSION").to_owned(),
+            memory_size_bytes: MEMORY_SIZE,
+            vp_count: 1,
+            page_size: 4096,
+            architecture: "x86_64".to_owned(),
+            state_size_bytes: 0,
+            machine_contract: Some(contract),
+            format_magic: format::SNAPSHOT_FORMAT_MAGIC.to_vec(),
+            saved_state_schema_version: format::SAVED_STATE_SCHEMA_VERSION,
+            saved_state_root_type: format::SAVED_STATE_ROOT_TYPE.to_owned(),
+            snapshot_tier: tier
+                .map(SnapshotTierCli::manifest_name)
+                .unwrap_or_default()
+                .to_owned(),
+            restore_policy: tier
+                .map(SnapshotTierCli::restore_policy)
+                .unwrap_or_default()
+                .to_owned(),
+            consumed_config_sections: match tier {
+                None => 0,
+                Some(SnapshotTierCli::Platform) => format::SNAPSHOT_CONFIG_INVARIANTS,
+                Some(_) => {
+                    format::SNAPSHOT_CONFIG_INVARIANTS
+                        | format::SNAPSHOT_CONFIG_IMAGE_BINDING
+                        | format::SNAPSHOT_CONFIG_SANDBOX
+                }
+            },
+            snapshot_id: guid::Guid::ZERO,
+        };
+        let memory = tempfile::tempfile_in(directory.path()).unwrap();
+        memory.set_len(MEMORY_SIZE).unwrap();
+        let scratch = tempfile::tempfile_in(directory.path()).unwrap();
+        scratch.set_len(4096).unwrap();
+        let state = openvmm_defs::worker::SavedState {
+            units: Vec::new(),
+            inventory: manifest
+                .machine_contract
+                .as_ref()
+                .unwrap()
+                .state_unit_names
+                .clone(),
+        };
+        openvmm_helpers::snapshot::publish::write_snapshot_from_owned_memory_and_scratch_files(
+            &source,
+            &manifest,
+            &mesh::payload::encode(state),
+            &memory,
+            tier.filter(|tier| tier.binds_blocks() && !ram_upper)
+                .map(|_| &scratch),
+        )
+        .unwrap();
+        Self {
+            directory,
+            source,
+            manifest,
+        }
+    }
+
+    pub(crate) fn options(&self) -> Options {
+        let mut opt = Options::try_parse_from(["openvmm", "--machine", "microvm"]).unwrap();
+        opt.restore_snapshot = Some(self.source.clone());
+        opt.microvm.snapshot_destination = Some(self.directory.path().join("B"));
+        if !self.manifest.snapshot_tier.is_empty() {
+            opt.microvm.restore_generation_id = Some(SnapshotGenerationIdCli(PARENT_GENERATION));
+        }
+        if self
+            .manifest
+            .machine_contract
+            .as_ref()
+            .unwrap()
+            .microvm_sandbox_blocks
+            .len()
+            == 2
+        {
+            opt.microvm.snapshot_generation_id = Some(SnapshotGenerationIdCli(NEXT_GENERATION));
+        }
+        opt
+    }
+
+    pub(crate) fn opened(&self) -> OpenedSnapshot {
+        OpenedSnapshot::open(&self.source).unwrap()
+    }
+
+    fn assert_no_side_effects(&self) {
+        assert!(!self.source.join("resume.claim").exists());
+        let entries = fs_err::read_dir(self.directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, ["A"]);
+    }
+}
+
+#[test]
+fn recapturable_restore_policy_is_inherited() {
+    for tier in [
+        SnapshotTierCli::WorkloadStart,
+        SnapshotTierCli::InstanceCheckpoint,
+    ] {
+        for ram_upper in [false, true] {
+            for capacity in [None, Some(MEMORY_SIZE * 2)] {
+                let fixture = RecaptureFixture::new(Some(tier), ram_upper, capacity);
+                for explicit_tier in [None, Some(tier)] {
+                    let mut opt = fixture.options();
+                    opt.microvm.snapshot_tier = explicit_tier;
+                    opt.validate_microvm_options().unwrap();
+                    let restore = prepare_restore(&mut opt, Some(&fixture.opened())).unwrap();
+                    let plan = restore.recapture.as_ref().unwrap();
+                    assert_eq!(plan.tier, Some(tier));
+                    assert_eq!(plan.memory_capacity, capacity);
+                    assert_eq!(
+                        plan.generation,
+                        Some(if ram_upper {
+                            PARENT_GENERATION
+                        } else {
+                            NEXT_GENERATION
+                        })
+                    );
+                    assert_eq!(
+                        plan.scratch_restore_mode,
+                        SnapshotScratchRestoreModeCli::PrivateCopy
+                    );
+                    assert_eq!(opt.memory_size(), MEMORY_SIZE);
+                    assert_eq!(
+                        opt.microvm.restore_generation_id.unwrap().0,
+                        PARENT_GENERATION
+                    );
+                }
+                fixture.assert_no_side_effects();
+                let mut opt = fixture.options();
+                opt.microvm.snapshot_tier = Some(if tier == SnapshotTierCli::WorkloadStart {
+                    SnapshotTierCli::InstanceCheckpoint
+                } else {
+                    SnapshotTierCli::WorkloadStart
+                });
+                assert!(prepare_restore(&mut opt, Some(&fixture.opened())).is_err());
+                fixture.assert_no_side_effects();
+                for generation in [
+                    None,
+                    Some(PARENT_GENERATION),
+                    Some(NEXT_GENERATION),
+                    Some([0; 16]),
+                ] {
+                    let mut opt = fixture.options();
+                    opt.microvm.snapshot_generation_id = generation.map(SnapshotGenerationIdCli);
+                    let restore = prepare_restore(&mut opt, Some(&fixture.opened()));
+                    let accepted = if ram_upper {
+                        generation.is_none() || generation == Some(PARENT_GENERATION)
+                    } else {
+                        generation == Some(NEXT_GENERATION)
+                    };
+                    assert_eq!(
+                        restore.is_ok(),
+                        accepted,
+                        "{tier:?} RAM={ram_upper} generation={generation:?}"
+                    );
+                    drop(restore);
+                    fixture.assert_no_side_effects();
+                }
+                for generation in [None, Some(NEXT_GENERATION)] {
+                    let mut opt = fixture.options();
+                    opt.microvm.restore_generation_id = generation.map(SnapshotGenerationIdCli);
+                    assert!(prepare_restore(&mut opt, Some(&fixture.opened())).is_err());
+                    fixture.assert_no_side_effects();
+                }
+                for mode in [
+                    SnapshotScratchRestoreModeCli::PrivateCopy,
+                    SnapshotScratchRestoreModeCli::CopyOnWrite,
+                    SnapshotScratchRestoreModeCli::DirectClaimed,
+                ] {
+                    let mut opt = fixture.options();
+                    opt.microvm.snapshot_scratch_restore_mode = Some(mode);
+                    let restore = prepare_restore(&mut opt, Some(&fixture.opened()));
+                    let accepted = !ram_upper
+                        && match mode {
+                            SnapshotScratchRestoreModeCli::PrivateCopy => true,
+                            SnapshotScratchRestoreModeCli::CopyOnWrite => {
+                                cfg!(target_os = "linux") && tier == SnapshotTierCli::WorkloadStart
+                            }
+                            SnapshotScratchRestoreModeCli::DirectClaimed => {
+                                tier == SnapshotTierCli::InstanceCheckpoint
+                            }
+                        };
+                    assert_eq!(
+                        restore.is_ok(),
+                        accepted,
+                        "{tier:?} RAM={ram_upper} mode={mode:?}"
+                    );
+                    if let Ok(restore) = &restore {
+                        assert_eq!(
+                            restore.recapture.as_ref().unwrap().scratch_restore_mode,
+                            mode
+                        );
+                    }
+                    drop(restore);
+                    fixture.assert_no_side_effects();
+                }
+            }
+        }
+    }
+    let fixture = RecaptureFixture::new(None, false, None);
+    let mut opt = fixture.options();
+    let restore = prepare_restore(&mut opt, Some(&fixture.opened())).unwrap();
+    let plan = restore.recapture.as_ref().unwrap();
+    assert_eq!(plan.tier, None);
+    assert_eq!(plan.generation, None);
+    assert_eq!(plan.memory_capacity, None);
+    for change in [
+        |opt: &mut Options| opt.microvm.snapshot_tier = Some(SnapshotTierCli::WorkloadStart),
+        |opt: &mut Options| {
+            opt.microvm.snapshot_generation_id = Some(SnapshotGenerationIdCli(NEXT_GENERATION))
+        },
+        |opt: &mut Options| {
+            opt.microvm.snapshot_scratch_restore_mode =
+                Some(SnapshotScratchRestoreModeCli::PrivateCopy)
+        },
+    ] {
+        let mut opt = fixture.options();
+        change(&mut opt);
+        assert!(prepare_restore(&mut opt, Some(&fixture.opened())).is_err());
+    }
+    let platform = RecaptureFixture::new(Some(SnapshotTierCli::Platform), false, None);
+    let mut opt = platform.options();
+    assert!(prepare_restore(&mut opt, Some(&platform.opened())).is_err());
+    platform.assert_no_side_effects();
+}
+
+#[test]
+fn recapturable_restore_refuses_option_presence_before_restore_side_effects() {
+    let fixture = RecaptureFixture::new(
+        Some(SnapshotTierCli::InstanceCheckpoint),
+        false,
+        Some(MEMORY_SIZE * 2),
+    );
+    let cases: [(&str, fn(&mut Options)); 8] = [
+        ("--restore-memory", |opt| {
+            opt.microvm.restore_memory = Some(vmm_cli::MemorySize(MEMORY_SIZE))
+        }),
+        ("--restore-processors", |opt| {
+            opt.microvm.restore_processors = Some(1)
+        }),
+        ("--restore-absent-scratch", |opt| {
+            opt.microvm.restore_absent_scratch = true
+        }),
+        ("--restore-network-policy", |opt| {
+            opt.microvm.restore_network_policy = true
+        }),
+        ("--restore-activation-record", |opt| {
+            opt.microvm.restore_activation_record = Some("missing".into())
+        }),
+        ("--mount-aggregate", |opt| {
+            opt.microvm.microvm_mount_aggregate = Some("/mnt".to_owned())
+        }),
+        ("--memory-capacity", |opt| {
+            opt.microvm.memory_capacity = Some(vmm_cli::MemorySize(MEMORY_SIZE * 2))
+        }),
+        ("--machine microvm", |opt| {
+            opt.machine = MachineProfileCli::Standard
+        }),
+    ];
+    for (option, change) in cases {
+        let mut opt = fixture.options();
+        change(&mut opt);
+        assert!(
+            opt.validate_microvm_recapture_options()
+                .unwrap_err()
+                .to_string()
+                .contains(option)
+        );
+        assert!(
+            opt.validate_microvm_options()
+                .unwrap_err()
+                .to_string()
+                .contains(option)
+        );
+        let error = prepare_restore(&mut opt, Some(&fixture.opened()))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(option), "{error:#}");
+        fixture.assert_no_side_effects();
+    }
+}
+
+#[test]
+fn recapture_destination_is_validated_before_private_scratch_or_claim() {
+    let fixture = RecaptureFixture::new(Some(SnapshotTierCli::InstanceCheckpoint), false, None);
+    for destination in [
+        fixture.source.clone(),
+        fixture.source.join("next"),
+        fixture.directory.path().join("missing").join("next"),
+        fixture.source.join("memory.bin").join("next"),
+    ] {
+        let mut opt = fixture.options();
+        opt.microvm.snapshot_destination = Some(destination);
+        assert!(prepare_restore(&mut opt, Some(&fixture.opened())).is_err());
+        fixture.assert_no_side_effects();
+    }
+    #[cfg(unix)]
+    {
+        let link = fixture.directory.path().join("alias");
+        std::os::unix::fs::symlink(&fixture.source, &link).unwrap();
+        let mut opt = fixture.options();
+        opt.microvm.snapshot_destination = Some(link.join("next"));
+        assert!(prepare_restore(&mut opt, Some(&fixture.opened())).is_err());
+        fs_err::remove_file(link).unwrap();
+    }
+    fixture.assert_no_side_effects();
+}
+
+#[test]
+fn malformed_recapture_shape_is_rejected_by_strict_open() {
+    let fixture = RecaptureFixture::new(Some(SnapshotTierCli::InstanceCheckpoint), true, None);
+    let mut manifest = fixture.opened().manifest().clone();
+    manifest
+        .machine_contract
+        .as_mut()
+        .unwrap()
+        .microvm_sandbox_blocks
+        .clear();
+    fs_err::write(
+        fixture.source.join("manifest.bin"),
+        mesh::payload::encode(manifest),
+    )
+    .unwrap();
+    assert!(OpenedSnapshot::open(&fixture.source).is_err());
+    fixture.assert_no_side_effects();
+}

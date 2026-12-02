@@ -102,6 +102,8 @@ fn restore_console_contract_attachment<'a>(
 /// Restore-time inputs that shape a microVM configuration.
 #[derive(Default)]
 pub(crate) struct MicrovmRestore {
+    /// Successor capture policy validated before any restore side effects.
+    pub(crate) recapture: Option<super::RecapturePlan>,
     /// The authoritative machine contract of the snapshot being restored.
     pub(crate) machine_contract: Option<SnapshotMachineContract>,
     /// Whether the restore gates host input until the guest completes
@@ -248,6 +250,8 @@ pub(crate) fn prepare_restore(
     opt: &mut Options,
     restore_snapshot: Option<&OpenedSnapshot>,
 ) -> anyhow::Result<MicrovmRestore> {
+    opt.validate_microvm_recapture_options()?;
+    let mut recapture = None;
     let mut private_scratch_dir = None;
     let mut claimed_scratch = None;
     let mut distro_capacity = None;
@@ -348,6 +352,9 @@ pub(crate) fn prepare_restore(
                 .restore_generation_id
                 .map(|generation| generation.0),
         )?;
+        if opt.microvm.snapshot_destination.is_some() {
+            recapture = Some(super::RecapturePlan::new(opt, manifest)?);
+        }
         let blocks = plan_sandbox_block_restore(
             &manifest.snapshot_tier,
             contract,
@@ -436,6 +443,7 @@ pub(crate) fn prepare_restore(
         None
     };
     Ok(MicrovmRestore {
+        recapture,
         machine_contract: restore_machine_contract,
         gate_required: restore_gate_required,
         network_settings,
@@ -1440,6 +1448,7 @@ pub(crate) mod tests {
             capture_cpu_signature: 0,
         });
         MicrovmRestore {
+            recapture: None,
             machine_contract: Some(contract),
             gate_required: true,
             network_settings: false,

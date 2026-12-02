@@ -168,6 +168,27 @@ pub enum SnapshotScratchRestoreModeCli {
 }
 
 impl SnapshotScratchRestoreModeCli {
+    pub(crate) fn validate_for_tier(self, tier: SnapshotTierCli) -> anyhow::Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        anyhow::ensure!(
+            self != Self::CopyOnWrite,
+            "--snapshot-scratch-restore-mode copy-on-write is unsupported on this platform"
+        );
+        anyhow::ensure!(
+            tier.requires_paired_scratch(),
+            "--snapshot-scratch-restore-mode requires a paired-scratch snapshot tier"
+        );
+        anyhow::ensure!(
+            match self {
+                Self::PrivateCopy => true,
+                Self::CopyOnWrite => tier == SnapshotTierCli::WorkloadStart,
+                Self::DirectClaimed => tier == SnapshotTierCli::InstanceCheckpoint,
+            },
+            "copy-on-write scratch requires workload-start clone semantics, and direct-claimed scratch requires instance-checkpoint resume semantics"
+        );
+        Ok(())
+    }
+
     pub(crate) fn manifest_name(self) -> &'static str {
         match self {
             Self::PrivateCopy => {
@@ -803,7 +824,50 @@ impl Options {
             && (self.restore_snapshot.is_none() || self.microvm.restore_network_policy)
     }
 
+    /// Shared presence checks for recapturable restores, before manifest-aware
+    /// inheritance and before any private scratch or single-use claim.
+    pub(crate) fn validate_microvm_recapture_options(&self) -> anyhow::Result<()> {
+        if self.restore_snapshot.is_none() || self.microvm.snapshot_destination.is_none() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.machine == MachineProfileCli::Microvm,
+            "recapturable restore requires --machine microvm"
+        );
+        for (present, option) in [
+            (self.microvm.restore_memory.is_some(), "--restore-memory"),
+            (
+                self.microvm.restore_processors.is_some(),
+                "--restore-processors",
+            ),
+            (
+                self.microvm.restore_absent_scratch,
+                "--restore-absent-scratch",
+            ),
+            (
+                self.microvm.restore_network_policy,
+                "--restore-network-policy",
+            ),
+            (
+                self.microvm.restore_activation_record.is_some(),
+                "--restore-activation-record",
+            ),
+            (
+                self.microvm.microvm_mount_aggregate.is_some(),
+                "--mount-aggregate",
+            ),
+            (self.microvm.memory_capacity.is_some(), "--memory-capacity"),
+        ] {
+            anyhow::ensure!(
+                !present,
+                "recapturable microVM restore does not support {option}"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_microvm_options(&self) -> anyhow::Result<()> {
+        self.validate_microvm_recapture_options()?;
         self.validate_microvm_host_loopback()?;
         if self.machine != MachineProfileCli::Microvm {
             anyhow::ensure!(
@@ -897,7 +961,7 @@ impl Options {
                     && is_default_boot_file(&self.initrd, "OPENVMM_LINUX_DIRECT_INITRD")),
             "microVM restore boots the snapshot's kernel and initrd; do not pass --kernel or --initrd"
         );
-        if self.microvm.snapshot_destination.is_some() {
+        if self.microvm.snapshot_destination.is_some() && self.restore_snapshot.is_none() {
             anyhow::ensure!(
                 !self.private_memory(),
                 "microVM snapshot capture requires shared file-backed RAM"
@@ -930,27 +994,7 @@ impl Options {
                     .microvm
                     .snapshot_tier
                     .context("--snapshot-scratch-restore-mode requires --snapshot-tier")?;
-                #[cfg(not(target_os = "linux"))]
-                anyhow::ensure!(
-                    mode != SnapshotScratchRestoreModeCli::CopyOnWrite,
-                    "--snapshot-scratch-restore-mode copy-on-write is unsupported on this platform"
-                );
-                anyhow::ensure!(
-                    tier.requires_paired_scratch(),
-                    "--snapshot-scratch-restore-mode requires a paired-scratch snapshot tier"
-                );
-                anyhow::ensure!(
-                    match mode {
-                        SnapshotScratchRestoreModeCli::PrivateCopy => true,
-                        SnapshotScratchRestoreModeCli::CopyOnWrite => {
-                            tier == SnapshotTierCli::WorkloadStart
-                        }
-                        SnapshotScratchRestoreModeCli::DirectClaimed => {
-                            tier == SnapshotTierCli::InstanceCheckpoint
-                        }
-                    },
-                    "copy-on-write scratch requires workload-start clone semantics, and direct-claimed scratch requires instance-checkpoint resume semantics"
-                );
+                mode.validate_for_tier(tier)?;
             }
             if let Some(memory_capacity) = self.microvm.memory_capacity {
                 anyhow::ensure!(
