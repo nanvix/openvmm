@@ -34,9 +34,11 @@ version 2, and restore accepts only version 2 (`E_SNAPSHOT_VERSION`). See
 ## Prerequisites
 
 Host-driven snapshots require **file-backed guest memory**. Pass `file=<PATH>`
-in the `--memory` option when launching a standard VM. A microVM launched with
-`--snapshot-destination` automatically creates temporary file-backed RAM in
-the destination's parent directory when no backing file was supplied. Capture
+in the `--memory` option when launching a standard VM. A cold-booted microVM
+launched with `--snapshot-destination` automatically creates temporary
+file-backed RAM in the destination's parent directory when no backing file
+was supplied. A recapturable restore instead keeps the worker's private
+copy-on-write RAM mapping. Capture
 with sandbox blocks additionally requires
 `--snapshot-tier platform|workload-start|instance-checkpoint`. Platform and
 workload-start snapshots are reusable clones; instance checkpoints are
@@ -253,6 +255,12 @@ the listener keeps discarding guest TX while no client is connected, and a
 restored guest never waits for a client that went away. A disconnected console
 takes no other attachment, and a disconnected control console stays
 disconnected.
+
+A recapture retains a substituted boot console's saved disconnected
+attachment in its successor, rather than recording its temporary listener.
+Unix console listeners, for both boot and control consoles, must be beside
+both the source snapshot and the capture destination. Recaptures with
+listeners therefore normally place the source and destination as siblings.
 
 MicroVM orchestrators can add `--restore-ready-path <PATH>`. OpenVMM connects
 to an existing Unix domain socket on Linux or named pipe on Windows and writes
@@ -529,6 +537,57 @@ The `--memory` and `--processors` values must match the values recorded in
 the snapshot manifest. If they do not match, OpenVMM will report a
 validation error and refuse to start.
 ```
+
+## Recapturing a restored microVM
+
+A microVM restore can also set `--snapshot-destination` to capture a
+self-contained successor. Recapture supports untiered blockless snapshots
+and both workload layouts; platform recapture and tier conversion are not
+supported. The destination must be absent, its parent must exist, and its
+canonical parent must not be the source snapshot or lie inside it.
+
+The successor inherits the source's tier and immutable memory capacity,
+including the absence of a capacity contract. Omit `--snapshot-tier`, or
+repeat the saved tier. Even an equal explicit `--memory-capacity` is refused.
+The storage-generation rules depend on the layout:
+
+- **RAM upper:** inherit the saved storage generation. Omit
+  `--snapshot-generation-id`, or repeat that generation. There is still no
+  scratch device or `scratch.img`.
+- **Scratch upper:** supply a new nonzero `--snapshot-generation-id`,
+  different from the source's. Both successor block bindings use it, and
+  `scratch.img` comes from the running clone's private scratch, not the
+  source artifact. The successor's scratch restore mode defaults to
+  `private-copy`; an explicit mode must be valid for its tier, so a
+  workload-start clone cannot use `direct-claimed`.
+
+In either workload layout, `--restore-generation-id` still asserts the
+source's generation, independently of the successor's capture generation.
+The storage generation is separate from the time ABI's generation counter,
+which advances on each restore.
+
+A recapturable restore refuses `--restore-memory`, `--restore-processors`,
+`--restore-absent-scratch`, `--restore-network-policy`, and
+`--restore-activation-record` by presence, even for an apparently unchanged
+target. Host shares are outside the recapture prototype: all `--mount`,
+`--mount-aggregate`, `--mount-child`, `--mount-deny`, `--mount-allow`,
+`--mount-write`, and `--mount-owner` options are refused, including explicit
+default policies, as are source snapshots with an active host share. The
+ordinary capture restrictions on live network attachments still apply.
+
+Restore allocates no automatic shared RAM file and exports no memory.
+Only after a later capture request has quiesced the VM does OpenVMM read its
+worker's full mapping, including unchanged source pages and private writes,
+into a new owned RAM file. This scans all guest RAM and writes nonzero
+chunks, then syncs the export; the cost is on capture, not restore. The
+successor's `memory.bin` is independent of its ancestors, which may be
+deleted without breaking it.
+
+The restore acknowledgement only releases its boundary and host-input gate;
+it never publishes the destination. A subsequent guest request establishes
+a new capture boundary. Successful publication terminates the source VM,
+rather than continuing it. A launch with a destination reports its operation
+as `capture`, even if it exits or fails without publishing.
 
 ## Time and CPU compatibility
 

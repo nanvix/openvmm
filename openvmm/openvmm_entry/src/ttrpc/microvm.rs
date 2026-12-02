@@ -151,10 +151,6 @@ impl MicrovmRequest {
         let snapshot_destination = absolute_path(destination_path)?;
         let restore_snapshot = absolute_path(restore_path)?;
         let restore = restore_snapshot.is_some();
-        anyhow::ensure!(
-            snapshot_destination.is_none() || !restore,
-            "snapshot capture and restore paths are mutually exclusive"
-        );
         for (present, field) in [
             (restore_processor_count != 0, "restore_processor_count"),
             (restore_gate_timeout_ms != 0, "restore_gate_timeout_ms"),
@@ -1932,6 +1928,196 @@ mod tests {
         )
     }
 
+    fn recapture_request(fixture: &crate::microvm::RecaptureFixture) -> vmservice::CreateVmRequest {
+        let blocks = &fixture
+            .manifest
+            .machine_contract
+            .as_ref()
+            .unwrap()
+            .microvm_sandbox_blocks;
+        vmservice::CreateVmRequest {
+            microvm_snapshot: Some(vmservice::MicrovmSnapshotConfig {
+                restore_path: fixture.source.to_str().unwrap().to_owned(),
+                destination_path: fixture
+                    .directory
+                    .path()
+                    .join("B")
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                restore_generation_id: blocks
+                    .first()
+                    .map(|block| block.identity.clone())
+                    .unwrap_or_default(),
+                snapshot_generation_id: if blocks.iter().any(|block| block.role == "scratch") {
+                    vec![0x22; 16]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn ttrpc_recapturable_restore_refuses_option_presence() {
+        let fixture = crate::microvm::RecaptureFixture::new(None, false, Some(256 << 20));
+        let request = recapture_request(&fixture);
+        let mut opt = command_line_view(request.clone()).unwrap();
+        assert!(opt.microvm.restore_memory.is_none());
+        assert!(opt.microvm.restore_processors.is_none());
+        assert!(opt.microvm.memory_capacity.is_none());
+        opt.validate_microvm_options().unwrap();
+        let restore = crate::microvm::prepare_restore(&mut opt, Some(&fixture.opened())).unwrap();
+        assert_eq!(restore.recapture.unwrap().memory_capacity, Some(256 << 20));
+        let cases: [(&str, fn(&mut vmservice::MicrovmSnapshotConfig)); 6] = [
+            ("--restore-memory", |snapshot| {
+                snapshot.restore_memory_bytes = 128 << 20
+            }),
+            ("--restore-processors", |snapshot| {
+                snapshot.restore_processor_count = 1
+            }),
+            ("--memory-capacity", |snapshot| {
+                snapshot.memory_capacity_bytes = 256 << 20
+            }),
+            ("--restore-absent-scratch", |snapshot| {
+                snapshot.restore_absent_scratch = true
+            }),
+            ("--restore-network-policy", |snapshot| {
+                snapshot.restore_network_policy = true
+            }),
+            ("--restore-activation-record", |snapshot| {
+                snapshot.restore_activation_record_path = "missing".to_owned()
+            }),
+        ];
+        for (option, change) in cases {
+            let mut request = request.clone();
+            change(snapshot_options(&mut request));
+            let mut opt = command_line_view(request).unwrap();
+            let expected = format!("recapturable microVM restore does not support {option}");
+            assert_eq!(
+                opt.validate_microvm_options().unwrap_err().to_string(),
+                expected
+            );
+            assert_eq!(
+                crate::microvm::prepare_restore(&mut opt, Some(&fixture.opened()))
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                expected
+            );
+        }
+        let mut standard = request;
+        standard.config = Some(vmservice::VmConfig::default());
+        assert!(
+            command_line_view(standard)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("matching microVM ABI profile")
+        );
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn ttrpc_recapturable_restore_uses_manifest_policy() {
+        use crate::microvm::RecaptureFixture;
+        use crate::microvm::prepare_restore;
+        use vmservice::microvm_snapshot_config::SnapshotTier;
+
+        for (tier, ram_upper) in [
+            (None, false),
+            (Some(SnapshotTierCli::WorkloadStart), true),
+            (Some(SnapshotTierCli::WorkloadStart), false),
+            (Some(SnapshotTierCli::InstanceCheckpoint), true),
+            (Some(SnapshotTierCli::InstanceCheckpoint), false),
+        ] {
+            let fixture = RecaptureFixture::new(tier, ram_upper, Some(256 << 20));
+            let request = recapture_request(&fixture);
+            let mut opt = command_line_view(request.clone()).unwrap();
+            opt.validate_microvm_options().unwrap();
+            let restore = prepare_restore(&mut opt, Some(&fixture.opened())).unwrap();
+            let plan = restore.recapture.as_ref().unwrap();
+            assert_eq!(plan.tier, tier);
+            assert_eq!(plan.memory_capacity, Some(256 << 20));
+            assert_eq!(
+                plan.generation,
+                tier.map(|_| if ram_upper { [0x11; 16] } else { [0x22; 16] })
+            );
+            drop(restore);
+            let refuse = |request, expected: &str| {
+                let mut opt = command_line_view(request).unwrap();
+                let error = prepare_restore(&mut opt, Some(&fixture.opened()))
+                    .err()
+                    .unwrap();
+                assert!(error.to_string().contains(expected), "{error:#}");
+            };
+            let mut changed_tier = request.clone();
+            snapshot_options(&mut changed_tier).snapshot_tier = SnapshotTier::Platform as i32;
+            refuse(changed_tier, "must keep the snapshot tier");
+            if let Some(tier) = tier {
+                let mut matching_tier = request.clone();
+                snapshot_options(&mut matching_tier).snapshot_tier = match tier {
+                    SnapshotTierCli::WorkloadStart => SnapshotTier::WorkloadStart,
+                    SnapshotTierCli::InstanceCheckpoint => SnapshotTier::InstanceCheckpoint,
+                    SnapshotTierCli::Platform => unreachable!(),
+                } as i32;
+                let mut opt = command_line_view(matching_tier).unwrap();
+                prepare_restore(&mut opt, Some(&fixture.opened())).unwrap();
+                let mut changed_generation = request.clone();
+                snapshot_options(&mut changed_generation).snapshot_generation_id = if ram_upper {
+                    vec![0x22; 16]
+                } else {
+                    Vec::new()
+                };
+                refuse(
+                    changed_generation,
+                    if ram_upper {
+                        "must keep"
+                    } else {
+                        "requires a new"
+                    },
+                );
+                let mut changed_generation = request.clone();
+                snapshot_options(&mut changed_generation).restore_generation_id = vec![0x22; 16];
+                refuse(changed_generation, "generation");
+                if !ram_upper {
+                    let mut unchanged_generation = request.clone();
+                    snapshot_options(&mut unchanged_generation).snapshot_generation_id =
+                        vec![0x11; 16];
+                    refuse(unchanged_generation, "new nonzero storage generation");
+                }
+            }
+            for destination in [
+                fixture.source.clone(),
+                fixture.source.join("next"),
+                fixture.directory.path().join("missing").join("B"),
+            ] {
+                let mut request = request.clone();
+                snapshot_options(&mut request).destination_path =
+                    destination.to_str().unwrap().to_owned();
+                let mut opt = command_line_view(request).unwrap();
+                assert!(prepare_restore(&mut opt, Some(&fixture.opened())).is_err());
+                assert!(!fixture.source.join("resume.claim").exists());
+            }
+        }
+        let fixture = RecaptureFixture::new(Some(SnapshotTierCli::Platform), false, None);
+        let mut request = recapture_request(&fixture);
+        snapshot_options(&mut request)
+            .snapshot_generation_id
+            .clear();
+        let mut opt = command_line_view(request).unwrap();
+        assert!(
+            prepare_restore(&mut opt, Some(&fixture.opened()))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("does not support tier 'platform'")
+        );
+    }
+
     #[cfg(guest_arch = "x86_64")]
     #[test]
     fn ttrpc_microvm_requests_follow_the_command_line_rules() {
@@ -2066,7 +2252,7 @@ mod tests {
             ),
             (
                 capture(&|request| snapshot(request).restore_path = "snapshot".to_owned()),
-                "snapshot capture and restore paths are mutually exclusive",
+                "restore configuration may contain only processor identity",
             ),
             (
                 capture(&|request| snapshot(request).snapshot_generation_id = vec![1; 15]),
@@ -2315,13 +2501,24 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            let mut opt = command_line(&["--machine", "microvm", "--restore-snapshot", "A"]);
-            // The public capture/restore conflict stays until the remaining
-            // recapture work lands; exercise the shared RPC conversion here.
-            opt.microvm.snapshot_destination = Some("B".into());
-            set_filesystem_options(&mut opt, filesystem).unwrap();
+            let request = vmservice::CreateVmRequest {
+                config: Some(vmservice::VmConfig {
+                    machine_profile: vmservice::vm_config::MachineProfile::Microvm as i32,
+                    devices_config: Some(vmservice::DevicesConfig {
+                        virtiofs_config: vec![filesystem],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                microvm_snapshot: Some(vmservice::MicrovmSnapshotConfig {
+                    restore_path: "A".to_owned(),
+                    destination_path: "B".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
             assert_eq!(
-                opt.validate_microvm_options().unwrap_err().to_string(),
+                command_line_error(request),
                 "recapturable microVM restore does not support host shares"
             );
         }

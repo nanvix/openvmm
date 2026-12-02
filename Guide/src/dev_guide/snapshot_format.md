@@ -87,6 +87,12 @@ device/inode proof. Windows uses handle-relative `FileLinkInformation` and
 verifies `FILE_ID_INFO`. Filesystems that cannot create the link fall back to
 an independent sparse-aware copy.
 
+A recapture of restored microVM RAM first materializes the worker's private
+copy-on-write mapping into a new owned file, after quiesce. Its publication
+uses the same exact-handle path. The successor contains full RAM, not a
+delta, and shares no RAM inode or lifetime dependency with its source.
+This export adds no work to restore.
+
 User-supplied RAM always uses the independent-copy path, never a hard link.
 Clone support is used when available, with allocated-range or zero-scan copying
 as a fallback on Linux; Windows uses a dense copy. Both paths use an

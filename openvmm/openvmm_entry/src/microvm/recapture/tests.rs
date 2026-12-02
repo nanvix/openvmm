@@ -237,11 +237,17 @@ impl RecaptureFixture {
     }
 
     pub(crate) fn options(&self) -> Options {
-        let mut opt = Options::try_parse_from(["openvmm", "--machine", "microvm"]).unwrap();
-        opt.restore_snapshot = Some(self.source.clone());
-        opt.microvm.snapshot_destination = Some(self.directory.path().join("B"));
+        let mut args = vec![
+            "openvmm".to_owned(),
+            "--machine".to_owned(),
+            "microvm".to_owned(),
+            "--restore-snapshot".to_owned(),
+            self.source.to_str().unwrap().to_owned(),
+            "--snapshot-destination".to_owned(),
+            self.directory.path().join("B").to_str().unwrap().to_owned(),
+        ];
         if !self.manifest.snapshot_tier.is_empty() {
-            opt.microvm.restore_generation_id = Some(SnapshotGenerationIdCli(PARENT_GENERATION));
+            args.extend(["--restore-generation-id".to_owned(), "11".repeat(16)]);
         }
         if self
             .manifest
@@ -252,9 +258,9 @@ impl RecaptureFixture {
             .len()
             == 2
         {
-            opt.microvm.snapshot_generation_id = Some(SnapshotGenerationIdCli(NEXT_GENERATION));
+            args.extend(["--snapshot-generation-id".to_owned(), "22".repeat(16)]);
         }
-        opt
+        Options::try_parse_from(args).unwrap()
     }
 
     pub(crate) fn opened(&self) -> OpenedSnapshot {

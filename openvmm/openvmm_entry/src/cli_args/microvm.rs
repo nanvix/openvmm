@@ -304,6 +304,11 @@ impl From<MachineProfileCli> for MachineProfile {
 
 /// Options of the microVM machine profile.
 #[derive(clap::Args)]
+#[clap(group(
+    clap::ArgGroup::new("snapshot_capture_or_restore")
+        .args(["snapshot_destination", "restore_snapshot"])
+        .multiple(true)
+))]
 pub struct MicrovmCli {
     /// Have the guest's post-restore repair bring this contiguous prefix of
     /// capacity VPs online.
@@ -357,8 +362,9 @@ pub struct MicrovmCli {
     #[clap(long, value_name = "MILLISECONDS", default_value_t = 60000)]
     pub restore_gate_timeout_ms: u64,
 
-    /// Capture a microVM snapshot to this directory when the guest writes PMIO 0x605.
-    #[clap(long, value_name = "DIR", conflicts_with = "restore_snapshot")]
+    /// Capture a microVM snapshot to this directory when the guest requests it,
+    /// including after a restore has been acknowledged and released.
+    #[clap(long, value_name = "DIR")]
     pub snapshot_destination: Option<PathBuf>,
 
     /// pause snapshot publication before its final rename (testing only)
@@ -371,10 +377,12 @@ pub struct MicrovmCli {
     pub x_snapshot_publish_pause: Option<PathBuf>,
 
     /// Reserve this immutable total RAM capacity in a captured microVM snapshot.
+    /// Cold captures only: a recapturable restore inherits its saved capacity.
     #[clap(long, value_name = "SIZE", requires = "snapshot_destination")]
     pub memory_capacity: Option<vmm_cli::MemorySize>,
 
-    /// Sandbox capture tier. Required for microVM snapshot capture with sandbox blocks.
+    /// Sandbox capture tier. Required for cold capture with sandbox blocks;
+    /// a recapturable restore inherits it and permits only an equal explicit tier.
     #[clap(
         long,
         value_enum,
@@ -390,6 +398,8 @@ pub struct MicrovmCli {
     /// A `platform` capture binds no block and records none. OpenVMM never
     /// reads a block to identify it, so the storage owner must keep the
     /// generation bound to the exact files.
+    /// A RAM-upper recapture inherits its generation; a paired-scratch
+    /// recapture requires a new generation different from its source's.
     #[clap(long, value_name = "HEX", requires = "snapshot_destination")]
     pub snapshot_generation_id: Option<SnapshotGenerationIdCli>,
 
@@ -399,7 +409,7 @@ pub struct MicrovmCli {
         long,
         value_enum,
         value_name = "MODE",
-        requires = "snapshot_destination"
+        requires = "snapshot_capture_or_restore"
     )]
     pub snapshot_scratch_restore_mode: Option<SnapshotScratchRestoreModeCli>,
 
@@ -1028,9 +1038,7 @@ impl Options {
                 );
             }
         }
-        // Clap's `requires` does not hold when an option that conflicts with
-        // --restore-snapshot, such as --snapshot-destination, is present, so a
-        // cold boot would otherwise ignore these declarations.
+        // RPC conversion does not pass through clap's `requires` checks.
         anyhow::ensure!(
             self.restore_snapshot.is_some() || !self.microvm.restore_absent_scratch,
             "--restore-absent-scratch requires --restore-snapshot"
@@ -1847,24 +1855,16 @@ mod tests {
             ])
             .is_err()
         );
-        // Clap accepts it when --snapshot-destination, which conflicts with
-        // --restore-snapshot, lifts the requirement, so the validation refuses
-        // it.
-        let cold_boot = Options::try_parse_from([
-            "openvmm",
-            "--machine",
-            "microvm",
-            "--snapshot-destination",
-            "snapshot",
-            "--restore-absent-scratch",
-        ])
-        .unwrap();
-        assert_eq!(
-            cold_boot
-                .validate_microvm_options()
-                .unwrap_err()
-                .to_string(),
-            "--restore-absent-scratch requires --restore-snapshot"
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--snapshot-destination",
+                "snapshot",
+                "--restore-absent-scratch",
+            ])
+            .is_err()
         );
         // Nor does a standard machine.
         let standard = Options::try_parse_from([
@@ -1904,28 +1904,20 @@ mod tests {
             ])
             .is_err()
         );
-        // Clap accepts it when --snapshot-destination, which conflicts with
-        // --restore-snapshot, lifts the requirement, so the validation refuses
-        // it.
-        let cold_boot = Options::try_parse_from([
-            "openvmm",
-            "--machine",
-            "microvm",
-            "--snapshot-destination",
-            "snapshot",
-            "--net",
-            "10.0.0.2/24",
-            "--network-profile",
-            "portable",
-            "--restore-network-policy",
-        ])
-        .unwrap();
-        assert_eq!(
-            cold_boot
-                .validate_microvm_options()
-                .unwrap_err()
-                .to_string(),
-            "--restore-network-policy requires --restore-snapshot"
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--snapshot-destination",
+                "snapshot",
+                "--net",
+                "10.0.0.2/24",
+                "--network-profile",
+                "portable",
+                "--restore-network-policy",
+            ])
+            .is_err()
         );
         // Nor does a standard machine.
         let standard = Options::try_parse_from([
@@ -1968,25 +1960,17 @@ mod tests {
             ])
             .is_err()
         );
-        // Clap accepts it when --snapshot-destination, which conflicts with
-        // --restore-snapshot, lifts the requirement, so the validation refuses
-        // it.
-        let cold_boot = Options::try_parse_from([
-            "openvmm",
-            "--machine",
-            "microvm",
-            "--snapshot-destination",
-            "snapshot",
-            "--restore-activation-record",
-            "record",
-        ])
-        .unwrap();
-        assert_eq!(
-            cold_boot
-                .validate_microvm_options()
-                .unwrap_err()
-                .to_string(),
-            "--restore-activation-record requires --restore-snapshot"
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--snapshot-destination",
+                "snapshot",
+                "--restore-activation-record",
+                "record",
+            ])
+            .is_err()
         );
         // Nor does a standard machine.
         let standard = Options::try_parse_from([
@@ -2240,6 +2224,114 @@ mod tests {
             let options = Options::try_parse_from(args).unwrap();
             assert!(options.validate_microvm_options().is_err());
         }
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_restore_scratch_mode_reaches_shape_validation() {
+        let fixture =
+            crate::microvm::RecaptureFixture::new(Some(SnapshotTierCli::WorkloadStart), true, None);
+        let mut opt = Options::try_parse_from([
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--restore-snapshot",
+            fixture.source.to_str().unwrap(),
+            "--restore-generation-id",
+            "11111111111111111111111111111111",
+            "--snapshot-scratch-restore-mode",
+            "private-copy",
+        ])
+        .unwrap();
+        opt.validate_microvm_options().unwrap();
+        assert_eq!(
+            crate::microvm::prepare_restore(&mut opt, Some(&fixture.opened()))
+                .err()
+                .unwrap()
+                .to_string(),
+            "--snapshot-scratch-restore-mode does not apply to a RAM-upper snapshot"
+        );
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--snapshot-scratch-restore-mode",
+                "private-copy",
+            ])
+            .is_err()
+        );
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_recapturable_restore_refuses_option_presence() {
+        let base = [
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--restore-snapshot",
+            "A",
+            "--snapshot-destination",
+            "B",
+        ];
+        Options::try_parse_from(base)
+            .unwrap()
+            .validate_microvm_options()
+            .unwrap();
+        for extra in [
+            &["--restore-memory", "128M"][..],
+            &["--restore-memory", "0"],
+            &["--restore-processors", "1"],
+            &["--restore-processors", "0"],
+            &["--restore-absent-scratch"],
+            &["--restore-network-policy"],
+            &["--restore-activation-record", "missing"],
+            &["--memory-capacity", "128M"],
+            &["--memory-capacity", "0"],
+            &["--mount", "/share,missing,ro"],
+            &["--mount-aggregate", "/share"],
+            &[
+                "--mount-aggregate",
+                "/share",
+                "--mount-child",
+                "data,missing",
+            ],
+            &["--mount-deny", "missing"],
+            &["--mount-allow", "missing"],
+            &["--mount-write", "missing"],
+            &["--mount-owner", "vmm"],
+        ] {
+            let opt =
+                Options::try_parse_from(base.into_iter().chain(extra.iter().copied())).unwrap();
+            let error = opt.validate_microvm_options().unwrap_err().to_string();
+            let option = if extra[0].starts_with("--mount") {
+                "host shares"
+            } else {
+                extra[0]
+            };
+            assert_eq!(
+                error,
+                format!("recapturable microVM restore does not support {option}"),
+                "{extra:?}"
+            );
+        }
+        assert!(
+            Options::try_parse_from(base.into_iter().chain(["--mount-child", "data,missing"]))
+                .is_err()
+        );
+        let opt = Options::try_parse_from([
+            "openvmm",
+            "--restore-snapshot",
+            "A",
+            "--snapshot-destination",
+            "B",
+        ])
+        .unwrap();
+        assert_eq!(
+            opt.validate_microvm_options().unwrap_err().to_string(),
+            "recapturable restore requires --machine microvm"
+        );
     }
 
     #[cfg(guest_arch = "x86_64")]
@@ -2565,25 +2657,17 @@ mod tests {
             ])
             .is_err()
         );
-        // Clap accepts it when --snapshot-destination, which conflicts with
-        // --restore-snapshot, lifts the requirement, so the validation refuses
-        // it.
-        let cold_boot = Options::try_parse_from([
-            "openvmm",
-            "--machine",
-            "microvm",
-            "--snapshot-destination",
-            "snapshot",
-            "--restore-generation-id",
-            GENERATION,
-        ])
-        .unwrap();
-        assert_eq!(
-            cold_boot
-                .validate_microvm_options()
-                .unwrap_err()
-                .to_string(),
-            "--restore-generation-id requires --restore-snapshot"
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--snapshot-destination",
+                "snapshot",
+                "--restore-generation-id",
+                GENERATION,
+            ])
+            .is_err()
         );
         // Nor does a standard machine.
         let standard = Options::try_parse_from([
