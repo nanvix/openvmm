@@ -452,3 +452,65 @@ fn malformed_recapture_shape_is_rejected_by_strict_open() {
     assert!(OpenedSnapshot::open(&fixture.source).is_err());
     fixture.assert_no_side_effects();
 }
+
+#[test]
+fn recapture_destination_canonical_parent_excludes_descendants() {
+    let fixture = RecaptureFixture::new(Some(SnapshotTierCli::InstanceCheckpoint), false, None);
+    let opened = fixture.opened();
+    let child = fixture.source.join("child");
+    fs_err::create_dir(&child).unwrap();
+    let mut parents = vec![child.clone()];
+    #[cfg(unix)]
+    let link = fixture.directory.path().join("alias");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&fixture.source, &link).unwrap();
+        parents.push(link.join("child"));
+    }
+    for parent in parents {
+        let mut opt = fixture.options();
+        opt.microvm.snapshot_destination = Some(parent.join("B"));
+        let error = prepare_restore(&mut opt, Some(&opened)).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("must not be the source snapshot or lie inside it"),
+            "{error:#}"
+        );
+    }
+    #[cfg(unix)]
+    fs_err::remove_file(link).unwrap();
+    fs_err::remove_dir(child).unwrap();
+    fixture.assert_no_side_effects();
+}
+
+#[cfg(unix)]
+#[test]
+fn inaccessible_recapture_destination_fails_before_restore_side_effects() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = RecaptureFixture::new(Some(SnapshotTierCli::InstanceCheckpoint), false, None);
+    let parent = fixture.directory.path().join("inaccessible");
+    fs_err::create_dir(&parent).unwrap();
+    let mut opt = fixture.options();
+    opt.microvm.snapshot_destination = Some(parent.join("B"));
+    fs_err::set_permissions(&parent, std::fs::Permissions::from_mode(0o0)).unwrap();
+    let access_denied =
+        fs_err::symlink_metadata(opt.microvm.snapshot_destination.as_ref().unwrap())
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+    let restore = prepare_restore(&mut opt, Some(&fixture.opened()));
+    fs_err::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if access_denied {
+        let error = restore.err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("snapshot destination already exists or cannot be inspected"),
+            "{error:#}"
+        );
+    } else {
+        drop(restore);
+    }
+    fs_err::remove_dir(parent).unwrap();
+    fixture.assert_no_side_effects();
+}

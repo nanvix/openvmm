@@ -160,9 +160,9 @@ pub fn write_snapshot_from_memory_and_scratch_files(
 
 /// Writes a snapshot by promoting OpenVMM-owned guest RAM as an exact file.
 ///
-/// The caller must use this only for automatic backing whose lifetime it owns,
-/// and must stop all writers before calling. It must terminate the source after
-/// success or [`SnapshotWriteError::Committed`]. A
+/// The caller must use this only for automatic backing or a private RAM export
+/// whose lifetime it owns, and must stop all writers before calling. It must
+/// terminate the source after success or [`SnapshotWriteError::Committed`]. A
 /// [`SnapshotWriteError::BeforeCommit`] proves that staging holds neither an
 /// alias of the source's RAM nor a snapshot that restore can open, so the
 /// source may resume. [`SnapshotWriteError::CleanupUncertain`] requires source

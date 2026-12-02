@@ -6,6 +6,7 @@ use crate::cli_args::microvm::SnapshotGenerationIdCli;
 use crate::cli_args::microvm::SnapshotTierCli;
 use crate::microvm::RecaptureFixture;
 use crate::microvm::recapture::tests::MEMORY_SIZE;
+use crate::microvm::recapture::tests::NEXT_GENERATION;
 use crate::microvm::recapture::tests::PARENT_GENERATION;
 use clap::Parser;
 use test_with_tracing::test;
@@ -81,46 +82,55 @@ fn recapturable_restore_does_not_allocate_automatic_memory() {
         SnapshotTierCli::WorkloadStart,
         SnapshotTierCli::InstanceCheckpoint,
     ] {
-        let fixture = RecaptureFixture::new(Some(tier), true, Some(MEMORY_SIZE * 2));
-        let mut opt = fixture.options();
-        let restore = super::super::prepare_restore(&mut opt, Some(&fixture.opened())).unwrap();
-        let command_line = &fixture
-            .manifest
-            .machine_contract
-            .as_ref()
-            .unwrap()
-            .effective_command_line;
-        let config = launch_config(command_line);
-        // Changing cold-capture options cannot replace the validated successor policy.
-        opt.microvm.snapshot_tier = Some(SnapshotTierCli::Platform);
-        opt.microvm.snapshot_generation_id = Some(SnapshotGenerationIdCli([0x33; 16]));
-        opt.microvm.snapshot_scratch_restore_mode =
-            Some(SnapshotScratchRestoreModeCli::DirectClaimed);
-        opt.microvm.memory_capacity = Some(vmm_cli::MemorySize(MEMORY_SIZE * 3));
-        let launch =
-            MicrovmLaunch::new(&opt, &config, MicrovmResources::default(), restore).unwrap();
-        assert!(matches!(
-            launch.capture_memory,
-            Some(CaptureMemory::RestoredWorkerMapping(_))
-        ));
-        assert!(launch.capture_shared_memory().unwrap().is_none());
-        assert!(launch.memory_backing_file(&opt).is_none());
-        assert_eq!(
-            fs_err::read_dir(fixture.directory.path()).unwrap().count(),
-            1
-        );
-        let controller = launch.into_controller(&opt, "kvm".to_owned(), None);
-        assert_eq!(controller.snapshot_tier, Some(tier));
-        assert_eq!(controller.snapshot_generation_id, Some(PARENT_GENERATION));
-        assert_eq!(
-            controller.snapshot_scratch_restore_mode,
-            SnapshotScratchRestoreModeCli::PrivateCopy
-        );
-        assert_eq!(controller.memory_capacity, Some(MEMORY_SIZE * 2));
-        assert!(matches!(
-            controller.capture_memory,
-            Some(CaptureMemory::RestoredWorkerMapping(_))
-        ));
+        for ram_upper in [false, true] {
+            let fixture = RecaptureFixture::new(Some(tier), ram_upper, Some(MEMORY_SIZE * 2));
+            let mut opt = fixture.options();
+            let restore = super::super::prepare_restore(&mut opt, Some(&fixture.opened())).unwrap();
+            let command_line = &fixture
+                .manifest
+                .machine_contract
+                .as_ref()
+                .unwrap()
+                .effective_command_line;
+            let config = launch_config(command_line);
+            // Changing cold-capture options cannot replace the validated successor policy.
+            opt.microvm.snapshot_tier = Some(SnapshotTierCli::Platform);
+            opt.microvm.snapshot_generation_id = Some(SnapshotGenerationIdCli([0x33; 16]));
+            opt.microvm.snapshot_scratch_restore_mode =
+                Some(SnapshotScratchRestoreModeCli::DirectClaimed);
+            opt.microvm.memory_capacity = Some(vmm_cli::MemorySize(MEMORY_SIZE * 3));
+            let launch =
+                MicrovmLaunch::new(&opt, &config, MicrovmResources::default(), restore).unwrap();
+            assert!(matches!(
+                launch.capture_memory,
+                Some(CaptureMemory::RestoredWorkerMapping(_))
+            ));
+            assert!(launch.capture_shared_memory().unwrap().is_none());
+            assert!(launch.memory_backing_file(&opt).is_none());
+            assert_eq!(
+                fs_err::read_dir(fixture.directory.path()).unwrap().count(),
+                if ram_upper { 1 } else { 2 }
+            );
+            let controller = launch.into_controller(&opt, "kvm".to_owned(), None);
+            assert_eq!(controller.snapshot_tier, Some(tier));
+            assert_eq!(
+                controller.snapshot_generation_id,
+                Some(if ram_upper {
+                    PARENT_GENERATION
+                } else {
+                    NEXT_GENERATION
+                })
+            );
+            assert_eq!(
+                controller.snapshot_scratch_restore_mode,
+                SnapshotScratchRestoreModeCli::PrivateCopy
+            );
+            assert_eq!(controller.memory_capacity, Some(MEMORY_SIZE * 2));
+            assert!(matches!(
+                controller.capture_memory,
+                Some(CaptureMemory::RestoredWorkerMapping(_))
+            ));
+        }
     }
 }
 

@@ -32,6 +32,8 @@ pub(crate) use console::microvm_console_disconnect_policy;
 pub(crate) use filesystem::validate_microvm_filesystem_private_storage;
 pub(crate) use launch::CaptureMemory;
 pub(crate) use launch::MicrovmLaunch;
+#[cfg(test)]
+pub(crate) use launch::tests::launch_config;
 pub(crate) use recapture::RecapturePlan;
 #[cfg(test)]
 pub(crate) use recapture::tests::RecaptureFixture;

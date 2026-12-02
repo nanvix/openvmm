@@ -1,0 +1,616 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+use super::*;
+use crate::cli_args::DiskCliKind;
+use crate::cli_args::microvm::SnapshotTierCli;
+use crate::microvm::MicrovmLaunch;
+use crate::microvm::RecaptureFixture;
+use crate::storage_builder::microvm::MicrovmSandboxBlockSource;
+use chipset_resources::microvm::MicrovmSnapshotScratchPolicy;
+use futures::StreamExt;
+use futures::executor::block_on;
+use openvmm_defs::microvm::MicrovmSandboxBlockRole;
+use openvmm_defs::rpc::SnapshotSaveResponse;
+use openvmm_helpers::snapshot::publish::SnapshotWriteError;
+use openvmm_helpers::snapshot::restore::OpenedSnapshot;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::io::Write;
+use std::path::Path;
+use test_with_tracing::test;
+
+const PRIVATE_SCRATCH_BYTE: u8 = 0x73;
+const STATUS_WORD: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+const LAST_BYTE: u8 = 0xe7;
+
+fn read_bytes(path: &Path, offset: u64, length: usize) -> Vec<u8> {
+    let mut file = fs_err::File::open(path).unwrap();
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    let mut data = vec![0; length];
+    file.read_exact(&mut data).unwrap();
+    data
+}
+
+fn restored_controller(fixture: &RecaptureFixture) -> MicrovmController {
+    let mut opt = fixture.options();
+    let restore = crate::microvm::prepare_restore(&mut opt, Some(&fixture.opened())).unwrap();
+    let saved = fixture.manifest.machine_contract.as_ref().unwrap();
+    let mut sources = Vec::new();
+    for block in &saved.microvm_sandbox_blocks {
+        let role = if block.role == "scratch" {
+            MicrovmSandboxBlockRole::Scratch
+        } else {
+            MicrovmSandboxBlockRole::Distro
+        };
+        let file = if role == MicrovmSandboxBlockRole::Scratch {
+            let private = opt
+                .microvm
+                .microvm_sandbox_block
+                .iter()
+                .find(|block| block.role == role)
+                .unwrap();
+            let DiskCliKind::File { path, .. } = &private.disk.kind else {
+                panic!("restore must attach its private scratch file");
+            };
+            assert!(!path.starts_with(&fixture.source));
+            let mut file = fs_err::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            file.write_all(&vec![PRIVATE_SCRATCH_BYTE; block.length as usize])
+                .unwrap();
+            file.into()
+        } else {
+            let file = tempfile::tempfile_in(fixture.directory.path()).unwrap();
+            file.set_len(block.length).unwrap();
+            file
+        };
+        sources.push(MicrovmSandboxBlockSource {
+            role,
+            read_only: block.read_only,
+            length: block.length,
+            logical_block_size: block.logical_block_size,
+            physical_block_size: block.physical_block_size,
+            file: Some(file),
+        });
+    }
+    let config = crate::microvm::launch_config(&saved.effective_command_line);
+    MicrovmLaunch::new(
+        &opt,
+        &config,
+        MicrovmResources {
+            sandbox_block_sources: sources,
+            ..Default::default()
+        },
+        restore,
+    )
+    .unwrap()
+    .into_controller(&opt, "kvm".to_owned(), None)
+}
+
+fn next_capture(fixture: &RecaptureFixture) -> SnapshotSaveResponse {
+    let contract = fixture.manifest.machine_contract.as_ref().unwrap();
+    let mut time = contract.time.clone().unwrap();
+    time.capture_generation += 1;
+    time.capture_tsc += 1000;
+    time.capture_utc_ns += 2000;
+    time.capture_monotonic_ns += 3000;
+    time.vm_time_cut_to_anchor_ns = 17;
+    time.host_boot_id = vec![0x31; 16];
+    let mut cpu_profile = contract.cpu_profile.clone().unwrap();
+    cpu_profile.capture_cpu_signature = 0x1234;
+    SnapshotSaveResponse {
+        saved_state: mesh::payload::message::ProtobufMessage::new(
+            openvmm_defs::worker::SavedState {
+                units: Vec::new(),
+                inventory: contract.state_unit_names.clone(),
+            },
+        ),
+        state_unit_names: contract.state_unit_names.clone(),
+        effective_command_line: contract.effective_command_line.clone(),
+        time: openvmm_defs::time_abi::TimeCapture { time, cpu_profile },
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureFault {
+    None,
+    Read,
+    ShortReply,
+    DestinationRace,
+    RejectQuiesce,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Operation {
+    Quiesce,
+    ReadMemory,
+    Rollback,
+    Release,
+}
+
+async fn capture(
+    microvm: &mut MicrovmController,
+    memory: u64,
+    response: SnapshotSaveResponse,
+    fault: CaptureFault,
+) -> (GuestSnapshotAction, Vec<Operation>) {
+    let destination = microvm.snapshot_destination.clone().unwrap();
+    let policy = if microvm.snapshot_tier.is_some() {
+        MicrovmSnapshotScratchPolicy::Paired
+    } else {
+        MicrovmSnapshotScratchPolicy::Fresh
+    };
+    let (vm_rpc, mut requests) = mesh::channel();
+    futures::join!(
+        async {
+            let action = {
+                let mut controller = SnapshotBoundaryController {
+                    microvm,
+                    vm_rpc: &vm_rpc,
+                    memory_backing_file: None,
+                    memory,
+                    processors: 1,
+                };
+                controller
+                    .handle_guest_snapshot_request(MicrovmSnapshotBoundary {
+                        kind: MicrovmSnapshotBoundaryKind::CaptureRequest,
+                        scratch_policy: policy,
+                    })
+                    .await
+            };
+            drop(vm_rpc);
+            action
+        },
+        async {
+            let mut operations = Vec::new();
+            let mut response = Some(response);
+            let mut stopped = false;
+            let mut reads = 0;
+            while let Some(request) = requests.next().await {
+                match request {
+                    VmRpc::QuiesceForSnapshot(rpc) => {
+                        assert!(!stopped);
+                        operations.push(Operation::Quiesce);
+                        if fault == CaptureFault::RejectQuiesce {
+                            rpc.complete(Err(SnapshotQuiesceError::Rejected(
+                                mesh::error::RemoteError::new(anyhow::anyhow!("quiesce refused")),
+                            )));
+                        } else {
+                            stopped = true;
+                            rpc.complete(Ok(response.take().unwrap()));
+                        }
+                    }
+                    VmRpc::ReadMemory(rpc) => {
+                        assert!(stopped, "RAM must be read only after successful quiesce");
+                        assert!(
+                            !destination.exists(),
+                            "publication must follow the full export"
+                        );
+                        let parent = destination.parent().unwrap();
+                        assert!(!fs_err::read_dir(parent).unwrap().any(|entry| {
+                            entry
+                                .unwrap()
+                                .file_name()
+                                .to_string_lossy()
+                                .contains(".staging-")
+                        }));
+                        assert!(fs_err::read_dir(parent).unwrap().any(|entry| {
+                            entry
+                                .unwrap()
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with(".openvmm-microvm-memory-")
+                        }));
+                        operations.push(Operation::ReadMemory);
+                        let (gpa, length) = *rpc.input();
+                        assert!(length <= 1024 * 1024);
+                        reads += 1;
+                        if reads == 2 {
+                            match fault {
+                                CaptureFault::Read => {
+                                    rpc.complete(Err(mesh::error::RemoteError::new(
+                                        anyhow::anyhow!("injected ReadMemory failure"),
+                                    )));
+                                    continue;
+                                }
+                                CaptureFault::ShortReply => {
+                                    rpc.complete(Ok(vec![0; length - 1]));
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        let mut data = vec![0; length];
+                        if gpa == 0 {
+                            data[0x30000..0x30004].copy_from_slice(&STATUS_WORD);
+                        }
+                        if gpa + length as u64 == memory {
+                            data[length - 1] = LAST_BYTE;
+                            if fault == CaptureFault::DestinationRace {
+                                fs_err::create_dir(&destination).unwrap();
+                                fs_err::write(destination.join("owner"), b"another capture")
+                                    .unwrap();
+                            }
+                        }
+                        rpc.complete(Ok(data));
+                    }
+                    VmRpc::ResumeAfterFailedSnapshot(rpc) => {
+                        assert!(stopped);
+                        operations.push(Operation::Rollback);
+                        stopped = false;
+                        rpc.complete(Ok(()));
+                    }
+                    VmRpc::ReleaseSnapshotBoundary(rpc) => {
+                        assert!(
+                            !stopped,
+                            "a quiesced capture must use rollback, not a bare boundary release"
+                        );
+                        operations.push(Operation::Release);
+                        rpc.complete(Ok(()));
+                    }
+                    _ => panic!("unexpected capture RPC"),
+                }
+            }
+            operations
+        },
+    )
+}
+
+fn assert_no_capture_temporaries(fixture: &RecaptureFixture) {
+    for entry in fs_err::read_dir(fixture.directory.path()).unwrap() {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        assert!(!name.starts_with(".openvmm-microvm-memory-"), "{name}");
+        assert!(!name.contains(".staging-"), "{name}");
+    }
+}
+
+#[test]
+fn successor_publish_open_preserves_capacity_geometry_and_fresh_time_records() {
+    block_on(async {
+        for (tier, ram_upper, capacity) in [
+            (None, false, None),
+            (Some(SnapshotTierCli::WorkloadStart), true, None),
+            (
+                Some(SnapshotTierCli::InstanceCheckpoint),
+                true,
+                Some(256 << 20),
+            ),
+            (Some(SnapshotTierCli::WorkloadStart), false, Some(256 << 20)),
+            (Some(SnapshotTierCli::InstanceCheckpoint), false, None),
+        ] {
+            let fixture = RecaptureFixture::new(tier, ram_upper, capacity);
+            let mut microvm = restored_controller(&fixture);
+            let destination = microvm.snapshot_destination.clone().unwrap();
+            let response = next_capture(&fixture);
+            let next_time = response.time.time.clone();
+            let next_cpu = response.time.cpu_profile.clone();
+            let memory = fixture.manifest.memory_size_bytes;
+            let (action, operations) =
+                capture(&mut microvm, memory, response, CaptureFault::None).await;
+            assert!(matches!(
+                action,
+                GuestSnapshotAction::Terminate { exit_code: 0 }
+            ));
+            assert_eq!(operations.first(), Some(&Operation::Quiesce));
+            assert!(
+                operations[1..]
+                    .iter()
+                    .all(|op| *op == Operation::ReadMemory)
+            );
+            let opened = OpenedSnapshot::open(&destination).unwrap();
+            let manifest = opened.manifest();
+            assert_eq!(manifest.memory_size_bytes, memory);
+            assert_eq!(manifest.vp_count, fixture.manifest.vp_count);
+            assert_eq!(manifest.snapshot_tier, fixture.manifest.snapshot_tier);
+            assert_eq!(manifest.restore_policy, fixture.manifest.restore_policy);
+            assert!(manifest.snapshot_id.is_zero());
+            let saved = fixture.manifest.machine_contract.as_ref().unwrap();
+            let contract = manifest.machine_contract.as_ref().unwrap();
+            assert_eq!(
+                contract.effective_command_line,
+                saved.effective_command_line
+            );
+            assert_eq!(contract.memory_ranges, saved.memory_ranges);
+            assert_eq!(
+                contract.memory_expansion_version,
+                saved.memory_expansion_version
+            );
+            assert_eq!(contract.memory_capacity_bytes, capacity.unwrap_or(0));
+            assert_eq!(
+                contract.memory_expansion_ranges,
+                saved.memory_expansion_ranges
+            );
+            assert_eq!(contract.time.as_ref(), Some(&next_time));
+            assert_ne!(contract.time, saved.time);
+            assert_eq!(contract.cpu_profile.as_ref(), Some(&next_cpu));
+            assert_eq!(contract.devices, saved.devices);
+            assert_eq!(contract.state_unit_names, saved.state_unit_names);
+            let state: openvmm_defs::worker::SavedState =
+                mesh::payload::decode(opened.state_bytes()).unwrap();
+            assert_eq!(state.inventory, contract.state_unit_names);
+            for (block, parent) in contract
+                .microvm_sandbox_blocks
+                .iter()
+                .zip(&saved.microvm_sandbox_blocks)
+            {
+                assert_eq!(
+                    (
+                        block.length,
+                        block.logical_block_size,
+                        block.physical_block_size
+                    ),
+                    (
+                        parent.length,
+                        parent.logical_block_size,
+                        parent.physical_block_size
+                    )
+                );
+                assert_eq!(
+                    block.identity,
+                    if ram_upper {
+                        vec![0x11; 16]
+                    } else {
+                        vec![0x22; 16]
+                    }
+                );
+                if block.role == "scratch" {
+                    assert_eq!(block.restore_mode, "private-copy");
+                    assert_eq!(
+                        read_bytes(&destination.join("scratch.img"), 0, block.length as usize),
+                        vec![PRIVATE_SCRATCH_BYTE; block.length as usize]
+                    );
+                    assert_eq!(
+                        read_bytes(
+                            &fixture.source.join("scratch.img"),
+                            0,
+                            block.length as usize
+                        ),
+                        vec![0; block.length as usize]
+                    );
+                }
+            }
+            assert_eq!(
+                read_bytes(&destination.join("memory.bin"), 0x30000, 4),
+                STATUS_WORD
+            );
+            assert_eq!(
+                read_bytes(&destination.join("memory.bin"), memory - 1, 1),
+                [LAST_BYTE]
+            );
+            assert_eq!(
+                read_bytes(&fixture.source.join("memory.bin"), 0x30000, 4),
+                [0; 4]
+            );
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let parent = fs_err::metadata(fixture.source.join("memory.bin")).unwrap();
+                let child = fs_err::metadata(destination.join("memory.bin")).unwrap();
+                assert_ne!((parent.dev(), parent.ino()), (child.dev(), child.ino()));
+            }
+            if ram_upper || tier.is_none() {
+                assert!(!destination.join("scratch.img").exists());
+            }
+            assert_no_capture_temporaries(&fixture);
+            drop(opened);
+            fs_err::remove_dir_all(&fixture.source).unwrap();
+            OpenedSnapshot::open(&destination).unwrap();
+        }
+    });
+}
+
+#[test]
+fn successor_uses_private_scratch_not_parent_image() {
+    block_on(async {
+        let fixture = RecaptureFixture::new(Some(SnapshotTierCli::WorkloadStart), false, None);
+        let mut microvm = restored_controller(&fixture);
+        let scratch = microvm
+            .resources
+            .sandbox_block_sources
+            .iter()
+            .find(|source| source.role == MicrovmSandboxBlockRole::Scratch)
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let private = scratch.file.as_ref().unwrap().metadata().unwrap();
+            let parent = fs_err::metadata(fixture.source.join("scratch.img")).unwrap();
+            assert_ne!((private.dev(), private.ino()), (parent.dev(), parent.ino()));
+        }
+        let destination = microvm.snapshot_destination.clone().unwrap();
+        let (action, _) = capture(
+            &mut microvm,
+            fixture.manifest.memory_size_bytes,
+            next_capture(&fixture),
+            CaptureFault::None,
+        )
+        .await;
+        assert!(matches!(
+            action,
+            GuestSnapshotAction::Terminate { exit_code: 0 }
+        ));
+        assert_eq!(
+            read_bytes(&destination.join("scratch.img"), 0, 4096),
+            vec![PRIVATE_SCRATCH_BYTE; 4096]
+        );
+        assert_eq!(
+            read_bytes(&fixture.source.join("scratch.img"), 0, 4096),
+            vec![0; 4096]
+        );
+        assert_no_capture_temporaries(&fixture);
+    });
+}
+
+#[test]
+fn restored_capture_read_failures_roll_back_without_artifacts() {
+    block_on(async {
+        for fault in [CaptureFault::Read, CaptureFault::ShortReply] {
+            let fixture = RecaptureFixture::new(Some(SnapshotTierCli::WorkloadStart), true, None);
+            let mut microvm = restored_controller(&fixture);
+            let destination = microvm.snapshot_destination.clone().unwrap();
+            let (action, operations) = capture(
+                &mut microvm,
+                fixture.manifest.memory_size_bytes,
+                next_capture(&fixture),
+                fault,
+            )
+            .await;
+            assert!(matches!(action, GuestSnapshotAction::Continue));
+            assert_eq!(
+                operations,
+                [
+                    Operation::Quiesce,
+                    Operation::ReadMemory,
+                    Operation::ReadMemory,
+                    Operation::Rollback
+                ]
+            );
+            assert!(!destination.exists());
+            assert_no_capture_temporaries(&fixture);
+            assert_eq!(
+                fs_err::read_dir(fixture.directory.path()).unwrap().count(),
+                1
+            );
+        }
+    });
+}
+
+#[test]
+fn restored_capture_rechecks_destination_before_publication() {
+    block_on(async {
+        let fixture = RecaptureFixture::new(None, false, None);
+        let mut microvm = restored_controller(&fixture);
+        let destination = microvm.snapshot_destination.clone().unwrap();
+        let (action, operations) = capture(
+            &mut microvm,
+            fixture.manifest.memory_size_bytes,
+            next_capture(&fixture),
+            CaptureFault::DestinationRace,
+        )
+        .await;
+        assert!(matches!(action, GuestSnapshotAction::Continue));
+        assert_eq!(operations.last(), Some(&Operation::Rollback));
+        assert_eq!(
+            fs_err::read(destination.join("owner")).unwrap(),
+            b"another capture"
+        );
+        assert_eq!(fs_err::read_dir(&destination).unwrap().count(), 1);
+        assert_no_capture_temporaries(&fixture);
+    });
+}
+
+#[test]
+fn rejected_quiesce_never_exports_restored_memory() {
+    block_on(async {
+        let fixture = RecaptureFixture::new(None, false, None);
+        let mut microvm = restored_controller(&fixture);
+        let (action, operations) = capture(
+            &mut microvm,
+            fixture.manifest.memory_size_bytes,
+            next_capture(&fixture),
+            CaptureFault::RejectQuiesce,
+        )
+        .await;
+        assert!(matches!(action, GuestSnapshotAction::Continue));
+        assert_eq!(operations, [Operation::Quiesce, Operation::Release]);
+        assert_no_capture_temporaries(&fixture);
+    });
+}
+
+#[test]
+fn losing_the_destination_parent_after_launch_rolls_back_after_quiesce() {
+    block_on(async {
+        let fixture = RecaptureFixture::new(None, false, None);
+        let mut microvm = restored_controller(&fixture);
+        let parent = fixture.directory.path().join("capture-parent");
+        fs_err::create_dir(&parent).unwrap();
+        let destination = parent.join("B");
+        microvm.snapshot_destination = Some(destination.clone());
+        fs_err::remove_dir(&parent).unwrap();
+        let (action, operations) = capture(
+            &mut microvm,
+            fixture.manifest.memory_size_bytes,
+            next_capture(&fixture),
+            CaptureFault::None,
+        )
+        .await;
+        assert!(matches!(action, GuestSnapshotAction::Continue));
+        assert_eq!(operations, [Operation::Quiesce, Operation::Rollback]);
+        assert!(!destination.exists());
+        assert!(!parent.exists());
+        assert_no_capture_temporaries(&fixture);
+    });
+}
+
+#[test]
+fn publication_errors_keep_termination_classification() {
+    block_on(async {
+        for (error, safe) in [
+            (
+                SnapshotWriteError::BeforeCommit(anyhow::anyhow!("safe publication failure")),
+                true,
+            ),
+            (
+                SnapshotWriteError::CleanupUncertain {
+                    path: "staging".into(),
+                    error: anyhow::anyhow!("publication failure"),
+                    cleanup_error: anyhow::anyhow!("uncertain staging cleanup"),
+                },
+                false,
+            ),
+            (
+                SnapshotWriteError::Committed {
+                    path: "B".into(),
+                    error: anyhow::anyhow!("parent sync failed"),
+                },
+                false,
+            ),
+        ] {
+            let (vm_rpc, mut requests) = mesh::channel();
+            let mut microvm = MicrovmController::default();
+            let (action, operations) = futures::join!(
+                async {
+                    let result = {
+                        let mut controller = SnapshotBoundaryController {
+                            microvm: &mut microvm,
+                            vm_rpc: &vm_rpc,
+                            memory_backing_file: None,
+                            memory: 4096,
+                            processors: 1,
+                        };
+                        controller.finish_guest_snapshot_capture(Path::new("B"),
+                            Err(anyhow::Error::new(error).context("capture publication failed"))).await
+                    };
+                    drop(vm_rpc);
+                    result
+                },
+                async {
+                    let mut operations = Vec::new();
+                    while let Some(request) = requests.next().await {
+                        let VmRpc::ResumeAfterFailedSnapshot(rpc) = request else {
+                            panic!("unexpected capture RPC");
+                        };
+                        operations.push(Operation::Rollback);
+                        rpc.complete(Ok(()));
+                    }
+                    operations
+                },
+            );
+            if safe {
+                assert!(matches!(action, GuestSnapshotAction::Continue));
+                assert_eq!(operations, [Operation::Rollback]);
+            } else {
+                assert!(matches!(
+                    action,
+                    GuestSnapshotAction::Terminate { exit_code: 1 }
+                ));
+                assert!(operations.is_empty());
+            }
+        }
+    });
+}

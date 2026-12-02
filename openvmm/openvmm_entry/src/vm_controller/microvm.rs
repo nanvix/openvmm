@@ -3,8 +3,9 @@
 
 //! MicroVM snapshot capture, guest exit, and teardown handling of the VM controller.
 
-#[cfg(test)]
 mod memory;
+#[cfg(test)]
+mod recapture_tests;
 
 use super::VmController;
 use super::VmControllerEvent;
@@ -270,10 +271,14 @@ impl SnapshotBoundaryController<'_> {
                 .capture_memory
                 .as_ref()
                 .context("microVM snapshot capture lost its RAM provenance")?;
-            crate::microvm::validate_snapshot_destination(
-                &destination,
-                capture_memory.source_directory(),
-            )?;
+            // Losing the parent after launch is a post-quiesce rollback,
+            // not a reason to bypass the capture transaction.
+            anyhow::ensure!(
+                fs_err::symlink_metadata(&destination)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "snapshot destination already exists or cannot be inspected: {}",
+                destination.display()
+            );
             capture_memory.validate(self.memory_backing_file, self.memory)?;
             Ok(())
         })();
@@ -328,7 +333,12 @@ impl SnapshotBoundaryController<'_> {
         };
         let command_line = response.effective_command_line;
 
-        let result = (|| -> anyhow::Result<()> {
+        let result: anyhow::Result<()> = async {
+            let capture_memory = self.microvm.capture_memory.as_ref()
+                .context("microVM snapshot capture lost its RAM provenance")?;
+            crate::microvm::validate_snapshot_destination(
+                &destination, capture_memory.source_directory(),
+            )?;
             let network = self
                 .microvm
                 .network
@@ -427,27 +437,46 @@ impl SnapshotBoundaryController<'_> {
                 snapshot_id: guid::Guid::ZERO,
             };
             let saved_state_bytes = mesh::payload::encode(response.saved_state);
-            let Some(CaptureMemory::ColdSharedFile {
-                handle: memory_file,
-                automatic_file,
-            }) = self.microvm.capture_memory.as_ref()
-            else {
-                anyhow::bail!("restored microVM capture requires a worker memory export");
+            let exported_memory = if let CaptureMemory::RestoredWorkerMapping(_) = capture_memory {
+                let export = openvmm_defs::profile::ProfileSpan::start();
+                let parent = destination.parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(std::path::Path::new("."));
+                let file = memory::export_worker_memory(parent, self.memory, self.vm_rpc).await?;
+                export.complete(
+                    "capture", "memory_export",
+                    openvmm_defs::profile::ProfileCounters {
+                        logical_bytes: Some(self.memory),
+                        ..Default::default()
+                    },
+                );
+                Some(file)
+            } else {
+                None
             };
-            let memory_handle_flush = openvmm_defs::profile::ProfileSpan::start();
-            memory_file
-                .sync_all()
-                .context("failed to flush snapshot RAM handle")?;
-            memory_handle_flush.complete(
-                "capture",
-                "memory_handle_flush",
-                openvmm_defs::profile::ProfileCounters {
-                    logical_bytes: Some(self.memory),
-                    ..Default::default()
-                },
-            );
+            let (memory_file, owned_memory) = match capture_memory {
+                CaptureMemory::ColdSharedFile { handle, automatic_file } => {
+                    let memory_handle_flush = openvmm_defs::profile::ProfileSpan::start();
+                    handle.sync_all().context("failed to flush snapshot RAM handle")?;
+                    memory_handle_flush.complete(
+                        "capture", "memory_handle_flush",
+                        openvmm_defs::profile::ProfileCounters {
+                            logical_bytes: Some(self.memory),
+                            ..Default::default()
+                        },
+                    );
+                    (handle, automatic_file.is_some())
+                }
+                CaptureMemory::RestoredWorkerMapping(_) => (
+                    exported_memory.as_ref().context("restored capture lost its RAM export")?.as_file(),
+                    true,
+                ),
+            };
+            crate::microvm::validate_snapshot_destination(
+                &destination, capture_memory.source_directory(),
+            )?;
             let publication = openvmm_defs::profile::ProfileSpan::start();
-            let write_result = if automatic_file.is_some() {
+            let write_result = if owned_memory {
                 openvmm_helpers::snapshot::publish::write_snapshot_from_owned_memory_and_scratch_files(
                     &destination,
                     &manifest,
@@ -475,8 +504,17 @@ impl SnapshotBoundaryController<'_> {
                 );
             }
             write_result.map_err(anyhow::Error::new)
-        })();
+        }.await;
 
+        self.finish_guest_snapshot_capture(&destination, result)
+            .await
+    }
+
+    async fn finish_guest_snapshot_capture(
+        &mut self,
+        destination: &std::path::Path,
+        result: anyhow::Result<()>,
+    ) -> GuestSnapshotAction {
         match result {
             Ok(()) => {
                 if let Some(cleanup) = self.microvm.resources.console_socket_cleanup.take()
