@@ -32,6 +32,8 @@ pub(crate) struct MicrovmController {
     pub(crate) snapshot_requests: Option<mesh::Receiver<MicrovmSnapshotBoundary>>,
     /// Directory receiving a guest-requested snapshot.
     pub(crate) snapshot_destination: Option<PathBuf>,
+    /// Testing-only marker at which publication waits before its final rename.
+    pub(crate) snapshot_publish_pause: Option<PathBuf>,
     /// Sandbox capture tier of a guest-requested snapshot.
     pub(crate) snapshot_tier: Option<crate::cli_args::microvm::SnapshotTierCli>,
     /// Caller-supplied immutable storage generation of the sandbox blocks,
@@ -476,6 +478,9 @@ impl SnapshotBoundaryController<'_> {
                 &destination, capture_memory.source_directory(),
             )?;
             let publication = openvmm_defs::profile::ProfileSpan::start();
+            let publication_options = openvmm_helpers::snapshot::publish::SnapshotPublicationOptions {
+                pause_before_commit: self.microvm.snapshot_publish_pause.as_deref(),
+            };
             let write_result = if owned_memory {
                 openvmm_helpers::snapshot::publish::write_snapshot_from_owned_memory_and_scratch_files(
                     &destination,
@@ -483,6 +488,7 @@ impl SnapshotBoundaryController<'_> {
                     &saved_state_bytes,
                     memory_file,
                     scratch_file,
+                    publication_options,
                 )
             } else {
                 openvmm_helpers::snapshot::publish::write_snapshot_from_memory_and_scratch_files(
@@ -491,6 +497,7 @@ impl SnapshotBoundaryController<'_> {
                     &saved_state_bytes,
                     memory_file,
                     scratch_file,
+                    publication_options,
                 )
             };
             if write_result.is_ok() {

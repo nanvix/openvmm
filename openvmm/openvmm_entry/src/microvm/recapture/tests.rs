@@ -226,6 +226,7 @@ impl RecaptureFixture {
             &memory,
             tier.filter(|tier| tier.binds_blocks() && !ram_upper)
                 .map(|_| &scratch),
+            Default::default(),
         )
         .unwrap();
         Self {

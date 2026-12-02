@@ -38,8 +38,18 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Explicit options for a snapshot publication transaction.
+#[derive(Default)]
+pub struct SnapshotPublicationOptions<'a> {
+    /// Testing only: create this marker after staging is synced, then wait
+    /// for its removal or 60 seconds before committing the rename.
+    pub pause_before_commit: Option<&'a Path>,
+}
 
 /// Checks that `dir` can receive a new snapshot. The destination must not
 /// exist yet, so existing data is never overwritten or deleted.
@@ -137,6 +147,7 @@ pub fn write_snapshot_from_memory_file(
         saved_state_bytes,
         memory_file,
         None,
+        SnapshotPublicationOptions::default(),
     )
 }
 
@@ -147,6 +158,7 @@ pub fn write_snapshot_from_memory_and_scratch_files(
     saved_state_bytes: &[u8],
     memory_file: &std::fs::File,
     scratch_file: Option<&std::fs::File>,
+    options: SnapshotPublicationOptions<'_>,
 ) -> Result<(), SnapshotWriteError> {
     write_snapshot_with_memory_publication(
         dir,
@@ -155,6 +167,7 @@ pub fn write_snapshot_from_memory_and_scratch_files(
         memory_file,
         scratch_file,
         MemoryPublication::IndependentCopy,
+        options,
     )
 }
 
@@ -174,6 +187,7 @@ pub fn write_snapshot_from_owned_memory_and_scratch_files(
     saved_state_bytes: &[u8],
     memory_file: &std::fs::File,
     scratch_file: Option<&std::fs::File>,
+    options: SnapshotPublicationOptions<'_>,
 ) -> Result<(), SnapshotWriteError> {
     write_snapshot_with_memory_publication(
         dir,
@@ -182,6 +196,7 @@ pub fn write_snapshot_from_owned_memory_and_scratch_files(
         memory_file,
         scratch_file,
         MemoryPublication::OwnedExactFile,
+        options,
     )
 }
 
@@ -198,6 +213,7 @@ fn write_snapshot_with_memory_publication(
     memory_file: &std::fs::File,
     scratch_file: Option<&std::fs::File>,
     memory_publication: MemoryPublication,
+    options: SnapshotPublicationOptions<'_>,
 ) -> Result<(), SnapshotWriteError> {
     let mut staging = stage_snapshot(
         dir,
@@ -207,6 +223,11 @@ fn write_snapshot_with_memory_publication(
         scratch_file,
         memory_publication,
     )?;
+    if let Some(marker) = options.pause_before_commit
+        && let Err(error) = pause_snapshot_publication(marker, Duration::from_secs(60))
+    {
+        return Err(staging.rollback(error));
+    }
     let commit = openvmm_defs::profile::ProfileSpan::start();
     if let Err(error) =
         ensure_path_absent(dir, "snapshot destination").and_then(|()| staging.publish(dir))
@@ -223,6 +244,26 @@ fn write_snapshot_with_memory_publication(
     })?;
     parent_sync.complete("capture", "publication_parent_sync", Default::default());
     Ok(())
+}
+
+fn pause_snapshot_publication(marker: &Path, timeout: Duration) -> anyhow::Result<()> {
+    fs_err::File::create_new(marker)
+        .context("failed to create snapshot publication pause marker")?;
+    let start = Instant::now();
+    loop {
+        match fs_err::symlink_metadata(marker) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error).context("failed to inspect snapshot publication pause marker");
+            }
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
 }
 
 fn stage_snapshot(
@@ -624,6 +665,82 @@ mod tests {
     use test_with_tracing::test;
 
     #[test]
+    fn publication_pause_waits_after_staging_before_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("snapshot");
+        let marker = directory.path().join(".openvmm-publication-pause");
+        let memory = tempfile::tempfile_in(directory.path()).unwrap();
+        memory.set_len(1024).unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                write_snapshot_from_owned_memory_and_scratch_files(
+                    &destination,
+                    &test_manifest(),
+                    b"state",
+                    &memory,
+                    None,
+                    SnapshotPublicationOptions {
+                        pause_before_commit: Some(&marker),
+                    },
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !marker.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(marker.exists(), "publication did not reach its pause");
+            let staging = fs_err::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.is_dir())
+                .unwrap();
+            let staged = read_snapshot_manifest(&staging).is_ok();
+            let paused = !destination.exists() && !worker.is_finished();
+            fs_err::remove_file(&marker).unwrap();
+            worker.join().unwrap().unwrap();
+            assert!(staged, "the pause must follow complete staging");
+            assert!(paused, "publication must not commit before marker removal");
+        });
+        read_snapshot_manifest(&destination).unwrap();
+    }
+
+    #[test]
+    fn publication_pause_timeout_continues() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("pause");
+        let timeout = Duration::from_millis(30);
+        let start = Instant::now();
+        pause_snapshot_publication(&marker, timeout).unwrap();
+        assert!(start.elapsed() >= timeout);
+        assert!(marker.is_file());
+    }
+
+    #[test]
+    fn publication_pause_marker_failure_rolls_back_without_overwriting() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("snapshot");
+        let marker = directory.path().join("pause");
+        fs_err::write(&marker, b"existing").unwrap();
+        let memory = tempfile::tempfile_in(directory.path()).unwrap();
+        memory.set_len(1024).unwrap();
+        let error = write_snapshot_from_owned_memory_and_scratch_files(
+            &destination,
+            &test_manifest(),
+            b"state",
+            &memory,
+            None,
+            SnapshotPublicationOptions {
+                pause_before_commit: Some(&marker),
+            },
+        )
+        .unwrap_err();
+        assert!(error.is_rollback_safe());
+        assert_eq!(fs_err::read(&marker).unwrap(), b"existing");
+        assert!(!destination.exists());
+        assert_eq!(fs_err::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn ram_upper_workload_snapshot_publishes_without_scratch() {
         use super::super::format::SNAPSHOT_RESTORE_POLICY_CLONE;
         use super::super::format::SNAPSHOT_RESTORE_POLICY_RESUME;
@@ -662,6 +779,7 @@ mod tests {
                 b"state",
                 &memory_file,
                 None,
+                SnapshotPublicationOptions::default(),
             )
             .unwrap();
 
@@ -711,6 +829,7 @@ mod tests {
             b"state",
             &memory_file,
             Some(&scratch_file),
+            SnapshotPublicationOptions::default(),
         )
         .unwrap();
 
@@ -812,6 +931,7 @@ mod tests {
             b"state",
             &std::fs::File::open(&publication.memory_path).unwrap(),
             Some(&std::fs::File::open(&publication.scratch_path).unwrap()),
+            SnapshotPublicationOptions::default(),
         )
         .unwrap();
         publication.check_published(&snap_dir);
@@ -833,6 +953,7 @@ mod tests {
             b"state",
             &memory_file,
             Some(&std::fs::File::open(&publication.scratch_path).unwrap()),
+            SnapshotPublicationOptions::default(),
         )
         .unwrap();
         let published = std::fs::File::open(snap_dir.join(MEMORY_FILE_NAME)).unwrap();
@@ -858,6 +979,7 @@ mod tests {
             b"state",
             &memory_file,
             Some(&scratch_file),
+            SnapshotPublicationOptions::default(),
         )
         .unwrap();
 
@@ -889,6 +1011,7 @@ mod tests {
             b"state",
             &memory_file,
             Some(&scratch_file),
+            SnapshotPublicationOptions::default(),
         )
         .unwrap_err();
         assert!(
@@ -951,6 +1074,7 @@ mod tests {
             b"state",
             &memory_file,
             None,
+            SnapshotPublicationOptions::default(),
         )
         .unwrap();
 
@@ -980,6 +1104,7 @@ mod tests {
             b"state",
             &memory_file,
             None,
+            SnapshotPublicationOptions::default(),
         )
         .unwrap();
 

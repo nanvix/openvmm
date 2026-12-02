@@ -1647,6 +1647,7 @@ pub(crate) mod tests {
             b"state",
             &std::fs::File::open(&memory_source).unwrap(),
             Some(&std::fs::File::open(&scratch_source).unwrap()),
+            Default::default(),
         )
         .unwrap();
         std::fs::remove_file(memory_source).unwrap();

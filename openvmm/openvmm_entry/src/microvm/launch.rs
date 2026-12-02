@@ -379,7 +379,7 @@ impl MicrovmLaunch {
     /// Hands the microVM state over to the VM controller.
     pub(crate) fn into_controller(
         self,
-        _opt: &Options,
+        opt: &Options,
         source_hypervisor: String,
         snapshot_requests: Option<mesh::Receiver<MicrovmSnapshotBoundary>>,
     ) -> MicrovmController {
@@ -389,6 +389,7 @@ impl MicrovmLaunch {
             memory_capacity: self.memory_capacity,
             snapshot_requests,
             snapshot_destination: self.snapshot_destination,
+            snapshot_publish_pause: opt.microvm.x_snapshot_publish_pause.clone(),
             snapshot_tier: self.snapshot_tier,
             snapshot_generation_id: self.snapshot_generation_id,
             snapshot_scratch_restore_mode: self.snapshot_scratch_restore_mode,

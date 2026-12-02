@@ -361,6 +361,15 @@ pub struct MicrovmCli {
     #[clap(long, value_name = "DIR", conflicts_with = "restore_snapshot")]
     pub snapshot_destination: Option<PathBuf>,
 
+    /// pause snapshot publication before its final rename (testing only)
+    #[clap(
+        long,
+        value_name = "PATH",
+        hide = true,
+        requires = "snapshot_destination"
+    )]
+    pub x_snapshot_publish_pause: Option<PathBuf>,
+
     /// Reserve this immutable total RAM capacity in a captured microVM snapshot.
     #[clap(long, value_name = "SIZE", requires = "snapshot_destination")]
     pub memory_capacity: Option<vmm_cli::MemorySize>,
@@ -901,6 +910,7 @@ impl Options {
                     && self.microvm.microvm_workload_identity.is_none()
                     && self.microvm.microvm_lifecycle.is_none()
                     && self.microvm.microvm_report.is_none()
+                    && self.microvm.x_snapshot_publish_pause.is_none()
                     && self.microvm.restore_processors.is_none()
                     && self.microvm.restore_memory.is_none()
                     && !self.microvm.restore_absent_scratch

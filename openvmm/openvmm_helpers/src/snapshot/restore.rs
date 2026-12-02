@@ -1156,6 +1156,7 @@ mod tests {
             b"state",
             &std::fs::File::open(&memory_source).unwrap(),
             Some(&std::fs::File::open(&scratch_source).unwrap()),
+            Default::default(),
         )
         .unwrap();
 
@@ -1221,6 +1222,7 @@ mod tests {
             b"state",
             &std::fs::File::open(&memory_source).unwrap(),
             Some(&std::fs::File::open(&scratch_source).unwrap()),
+            Default::default(),
         )
         .unwrap();
         let scratch_path = snap_dir.join(SCRATCH_FILE_NAME);
@@ -1387,6 +1389,7 @@ mod tests {
             b"state",
             &memory_file,
             Some(&scratch_file),
+            Default::default(),
         )
         .unwrap();
 
@@ -1454,6 +1457,7 @@ mod tests {
             b"state",
             &ram_handle,
             None,
+            Default::default(),
         )
         .unwrap();
         let memory_path = snap_dir.join(MEMORY_FILE_NAME);
