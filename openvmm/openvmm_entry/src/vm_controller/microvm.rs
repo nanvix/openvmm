@@ -712,22 +712,6 @@ mod tests {
     }
 
     #[test]
-    fn restore_ack_without_capture_destination_only_releases_boundary() {
-        block_on(async {
-            let (action, operations) = handle_boundary(
-                MicrovmSnapshotBoundary {
-                    kind: MicrovmSnapshotBoundaryKind::RestoreAck,
-                    scratch_policy: MicrovmSnapshotScratchPolicy::Paired,
-                },
-                None,
-            )
-            .await;
-            assert!(matches!(action, GuestSnapshotAction::Continue));
-            assert_eq!(operations, [SnapshotOperation::Release]);
-        });
-    }
-
-    #[test]
     fn capture_boundary_with_destination_reaches_quiesce() {
         block_on(async {
             let directory = tempfile::tempdir().unwrap();

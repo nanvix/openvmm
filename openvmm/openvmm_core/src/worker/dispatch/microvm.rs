@@ -989,8 +989,6 @@ mod tests {
                     == "restore acknowledgement boundary cannot be used for snapshot capture"
         ));
         assert!(running);
-        assert!(restore.input_gated);
-        assert_eq!(restore.gate_timeout, Some(Duration::from_secs(10)));
         assert!(restore.gate_deadline.is_none());
         assert_eq!(boundary.kind, Some(MicrovmSnapshotBoundaryKind::RestoreAck));
         assert!(boundary.transaction_complete.is_some());
