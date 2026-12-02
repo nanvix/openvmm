@@ -826,6 +826,7 @@ impl Options {
 
     /// Shared presence checks for recapturable restores, before manifest-aware
     /// inheritance and before any private scratch or single-use claim.
+    /// Host shares are outside the recapture prototype's scope.
     pub(crate) fn validate_microvm_recapture_options(&self) -> anyhow::Result<()> {
         if self.restore_snapshot.is_none() || self.microvm.snapshot_destination.is_none() {
             return Ok(());
@@ -833,6 +834,16 @@ impl Options {
         anyhow::ensure!(
             self.machine == MachineProfileCli::Microvm,
             "recapturable restore requires --machine microvm"
+        );
+        anyhow::ensure!(
+            self.microvm.microvm_mount.is_none()
+                && self.microvm.microvm_mount_aggregate.is_none()
+                && self.microvm.microvm_mount_child.is_empty()
+                && self.microvm.microvm_mount_deny.is_empty()
+                && self.microvm.microvm_mount_allow.is_empty()
+                && self.microvm.microvm_mount_write.is_empty()
+                && self.microvm.microvm_mount_owner.is_none(),
+            "recapturable microVM restore does not support host shares"
         );
         for (present, option) in [
             (self.microvm.restore_memory.is_some(), "--restore-memory"),
@@ -851,10 +862,6 @@ impl Options {
             (
                 self.microvm.restore_activation_record.is_some(),
                 "--restore-activation-record",
-            ),
-            (
-                self.microvm.microvm_mount_aggregate.is_some(),
-                "--mount-aggregate",
             ),
             (self.microvm.memory_capacity.is_some(), "--memory-capacity"),
         ] {

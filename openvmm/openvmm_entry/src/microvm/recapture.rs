@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 
 //! Capture policy inherited from an opened restore generation.
+//!
+//! The recapture prototype excludes snapshots with host shares, whether a
+//! single directory or an aggregate; ordinary restores retain their policies.
 
 use crate::Options;
 use crate::cli_args::microvm::SnapshotScratchRestoreModeCli;
@@ -32,6 +35,10 @@ impl RecapturePlan {
             .machine_contract
             .as_ref()
             .context("recapturable microVM restore requires a machine contract")?;
+        anyhow::ensure!(
+            contract.microvm_filesystem.is_none(),
+            "recapturable microVM restore does not support host shares"
+        );
         let tier = match manifest.snapshot_tier.as_str() {
             "" => {
                 anyhow::ensure!(

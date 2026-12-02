@@ -34,7 +34,12 @@ fn read_bytes(path: &Path, offset: u64, length: usize) -> Vec<u8> {
 }
 
 fn restored_controller(fixture: &RecaptureFixture) -> MicrovmController {
+    restored_controller_at(fixture, &fixture.directory.path().join("B"))
+}
+
+fn restored_controller_at(fixture: &RecaptureFixture, destination: &Path) -> MicrovmController {
     let mut opt = fixture.options();
+    opt.microvm.snapshot_destination = Some(destination.to_owned());
     let restore = crate::microvm::prepare_restore(&mut opt, Some(&fixture.opened())).unwrap();
     let saved = fixture.manifest.machine_contract.as_ref().unwrap();
     let mut sources = Vec::new();
@@ -120,7 +125,8 @@ enum CaptureFault {
     None,
     Read,
     ShortReply,
-    DestinationRace,
+    #[cfg(unix)]
+    ParentMovesIntoSource,
     RejectQuiesce,
 }
 
@@ -139,6 +145,14 @@ async fn capture(
     fault: CaptureFault,
 ) -> (GuestSnapshotAction, Vec<Operation>) {
     let destination = microvm.snapshot_destination.clone().unwrap();
+    #[cfg(unix)]
+    let source_directory = microvm
+        .capture_memory
+        .as_ref()
+        .unwrap()
+        .source_directory()
+        .unwrap()
+        .to_owned();
     let policy = if microvm.snapshot_tier.is_some() {
         MicrovmSnapshotScratchPolicy::Paired
     } else {
@@ -230,10 +244,12 @@ async fn capture(
                         }
                         if gpa + length as u64 == memory {
                             data[length - 1] = LAST_BYTE;
-                            if fault == CaptureFault::DestinationRace {
-                                fs_err::create_dir(&destination).unwrap();
-                                fs_err::write(destination.join("owner"), b"another capture")
-                                    .unwrap();
+                            #[cfg(unix)]
+                            if fault == CaptureFault::ParentMovesIntoSource {
+                                let root = destination.parent().unwrap().parent().unwrap();
+                                let moved = source_directory.join(root.file_name().unwrap());
+                                fs_err::rename(root, &moved).unwrap();
+                                std::os::unix::fs::symlink(&moved, root).unwrap();
                             }
                         }
                         rpc.complete(Ok(data));
@@ -480,26 +496,38 @@ fn restored_capture_read_failures_roll_back_without_artifacts() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn restored_capture_rechecks_destination_before_publication() {
     block_on(async {
         let fixture = RecaptureFixture::new(None, false, None);
-        let mut microvm = restored_controller(&fixture);
-        let destination = microvm.snapshot_destination.clone().unwrap();
+        let capture_root = fixture.directory.path().join("capture-root");
+        let parent = capture_root.join("parent");
+        fs_err::create_dir_all(&parent).unwrap();
+        let destination = parent.join("B");
+        let mut microvm = restored_controller_at(&fixture, &destination);
         let (action, operations) = capture(
             &mut microvm,
             fixture.manifest.memory_size_bytes,
             next_capture(&fixture),
-            CaptureFault::DestinationRace,
+            CaptureFault::ParentMovesIntoSource,
         )
         .await;
+        // The immediate parent remains a directory, so publication's ordinary
+        // parent/absence checks cannot detect this source-directory alias.
+        assert!(fs_err::symlink_metadata(&parent).unwrap().is_dir());
+        assert!(
+            fs_err::canonicalize(&parent)
+                .unwrap()
+                .starts_with(&fixture.source)
+        );
         assert!(matches!(action, GuestSnapshotAction::Continue));
         assert_eq!(operations.last(), Some(&Operation::Rollback));
-        assert_eq!(
-            fs_err::read(destination.join("owner")).unwrap(),
-            b"another capture"
-        );
-        assert_eq!(fs_err::read_dir(&destination).unwrap().count(), 1);
+        assert!(!destination.exists());
+        assert_eq!(fs_err::read_dir(&parent).unwrap().count(), 0);
+        fs_err::remove_file(&capture_root).unwrap();
+        fs_err::rename(fixture.source.join("capture-root"), &capture_root).unwrap();
+        OpenedSnapshot::open(&fixture.source).unwrap();
         assert_no_capture_temporaries(&fixture);
     });
 }

@@ -29,12 +29,29 @@ impl RecaptureFixture {
         ram_upper: bool,
         capacity: Option<u64>,
     ) -> Self {
+        Self::with_filesystem(tier, ram_upper, capacity, None)
+    }
+
+    fn with_filesystem(
+        tier: Option<SnapshotTierCli>,
+        ram_upper: bool,
+        capacity: Option<u64>,
+        filesystem: Option<microvm::MicrovmFilesystemSource<'_>>,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("A");
         let mut command_line = format!(
             "earlycon=xe9 {}",
             MICROVM_FILESYSTEM_SLOTS[0].discovery_token()
         );
+        if let Some(filesystem) = &filesystem {
+            command_line.push(' ');
+            command_line.push_str(
+                &filesystem
+                    .config
+                    .command_line_fragment(&MICROVM_FILESYSTEM_SLOTS[0]),
+            );
+        }
         let mut state_units = [
             "partition",
             "vmtime",
@@ -110,7 +127,7 @@ impl RecaptureFixture {
             microvm::MICROVM_BOOT_LAYOUT_VERSION,
             command_line,
             None,
-            None,
+            filesystem,
             None,
             None,
             blocks,
@@ -208,13 +225,54 @@ impl RecaptureFixture {
         OpenedSnapshot::open(&self.source).unwrap()
     }
 
-    fn assert_no_side_effects(&self) {
+    fn assert_no_leftovers(&self) {
         assert!(!self.source.join("resume.claim").exists());
         let entries = fs_err::read_dir(self.directory.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>();
         assert_eq!(entries, ["A"]);
+    }
+}
+
+#[cfg(unix)]
+struct ReadOnlySnapshotParent {
+    path: PathBuf,
+    permissions: std::fs::Permissions,
+}
+
+#[cfg(unix)]
+impl ReadOnlySnapshotParent {
+    fn new(fixture: &RecaptureFixture) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let guard = Self {
+            path: fixture.directory.path().to_owned(),
+            permissions: fs_err::metadata(fixture.directory.path())
+                .unwrap()
+                .permissions(),
+        };
+        fs_err::set_permissions(&guard.path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        match tempfile::tempdir_in(&guard.path) {
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                Some(guard)
+            }
+            Ok(directory) => {
+                drop(directory);
+                tracing::warn!(
+                    "skipping permission-ordering test: process bypasses directory write permissions"
+                );
+                None
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlySnapshotParent {
+    fn drop(&mut self) {
+        fs_err::set_permissions(&self.path, self.permissions.clone()).unwrap();
     }
 }
 
@@ -253,7 +311,7 @@ fn recapturable_restore_policy_is_inherited() {
                         PARENT_GENERATION
                     );
                 }
-                fixture.assert_no_side_effects();
+                fixture.assert_no_leftovers();
                 let mut opt = fixture.options();
                 opt.microvm.snapshot_tier = Some(if tier == SnapshotTierCli::WorkloadStart {
                     SnapshotTierCli::InstanceCheckpoint
@@ -261,7 +319,7 @@ fn recapturable_restore_policy_is_inherited() {
                     SnapshotTierCli::WorkloadStart
                 });
                 assert!(prepare_restore(&mut opt, Some(&fixture.opened())).is_err());
-                fixture.assert_no_side_effects();
+                fixture.assert_no_leftovers();
                 for generation in [
                     None,
                     Some(PARENT_GENERATION),
@@ -282,13 +340,13 @@ fn recapturable_restore_policy_is_inherited() {
                         "{tier:?} RAM={ram_upper} generation={generation:?}"
                     );
                     drop(restore);
-                    fixture.assert_no_side_effects();
+                    fixture.assert_no_leftovers();
                 }
                 for generation in [None, Some(NEXT_GENERATION)] {
                     let mut opt = fixture.options();
                     opt.microvm.restore_generation_id = generation.map(SnapshotGenerationIdCli);
                     assert!(prepare_restore(&mut opt, Some(&fixture.opened())).is_err());
-                    fixture.assert_no_side_effects();
+                    fixture.assert_no_leftovers();
                 }
                 for mode in [
                     SnapshotScratchRestoreModeCli::PrivateCopy,
@@ -320,7 +378,7 @@ fn recapturable_restore_policy_is_inherited() {
                         );
                     }
                     drop(restore);
-                    fixture.assert_no_side_effects();
+                    fixture.assert_no_leftovers();
                 }
             }
         }
@@ -349,17 +407,22 @@ fn recapturable_restore_policy_is_inherited() {
     let platform = RecaptureFixture::new(Some(SnapshotTierCli::Platform), false, None);
     let mut opt = platform.options();
     assert!(prepare_restore(&mut opt, Some(&platform.opened())).is_err());
-    platform.assert_no_side_effects();
+    platform.assert_no_leftovers();
 }
 
 #[test]
-fn recapturable_restore_refuses_option_presence_before_restore_side_effects() {
+fn recapturable_restore_refuses_option_presence_before_private_scratch() {
     let fixture = RecaptureFixture::new(
         Some(SnapshotTierCli::InstanceCheckpoint),
         false,
         Some(MEMORY_SIZE * 2),
     );
-    let cases: [(&str, fn(&mut Options)); 8] = [
+    let destination = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let Some(_parent_permissions) = ReadOnlySnapshotParent::new(&fixture) else {
+        return;
+    };
+    let cases: [(&str, fn(&mut Options)); 7] = [
         ("--restore-memory", |opt| {
             opt.microvm.restore_memory = Some(vmm_cli::MemorySize(MEMORY_SIZE))
         }),
@@ -375,9 +438,6 @@ fn recapturable_restore_refuses_option_presence_before_restore_side_effects() {
         ("--restore-activation-record", |opt| {
             opt.microvm.restore_activation_record = Some("missing".into())
         }),
-        ("--mount-aggregate", |opt| {
-            opt.microvm.microvm_mount_aggregate = Some("/mnt".to_owned())
-        }),
         ("--memory-capacity", |opt| {
             opt.microvm.memory_capacity = Some(vmm_cli::MemorySize(MEMORY_SIZE * 2))
         }),
@@ -387,6 +447,7 @@ fn recapturable_restore_refuses_option_presence_before_restore_side_effects() {
     ];
     for (option, change) in cases {
         let mut opt = fixture.options();
+        opt.microvm.snapshot_destination = Some(destination.path().join("B"));
         change(&mut opt);
         assert!(
             opt.validate_microvm_recapture_options()
@@ -404,34 +465,51 @@ fn recapturable_restore_refuses_option_presence_before_restore_side_effects() {
             .err()
             .unwrap();
         assert!(error.to_string().contains(option), "{error:#}");
-        fixture.assert_no_side_effects();
+        fixture.assert_no_leftovers();
     }
 }
 
 #[test]
-fn recapture_destination_is_validated_before_private_scratch_or_claim() {
+fn recapture_destination_is_validated_before_private_scratch() {
     let fixture = RecaptureFixture::new(Some(SnapshotTierCli::InstanceCheckpoint), false, None);
-    for destination in [
-        fixture.source.clone(),
-        fixture.source.join("next"),
-        fixture.directory.path().join("missing").join("next"),
-        fixture.source.join("memory.bin").join("next"),
+    let output = tempfile::tempdir().unwrap();
+    let existing = output.path().join("B");
+    fs_err::create_dir(&existing).unwrap();
+    #[cfg(unix)]
+    let Some(_parent_permissions) = ReadOnlySnapshotParent::new(&fixture) else {
+        return;
+    };
+    for (destination, message) in [
+        (
+            existing,
+            "snapshot destination already exists or cannot be inspected",
+        ),
+        (
+            fixture.source.clone(),
+            "snapshot destination already exists or cannot be inspected",
+        ),
+        (
+            fixture.source.join("next"),
+            "recapture destination parent must not be the source snapshot",
+        ),
+        (
+            output.path().join("missing").join("next"),
+            "failed to inspect snapshot parent",
+        ),
+        (
+            fixture.source.join("memory.bin").join("next"),
+            "snapshot parent is not a directory",
+        ),
     ] {
         let mut opt = fixture.options();
         opt.microvm.snapshot_destination = Some(destination);
-        assert!(prepare_restore(&mut opt, Some(&fixture.opened())).is_err());
-        fixture.assert_no_side_effects();
+        let error = prepare_restore(&mut opt, Some(&fixture.opened()))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(message), "{error:#}");
+        fixture.assert_no_leftovers();
     }
-    #[cfg(unix)]
-    {
-        let link = fixture.directory.path().join("alias");
-        std::os::unix::fs::symlink(&fixture.source, &link).unwrap();
-        let mut opt = fixture.options();
-        opt.microvm.snapshot_destination = Some(link.join("next"));
-        assert!(prepare_restore(&mut opt, Some(&fixture.opened())).is_err());
-        fs_err::remove_file(link).unwrap();
-    }
-    fixture.assert_no_side_effects();
+    fixture.assert_no_leftovers();
 }
 
 #[test]
@@ -450,7 +528,7 @@ fn malformed_recapture_shape_is_rejected_by_strict_open() {
     )
     .unwrap();
     assert!(OpenedSnapshot::open(&fixture.source).is_err());
-    fixture.assert_no_side_effects();
+    fixture.assert_no_leftovers();
 }
 
 #[test]
@@ -481,7 +559,7 @@ fn recapture_destination_canonical_parent_excludes_descendants() {
     #[cfg(unix)]
     fs_err::remove_file(link).unwrap();
     fs_err::remove_dir(child).unwrap();
-    fixture.assert_no_side_effects();
+    fixture.assert_no_leftovers();
 }
 
 #[cfg(unix)]
@@ -512,5 +590,141 @@ fn inaccessible_recapture_destination_fails_before_restore_side_effects() {
         drop(restore);
     }
     fs_err::remove_dir(parent).unwrap();
-    fixture.assert_no_side_effects();
+    fixture.assert_no_leftovers();
+}
+
+#[test]
+fn recapturable_restore_refuses_host_share_option_presence() {
+    let fixture = RecaptureFixture::new(Some(SnapshotTierCli::InstanceCheckpoint), false, None);
+    let destination = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let Some(_parent_permissions) = ReadOnlySnapshotParent::new(&fixture) else {
+        return;
+    };
+    let cases: [(&str, fn(&mut Options)); 7] = [
+        ("--mount", |opt| {
+            opt.microvm.microvm_mount = Some("/mnt,missing,ro".parse().unwrap())
+        }),
+        ("--mount-aggregate", |opt| {
+            opt.microvm.microvm_mount_aggregate = Some("/mnt".to_owned())
+        }),
+        ("--mount-child", |opt| {
+            opt.microvm
+                .microvm_mount_child
+                .push("data,missing,ro".parse().unwrap())
+        }),
+        ("--mount-deny", |opt| {
+            opt.microvm.microvm_mount_deny.push("missing".into())
+        }),
+        ("--mount-allow", |opt| {
+            opt.microvm.microvm_mount_allow.push("missing".into())
+        }),
+        ("--mount-write", |opt| {
+            opt.microvm.microvm_mount_write.push("missing".into())
+        }),
+        ("--mount-owner", |opt| {
+            opt.microvm.microvm_mount_owner =
+                Some(crate::cli_args::microvm::MicrovmMountOwnerCli::Vmm)
+        }),
+    ];
+    for (option, change) in cases {
+        let mut opt = fixture.options();
+        opt.microvm.snapshot_destination = Some(destination.path().join("B"));
+        change(&mut opt);
+        for error in [
+            opt.validate_microvm_recapture_options().unwrap_err(),
+            opt.validate_microvm_options().unwrap_err(),
+            prepare_restore(&mut opt, Some(&fixture.opened()))
+                .err()
+                .unwrap(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                "recapturable microVM restore does not support host shares",
+                "{option}"
+            );
+        }
+        fixture.assert_no_leftovers();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn recapture_policy_errors_precede_private_scratch_materialization() {
+    let fixture = RecaptureFixture::new(Some(SnapshotTierCli::InstanceCheckpoint), false, None);
+    let destination = tempfile::tempdir().unwrap();
+    let Some(_parent_permissions) = ReadOnlySnapshotParent::new(&fixture) else {
+        return;
+    };
+    let options = || {
+        let mut opt = fixture.options();
+        opt.microvm.snapshot_destination = Some(destination.path().join("B"));
+        opt
+    };
+    let error = prepare_restore(&mut options(), Some(&fixture.opened()))
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "failed to create private restore scratch directory"
+    );
+    for (message, change) in [
+        (
+            "paired-scratch recapture requires a new --snapshot-generation-id",
+            (|opt: &mut Options| opt.microvm.snapshot_generation_id = None) as fn(&mut Options),
+        ),
+        (
+            "recapturable microVM restore must keep the snapshot tier",
+            |opt: &mut Options| opt.microvm.snapshot_tier = Some(SnapshotTierCli::WorkloadStart),
+        ),
+    ] {
+        let mut opt = options();
+        change(&mut opt);
+        let error = prepare_restore(&mut opt, Some(&fixture.opened()))
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), message);
+    }
+    fixture.assert_no_leftovers();
+}
+
+#[cfg(unix)]
+#[test]
+fn recapturable_restore_refuses_a_snapshot_with_host_shares() {
+    use openvmm_defs::microvm::MicrovmFilesystemAccess;
+    use openvmm_defs::microvm::MicrovmFilesystemConfig;
+
+    let share = tempfile::tempdir().unwrap();
+    let slot = &MICROVM_FILESYSTEM_SLOTS[0];
+    let config =
+        MicrovmFilesystemConfig::new("/share".to_owned(), MicrovmFilesystemAccess::ReadOnly)
+            .unwrap();
+    let (path, attachment) =
+        crate::microvm::filesystem::microvm_filesystem_attachment(share.path(), slot).unwrap();
+    let path = PathBuf::from(path);
+    let fixture = RecaptureFixture::with_filesystem(
+        Some(SnapshotTierCli::InstanceCheckpoint),
+        false,
+        None,
+        Some(microvm::MicrovmFilesystemSource {
+            config: &config,
+            canonical_host_path: &path,
+            attachment,
+            children: Vec::new(),
+        }),
+    );
+    let output = tempfile::tempdir().unwrap();
+    let Some(_parent_permissions) = ReadOnlySnapshotParent::new(&fixture) else {
+        return;
+    };
+    let mut opt = fixture.options();
+    opt.microvm.snapshot_destination = Some(output.path().join("B"));
+    let error = prepare_restore(&mut opt, Some(&fixture.opened()))
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "recapturable microVM restore does not support host shares"
+    );
+    fixture.assert_no_leftovers();
 }

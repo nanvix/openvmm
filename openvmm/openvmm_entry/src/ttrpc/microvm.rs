@@ -2296,6 +2296,38 @@ mod tests {
     }
 
     #[test]
+    fn ttrpc_recapturable_restore_refuses_host_shares() {
+        for filesystem in [
+            vmservice::VirtioFs {
+                tag: "microvm".to_owned(),
+                root_path: "missing".to_owned(),
+                guest_mount_target: "/share".to_owned(),
+                ..Default::default()
+            },
+            vmservice::VirtioFs {
+                tag: "microvm".to_owned(),
+                guest_mount_target: "/share".to_owned(),
+                aggregate_children: vec![vmservice::virtio_fs::AggregateChild {
+                    name: "data".to_owned(),
+                    host_path: "missing".to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ] {
+            let mut opt = command_line(&["--machine", "microvm", "--restore-snapshot", "A"]);
+            // The public capture/restore conflict stays until the remaining
+            // recapture work lands; exercise the shared RPC conversion here.
+            opt.microvm.snapshot_destination = Some("B".into());
+            set_filesystem_options(&mut opt, filesystem).unwrap();
+            assert_eq!(
+                opt.validate_microvm_options().unwrap_err().to_string(),
+                "recapturable microVM restore does not support host shares"
+            );
+        }
+    }
+
+    #[test]
     fn ttrpc_standard_virtio_fs_preserves_access_mode() {
         for options in ["", "ro"] {
             let handle = build_virtio_fs(
