@@ -49,9 +49,22 @@ snapshot states that generation again with `--restore-generation-id`. OpenVMM
 never reads a block to identify it, and the generation does not authenticate
 bytes by itself: the storage owner must keep it immutable and bound to the
 exact files. A platform capture binds no block and needs no generation.
+
+Workload tiers support two block layouts. A scratch upper uses a read-only
+`distro` and writable paired scratch. A RAM upper instead passes
+`nvx_overlay_upper=ramfs` exactly once through `--cmdline` and attaches only
+one read-only, generation-bound `distro`, at its exact length. Its upper is
+already in captured RAM; it has no scratch device or `scratch.img`.
+`--snapshot-tier` supplies the matching host-owned tier token. Untiered and
+platform captures cannot use this RAM-upper layout.
+
 Paired scratch defaults to private copying; `--snapshot-scratch-restore-mode`
 records `private-copy`, reflink-only `copy-on-write` for workload-start clones,
 or `direct-claimed` for instance checkpoints.
+Do not pass that option for a RAM upper. A RAM-upper restore supplies only the
+bound distro and `--restore-generation-id`, takes its command line from the
+snapshot, and refuses a scratch block or `--restore-absent-scratch`. It maps
+RAM copy-on-write and copies no artifact.
 
 ```admonish warning
 Automatically allocated microVM RAM and the snapshot destination are on the

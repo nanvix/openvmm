@@ -4551,6 +4551,26 @@ mod tests {
                 ));
             assert!(validate(&invalid).is_err());
         }
+
+        let mut platform = paired_scratch_manifest(&[0; 512]);
+        make_platform_snapshot(&mut platform);
+        platform
+            .machine_contract
+            .as_mut()
+            .unwrap()
+            .microvm_sandbox_blocks
+            .truncate(1);
+        validate_manifest_contents(&platform).unwrap();
+        assert_eq!(
+            validate_machine_contract_shape(
+                platform.machine_contract.as_ref().unwrap(),
+                platform.memory_size_bytes,
+                platform.vp_count,
+            )
+            .unwrap_err()
+            .to_string(),
+            "microVM snapshot must contain a distro layer and scratch"
+        );
     }
 
     #[test]

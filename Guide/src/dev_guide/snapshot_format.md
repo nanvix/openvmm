@@ -121,6 +121,17 @@ such as a lease, fs-verity, or a verified artifact broker.
 
 ## Scratch (`scratch.img`)
 
+RAM-upper workload snapshots have no scratch device or `scratch.img`. Their
+contract contains exactly one read-only, generation-bound `distro`, with its
+exact geometry and no artifact or restore mode, and exactly one
+`nvx_overlay_upper=ramfs` token beside the matching `nvx_snapshot_tier=` token.
+Both `workload-start`/`clone` and `instance-checkpoint`/`resume` use this shape;
+platform and untiered snapshots do not. The upper is part of `memory.bin`.
+Restore attaches only the bound distro and maps RAM copy-on-write, without
+copying artifacts. A guest still requests Paired capture for either workload
+tier, even when there is no scratch to pair. This adds no manifest field or
+version and does not change single-use resume claims.
+
 The microVM block contract records every fixed role, access mode, geometry,
 identity kind, identity, and paired-scratch restore mode. A paired capture
 copies the exact opened writable scratch handle into the same staging
@@ -138,9 +149,9 @@ durable claim; the claimed artifact is then continuation storage rather than
 an available snapshot. A missing restore-mode field retains `private-copy`
 behavior.
 
-A pre-mount capture instead records the `fresh` scratch policy and geometry,
-contains no `scratch.img`, and requires a new scratch file of that geometry on
-restore, unless `--restore-absent-scratch` declares the scratch absent:
+A platform pre-mount capture instead records the `fresh` scratch policy and
+geometry, contains no `scratch.img`, and requires a new scratch file of that
+geometry on restore, unless `--restore-absent-scratch` declares the scratch absent:
 OpenVMM then attaches a writable scratch device of that geometry with no file,
 which reads zeros and fails every write.
 

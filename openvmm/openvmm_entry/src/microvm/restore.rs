@@ -350,12 +350,13 @@ pub(crate) fn prepare_restore(
         )?;
         let blocks = plan_sandbox_block_restore(
             &manifest.snapshot_tier,
-            &contract.microvm_sandbox_blocks,
+            contract,
             opt.microvm
                 .microvm_sandbox_block
                 .iter()
                 .any(|block| block.role == MicrovmSandboxBlockRole::Scratch),
             opt.microvm.restore_absent_scratch,
+            opt.microvm.snapshot_scratch_restore_mode,
         )?;
         distro_capacity = blocks.distro_capacity;
         absent_scratch = blocks.absent_scratch;
@@ -602,23 +603,48 @@ struct SandboxBlockRestore<'a> {
     absent_scratch: Option<MicrovmSandboxBlockGeometry>,
 }
 
-/// Plans how a restore attaches `blocks`, the sandbox blocks of a snapshot of
-/// tier `snapshot_tier`, given whether the caller passed a scratch block and
-/// whether it declared the scratch absent.
+/// Plans how a restore attaches the sandbox blocks of the validated `contract`
+/// of tier `snapshot_tier`, given the caller's scratch options.
 ///
 /// A paired snapshot supplies its own scratch. A fresh-scratch snapshot, the
 /// platform tier's, takes the caller's, or attaches the scratch with no file
 /// when the caller declares it absent; no other scratch may be absent. A
 /// platform restore also presents the captured capacity of its `distro` block
-/// whatever the image's length; other tiers keep exact lengths.
+/// whatever the image's length; other tiers keep exact lengths. A RAM upper
+/// attaches only its bound distro and has no scratch policy or artifact.
 fn plan_sandbox_block_restore<'a>(
     snapshot_tier: &str,
-    blocks: &'a [SnapshotMicrovmSandboxBlock],
+    contract: &'a SnapshotMachineContract,
     scratch_block: bool,
     absent_scratch: bool,
+    scratch_restore_mode: Option<cli_args::microvm::SnapshotScratchRestoreModeCli>,
 ) -> anyhow::Result<SandboxBlockRestore<'a>> {
     const ABSENT_SCRATCH_REQUIRES_PLATFORM: &str =
         "--restore-absent-scratch requires the fresh scratch of a platform snapshot";
+    let blocks = &contract.microvm_sandbox_blocks;
+    if openvmm_helpers::snapshot::microvm::is_ram_upper_snapshot(
+        &contract.effective_command_line,
+        blocks,
+    )? {
+        anyhow::ensure!(
+            matches!(
+                snapshot_tier,
+                openvmm_helpers::snapshot::format::SNAPSHOT_TIER_WORKLOAD_START
+                    | openvmm_helpers::snapshot::format::SNAPSHOT_TIER_INSTANCE_CHECKPOINT
+            ),
+            "RAM-upper snapshot restore requires a workload tier"
+        );
+        anyhow::ensure!(
+            !scratch_block,
+            "RAM-upper snapshot restore has no scratch; do not pass a scratch block"
+        );
+        anyhow::ensure!(!absent_scratch, ABSENT_SCRATCH_REQUIRES_PLATFORM);
+        anyhow::ensure!(
+            scratch_restore_mode.is_none(),
+            "--snapshot-scratch-restore-mode does not apply to a RAM-upper snapshot"
+        );
+        return Ok(SandboxBlockRestore::default());
+    }
     if blocks.is_empty() {
         anyhow::ensure!(!absent_scratch, ABSENT_SCRATCH_REQUIRES_PLATFORM);
         return Ok(SandboxBlockRestore::default());
@@ -957,6 +983,12 @@ pub(crate) mod tests {
         }
     }
 
+    fn sandbox_contract(blocks: &[SnapshotMicrovmSandboxBlock]) -> SnapshotMachineContract {
+        let mut contract: SnapshotMachineContract = mesh::payload::decode(&[]).unwrap();
+        contract.microvm_sandbox_blocks = blocks.to_vec();
+        contract
+    }
+
     #[test]
     fn only_a_snapshot_that_binds_its_blocks_checks_the_restore_generation() {
         const GENERATION: [u8; 16] = [0x42; 16];
@@ -1015,7 +1047,14 @@ pub(crate) mod tests {
             sandbox_block("scratch", 1 << 20),
         ];
         assert_eq!(
-            plan_sandbox_block_restore(SNAPSHOT_TIER_PLATFORM, &blocks, true, false).unwrap(),
+            plan_sandbox_block_restore(
+                SNAPSHOT_TIER_PLATFORM,
+                &sandbox_contract(&blocks),
+                true,
+                false,
+                None
+            )
+            .unwrap(),
             SandboxBlockRestore {
                 paired_scratch: None,
                 distro_capacity: Some(MicrovmSandboxBlockGeometry {
@@ -1028,8 +1067,14 @@ pub(crate) mod tests {
         );
         // The fresh scratch of a platform snapshot needs a file unless it is
         // declared absent.
-        let err =
-            plan_sandbox_block_restore(SNAPSHOT_TIER_PLATFORM, &blocks, false, false).unwrap_err();
+        let err = plan_sandbox_block_restore(
+            SNAPSHOT_TIER_PLATFORM,
+            &sandbox_contract(&blocks),
+            false,
+            false,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "fresh-scratch snapshot restore requires a scratch block or --restore-absent-scratch"
@@ -1040,16 +1085,28 @@ pub(crate) mod tests {
         let mut paired = blocks.clone();
         paired[1].artifact = SCRATCH_FILE_NAME.to_owned();
         assert_eq!(
-            plan_sandbox_block_restore(SNAPSHOT_TIER_WORKLOAD_START, &paired, false, false)
-                .unwrap(),
+            plan_sandbox_block_restore(
+                SNAPSHOT_TIER_WORKLOAD_START,
+                &sandbox_contract(&paired),
+                false,
+                false,
+                None
+            )
+            .unwrap(),
             SandboxBlockRestore {
                 paired_scratch: Some(&paired[1]),
                 distro_capacity: None,
                 absent_scratch: None,
             }
         );
-        let err = plan_sandbox_block_restore(SNAPSHOT_TIER_WORKLOAD_START, &paired, true, false)
-            .unwrap_err();
+        let err = plan_sandbox_block_restore(
+            SNAPSHOT_TIER_WORKLOAD_START,
+            &sandbox_contract(&paired),
+            true,
+            false,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "paired snapshot restore supplies scratch.img; do not pass a scratch block"
@@ -1057,11 +1114,17 @@ pub(crate) mod tests {
 
         // A snapshot without sandbox blocks has nothing to attach.
         assert_eq!(
-            plan_sandbox_block_restore("", &[], false, false).unwrap(),
+            plan_sandbox_block_restore("", &sandbox_contract(&[]), false, false, None).unwrap(),
             SandboxBlockRestore::default()
         );
-        let err = plan_sandbox_block_restore(SNAPSHOT_TIER_PLATFORM, &blocks[..1], true, false)
-            .unwrap_err();
+        let err = plan_sandbox_block_restore(
+            SNAPSHOT_TIER_PLATFORM,
+            &sandbox_contract(&blocks[..1]),
+            true,
+            false,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "microVM snapshot is missing its scratch contract"
@@ -1082,7 +1145,14 @@ pub(crate) mod tests {
         // A platform restore attaches its fresh scratch at the captured
         // geometry, with no file.
         assert_eq!(
-            plan_sandbox_block_restore(SNAPSHOT_TIER_PLATFORM, &blocks, false, true).unwrap(),
+            plan_sandbox_block_restore(
+                SNAPSHOT_TIER_PLATFORM,
+                &sandbox_contract(&blocks),
+                false,
+                true,
+                None
+            )
+            .unwrap(),
             SandboxBlockRestore {
                 paired_scratch: None,
                 distro_capacity: Some(MicrovmSandboxBlockGeometry::of(&blocks[0])),
@@ -1094,8 +1164,14 @@ pub(crate) mod tests {
             }
         );
         // An absent scratch has no file.
-        let err =
-            plan_sandbox_block_restore(SNAPSHOT_TIER_PLATFORM, &blocks, true, true).unwrap_err();
+        let err = plan_sandbox_block_restore(
+            SNAPSHOT_TIER_PLATFORM,
+            &sandbox_contract(&blocks),
+            true,
+            true,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "--restore-absent-scratch attaches the scratch block with no file; do not pass a scratch block"
@@ -1111,8 +1187,14 @@ pub(crate) mod tests {
             SNAPSHOT_TIER_INSTANCE_CHECKPOINT,
         ] {
             for scratch_block in [false, true] {
-                let err =
-                    plan_sandbox_block_restore(tier, &paired, scratch_block, true).unwrap_err();
+                let err = plan_sandbox_block_restore(
+                    tier,
+                    &sandbox_contract(&paired),
+                    scratch_block,
+                    true,
+                    None,
+                )
+                .unwrap_err();
                 assert_eq!(
                     err.to_string(),
                     "--restore-absent-scratch requires the fresh scratch of a platform snapshot"
@@ -1121,17 +1203,94 @@ pub(crate) mod tests {
         }
         // The fresh scratch of a manifest of another tier, which the manifest
         // validation rejects, is not absent either.
-        let err = plan_sandbox_block_restore(SNAPSHOT_TIER_WORKLOAD_START, &blocks, false, true)
-            .unwrap_err();
+        let err = plan_sandbox_block_restore(
+            SNAPSHOT_TIER_WORKLOAD_START,
+            &sandbox_contract(&blocks),
+            false,
+            true,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "--restore-absent-scratch requires the fresh scratch of a platform snapshot"
         );
-        let err = plan_sandbox_block_restore("", &[], false, true).unwrap_err();
+        let err =
+            plan_sandbox_block_restore("", &sandbox_contract(&[]), false, true, None).unwrap_err();
         assert_eq!(
             err.to_string(),
             "--restore-absent-scratch requires the fresh scratch of a platform snapshot"
         );
+    }
+
+    #[test]
+    fn ram_upper_restore_attaches_only_exact_distro() {
+        use cli_args::microvm::SnapshotScratchRestoreModeCli;
+        use openvmm_helpers::snapshot::format::SNAPSHOT_TIER_INSTANCE_CHECKPOINT;
+        use openvmm_helpers::snapshot::format::SNAPSHOT_TIER_PLATFORM;
+        use openvmm_helpers::snapshot::format::SNAPSHOT_TIER_WORKLOAD_START;
+        use openvmm_helpers::snapshot::microvm::SNAPSHOT_BLOCK_IDENTITY_GENERATION;
+
+        let distro = SnapshotMicrovmSandboxBlock {
+            identity_kind: SNAPSHOT_BLOCK_IDENTITY_GENERATION.to_owned(),
+            identity: vec![0x11; 16],
+            ..sandbox_block("distro", 1 << 20)
+        };
+        for tier in [
+            SNAPSHOT_TIER_WORKLOAD_START,
+            SNAPSHOT_TIER_INSTANCE_CHECKPOINT,
+        ] {
+            let mut contract = sandbox_contract(std::slice::from_ref(&distro));
+            contract.set_effective_command_line(format!(
+                "nvx_overlay_upper=ramfs nvx_snapshot_tier={tier}"
+            ));
+            assert_eq!(
+                plan_sandbox_block_restore(tier, &contract, false, false, None).unwrap(),
+                SandboxBlockRestore {
+                    paired_scratch: None,
+                    distro_capacity: None,
+                    absent_scratch: None,
+                }
+            );
+            validate_restore_generation(&contract.microvm_sandbox_blocks, Some([0x11; 16]))
+                .unwrap();
+            assert!(validate_restore_generation(&contract.microvm_sandbox_blocks, None).is_err());
+            assert!(
+                validate_restore_generation(&contract.microvm_sandbox_blocks, Some([0x22; 16]))
+                    .is_err()
+            );
+            assert_eq!(
+                plan_sandbox_block_restore(tier, &contract, true, false, None)
+                    .unwrap_err()
+                    .to_string(),
+                "RAM-upper snapshot restore has no scratch; do not pass a scratch block"
+            );
+            assert!(plan_sandbox_block_restore(tier, &contract, false, true, None).is_err());
+            for mode in [
+                SnapshotScratchRestoreModeCli::PrivateCopy,
+                SnapshotScratchRestoreModeCli::CopyOnWrite,
+                SnapshotScratchRestoreModeCli::DirectClaimed,
+            ] {
+                assert!(
+                    plan_sandbox_block_restore(tier, &contract, false, false, Some(mode)).is_err()
+                );
+            }
+            for invalid_tier in ["", SNAPSHOT_TIER_PLATFORM] {
+                assert!(
+                    plan_sandbox_block_restore(invalid_tier, &contract, false, false, None)
+                        .is_err()
+                );
+            }
+            contract.set_effective_command_line(format!("nvx_snapshot_tier={tier}"));
+            assert!(plan_sandbox_block_restore(tier, &contract, false, false, None).is_err());
+            contract.set_effective_command_line(format!(
+                "nvx_overlay_upper=ramfs nvx_snapshot_tier={tier}"
+            ));
+            contract
+                .microvm_sandbox_blocks
+                .push(sandbox_block("scratch", 512));
+            assert!(plan_sandbox_block_restore(tier, &contract, false, false, None).is_err());
+        }
     }
 
     #[test]
