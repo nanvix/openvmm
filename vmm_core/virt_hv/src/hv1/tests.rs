@@ -109,7 +109,10 @@ async fn answers_the_interfaces_msrs(driver: DefaultDriver) {
     assert_eq!(code, [0x0f, 0x01, 0xc1, 0xc3]);
     assert!(matches!(processor.read_msr(&dev, VP_INDEX), Ok(0)));
     assert!(processor.read_msr(&dev, TIME_REF_COUNT).is_ok());
-    let frequencies = [(TSC_FREQUENCY, 1_000_000_000), (APIC_FREQUENCY, 200_000_000)];
+    let frequencies = [
+        (TSC_FREQUENCY, 1_000_000_000),
+        (APIC_FREQUENCY, 200_000_000),
+    ];
     for (msr, frequency) in frequencies {
         assert!(matches!(processor.read_msr(&dev, msr), Ok(v) if v == frequency));
         assert!(matches!(
