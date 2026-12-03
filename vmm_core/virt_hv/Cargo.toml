@@ -7,8 +7,22 @@ edition.workspace = true
 rust-version.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+hvdef.workspace = true
+inspect = { workspace = true, features = ["std"] }
 libhv.workspace = true
+safe_intrinsics.workspace = true
+virt.workspace = true
+vm_topology.workspace = true
+vmcore.workspace = true
+x86defs.workspace = true
+
+anyhow.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+guestmem.workspace = true
+libhv-fake.workspace = true
+pal_async.workspace = true
 
 [build-dependencies]
 build_rs_guest_arch.workspace = true

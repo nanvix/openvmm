@@ -6,11 +6,31 @@
 //! hv is a type-1 hypervisor whose root partition runs Linux. OpenVMM runs in the root, and it
 //! creates and runs child partitions through hvdrv's `/dev/hv`, which libhv wraps. hv's
 //! `docs/openvmm-integration.md` gives the contracts that this backend relies on: the hypercalls
-//! behind libhv, the run page, the exit messages, and the kick protocol.
+//! behind libhv, the run page, the exit messages, and the kick protocol. The local APIC is the
+//! VMM's (`virt_support_apic`), as in WHP's user-mode APIC mode: the VMM picks the events, and hv
+//! injects them when it dispatches the VP.
 
 #![cfg(all(target_os = "linux", guest_arch = "x86_64", guest_is_native))]
 
+mod cpuid;
+mod state;
+mod vp;
+
+#[cfg(test)]
+mod tests;
+
+pub use vp::HvProcessor;
+pub use vp::HvProcessorBinder;
+
+use hvdef::Vtl;
+use inspect::Inspect;
+use std::sync::Arc;
 use thiserror::Error;
+use virt::PartitionConfig;
+use virt::ProtoPartitionConfig;
+use virt::VpIndex;
+use virt::irqcon::MsiRequest;
+use vmcore::reference_time::ReferenceTimeSource;
 
 /// An error of the hv backend.
 #[derive(Debug, Error)]
@@ -18,12 +38,32 @@ pub enum Error {
     /// A request to hvdrv failed.
     #[error(transparent)]
     Hv(#[from] libhv::Error),
+    /// hv runs only children without isolation.
+    #[error("isolated partitions are not supported")]
+    IsolationNotSupported,
+    /// hv has no VTLs.
+    #[error("VTL2 is not supported")]
+    Vtl2NotSupported,
+    /// The topology has more VPs than hv allows a partition.
+    #[error("{0} VPs requested, but hv allows at most {1} per partition")]
+    TooManyVps(u32, u32),
+    /// The topology leaves need a known processor vendor.
+    #[error("failed to compute the topology CPUID leaves")]
+    TopologyCpuid(#[source] virt::x86::topology::UnknownVendor),
+    /// The CPUID policy contradicts the processor topology.
+    #[error("the CPUID policy does not match the processor topology")]
+    Capabilities(#[source] virt::PartitionCapabilitiesError),
+    /// The backend doesn't support the operation.
+    #[error("operation not supported by the hv backend")]
+    NotSupported,
 }
 
 /// The hv backend: an open `/dev/hv`, through which the VMM creates and runs its child
 /// partitions.
 pub struct Hv {
     hv: libhv::Hv,
+    /// The root's CPUID, which a child's starts from.
+    cpuid: cpuid::CpuidFn,
 }
 
 impl Hv {
@@ -40,11 +80,159 @@ impl Hv {
 
     /// Uses `hv`, such as libhv over a test's fake of `/dev/hv`.
     pub fn from_libhv(hv: libhv::Hv) -> Self {
-        Self { hv }
+        Self {
+            hv,
+            cpuid: cpuid::native,
+        }
     }
 
     /// What hvdrv and hv report: their interface versions, and hv's limits.
     pub fn info(&self) -> Result<libhv::Info, Error> {
         Ok(self.hv.info()?)
+    }
+}
+
+impl virt::Hypervisor for Hv {
+    type ProtoPartition<'a> = HvProtoPartition<'a>;
+    type Partition = HvPartition;
+    type Error = Error;
+
+    fn platform_info(&self) -> virt::PlatformInfo {
+        virt::PlatformInfo {}
+    }
+
+    fn new_partition<'a>(
+        &'a mut self,
+        config: ProtoPartitionConfig<'a>,
+    ) -> Result<HvProtoPartition<'a>, Error> {
+        if config.isolation.is_isolated() {
+            return Err(Error::IsolationNotSupported);
+        }
+        if config
+            .hv_config
+            .as_ref()
+            .is_some_and(|hv| hv.vtl2.is_some())
+        {
+            return Err(Error::Vtl2NotSupported);
+        }
+        let info = self.hv.info()?;
+        let vp_count = config.processor_topology.vp_count();
+        if vp_count > info.max_vps {
+            return Err(Error::TooManyVps(vp_count, info.max_vps));
+        }
+        let supported = cpuid::Supported::query(&self.hv, self.cpuid)?;
+        let partition = self.hv.create_partition()?;
+        Ok(HvProtoPartition {
+            config,
+            info,
+            supported,
+            partition,
+        })
+    }
+}
+
+/// A partition in setup: hv's child, before its VPs exist.
+pub struct HvProtoPartition<'a> {
+    config: ProtoPartitionConfig<'a>,
+    info: libhv::Info,
+    /// What a child may get.
+    supported: cpuid::Supported,
+    partition: libhv::Partition,
+}
+
+impl virt::ProtoPartition for HvProtoPartition<'_> {
+    type Partition = HvPartition;
+    type ProcessorBinder = HvProcessorBinder;
+    type Error = Error;
+
+    fn max_physical_address_size(&self) -> u8 {
+        let cpuid = virt::x86::max_physical_address_size_from_cpuid(&|eax, ecx| {
+            self.supported.base.result(eax, ecx, &[0; 4])
+        });
+        cpuid.min(self.info.gpa_width.try_into().unwrap_or(u8::MAX))
+    }
+
+    fn build(
+        self,
+        config: PartitionConfig<'_>,
+    ) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
+        let topology = self.config.processor_topology;
+        let cpuid = cpuid::policy(&self.supported, config.cpuid, topology)?;
+        // The capabilities follow what the VPs see, so they read the policy as hv answers from it.
+        let caps = virt::PartitionCapabilities::from_cpuid(topology, &mut |eax, ecx| {
+            cpuid::answer(&cpuid, eax, ecx)
+        })
+        .map_err(Error::Capabilities)?;
+
+        // hv checks a VP's registers against its CPUID, so each VP gets its CPUID first.
+        let mut vps = Vec::new();
+        for vp_info in topology.vps_arch() {
+            let vp = self.partition.create_vp(vp_info.base.vp_index.index())?;
+            vp.set_cpuid(&cpuid::vp_entries(&cpuid, &vp_info))?;
+            vps.push(vp);
+        }
+        self.partition.finalize()?;
+
+        let inner = Arc::new(HvPartitionInner {
+            partition: self.partition,
+            caps,
+        });
+        let binders = vps
+            .into_iter()
+            .map(|vp| HvProcessorBinder::new(inner.clone(), vp))
+            .collect();
+        Ok((HvPartition { inner }, binders))
+    }
+}
+
+/// A child partition on hv.
+#[derive(Inspect)]
+pub struct HvPartition {
+    #[inspect(flatten)]
+    inner: Arc<HvPartitionInner>,
+}
+
+#[derive(Inspect)]
+struct HvPartitionInner {
+    #[inspect(rename = "hv_partition_id", with = "|partition| partition.id().0")]
+    partition: libhv::Partition,
+    caps: virt::PartitionCapabilities,
+}
+
+impl virt::Partition for HvPartition {
+    fn initial_vp_state_source(&self) -> virt::InitialVpStateSource {
+        virt::InitialVpStateSource::Registers
+    }
+
+    fn supports_reset(&self) -> Option<&dyn virt::ResetPartition<Error = Error>> {
+        None
+    }
+
+    // The partition's VPs don't run, so it takes no interrupts, and it has no runs to end.
+    fn request_msi(&self, _vtl: Vtl, _request: MsiRequest) {}
+
+    fn caps(&self) -> &virt::PartitionCapabilities {
+        &self.inner.caps
+    }
+
+    fn request_yield(&self, _vp_index: VpIndex) {}
+}
+
+impl virt::Hv1 for HvPartition {
+    type Error = Error;
+    type Device = virt::UnimplementedDevice;
+
+    fn reference_time_source(&self) -> Option<ReferenceTimeSource> {
+        None
+    }
+
+    fn new_virtual_device(
+        &self,
+    ) -> Option<&dyn virt::DeviceBuilder<Device = Self::Device, Error = Self::Error>> {
+        None
+    }
+
+    fn synic(&self) -> anyhow::Result<Arc<dyn vmcore::synic::SynicPortAccess>> {
+        anyhow::bail!("the hv backend has no synic")
     }
 }

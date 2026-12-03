@@ -1,0 +1,222 @@
+// Copyright(c) The Maintainers of Nanvix.
+// Licensed under the MIT License.
+
+use crate::Error;
+use crate::Hv;
+use crate::HvPartition;
+use crate::HvProcessorBinder;
+use guestmem::GuestMemory;
+use libhv::hv_abi::policy::CpuidEntry;
+use libhv_fake::FakeHv;
+use pal_async::DefaultDriver;
+use pal_async::async_test;
+use virt::CpuidLeaf;
+use virt::Hypervisor;
+use virt::PartitionConfig;
+use virt::ProtoPartition;
+use virt::ProtoPartitionConfig;
+use virt::ProtoPartitionIsolation;
+use vm_topology::memory::MemoryLayout;
+use vm_topology::processor::ProcessorTopology;
+use vm_topology::processor::TopologyBuilder;
+use vm_topology::processor::x86::X2ApicState;
+use vmcore::vmtime::VmTime;
+use vmcore::vmtime::VmTimeKeeper;
+
+/// CPUID.01H:ECX's features that the tests use.
+const VMX: u32 = 1 << 5;
+const X2APIC: u32 = 1 << 21;
+const TSC_DEADLINE: u32 = 1 << 24;
+const XSAVE: u32 = 1 << 26;
+const AVX: u32 = 1 << 28;
+const HYPERVISOR: u32 = 1 << 31;
+
+/// The root's CPUID in the tests: an Intel CPU whose highest leaves are 0Dh and 8000_0008h, with
+/// two caches, performance monitoring, VMX, x2APIC, the TSC-deadline timer, XSAVE with AVX, and
+/// 46-bit physical addresses, on hv, which shows the root the hypervisor bit and its own leaves.
+fn host(leaf: u32, subleaf: u32) -> [u32; 4] {
+    let [genu, inei, ntel] = [*b"Genu", *b"ineI", *b"ntel"].map(u32::from_le_bytes);
+    let features = VMX | X2APIC | TSC_DEADLINE | XSAVE | AVX | HYPERVISOR;
+    match (leaf, subleaf) {
+        (0, _) => [0xd, genu, ntel, inei],
+        (1, _) => [0x906a3, 0x0010_0800, features, 0],
+        (4, 0) => [0x121, 0x01c0_003f, 0x3f, 0],
+        (4, 1) => [0x143, 0x03c0_003f, 0x3ff, 0],
+        (0xa, _) => [0x0703_0105, 0, 0, 0],
+        (0xd, 0) => [0b111, 0x340, 0x340, 0],
+        (0x4000_0000, _) => [0x4000_0001, 0, 0, 0],
+        (0x8000_0000, _) => [0x8000_0008, 0, 0, 0],
+        (0x8000_0008, _) => [0x302e, 0, 0, 0],
+        _ => [0; 4],
+    }
+}
+
+/// A fake hv that reports, as hv does, only what it supports for children: x2APIC, XSAVE, and
+/// AVX, leaf 0Dh's XSAVE layout for x87, SSE, and AVX, and 39-bit physical addresses. The rest,
+/// such as the vendor and the highest leaves, is zeros, for the VMM to set.
+fn fake_hv() -> FakeHv {
+    let fake = FakeHv::new();
+    fake.set_supported_cpuid(1, 0, [0, 0, X2APIC | XSAVE | AVX, 0]);
+    fake.set_supported_cpuid(0xd, 0, [0b111, 0, 0x340, 0]);
+    fake.set_supported_cpuid(0xd, 2, [0x100, 0x240, 0, 0]);
+    fake.set_supported_cpuid(0x8000_0008, 0, [0x3027, 0, 0, 0]);
+    fake
+}
+
+/// Builds a partition with `topology` and the VMM's CPUID `leaves` on `fake`, for `host`'s root.
+async fn build(
+    driver: &DefaultDriver,
+    fake: &FakeHv,
+    topology: &ProcessorTopology,
+    leaves: &[CpuidLeaf],
+) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
+    let keeper = VmTimeKeeper::new(driver, VmTime::from_100ns(0));
+    let vmtime = keeper.builder().build(driver).await.unwrap();
+    let mut hv = Hv {
+        hv: libhv::Hv::with_device(fake.clone()),
+        cpuid: host,
+    };
+    let proto = hv.new_partition(ProtoPartitionConfig {
+        processor_topology: topology,
+        hv_config: None,
+        vmtime: &vmtime,
+        isolation: ProtoPartitionIsolation::None,
+        nested_virt: false,
+    })?;
+    assert_eq!(proto.max_physical_address_size(), 39);
+    proto.build(PartitionConfig {
+        mem_layout: &MemoryLayout::new(1 << 20, &[], &[], &[], None).unwrap(),
+        guest_memory: &GuestMemory::allocate(1 << 20),
+        cpuid: leaves,
+        vtl0_alias_map: None,
+        fault_resolver: None,
+    })
+}
+
+/// The entry of `entries` for `leaf` and `subleaf`.
+fn entry(entries: &[CpuidEntry], leaf: u32, subleaf: u32) -> CpuidEntry {
+    *entries
+        .iter()
+        .find(|entry| entry.leaf == leaf && entry.subleaf == subleaf)
+        .unwrap_or_else(|| panic!("no entry for {leaf:#x}/{subleaf:#x}"))
+}
+
+// Test: Build a two-VP partition whose VMM leaves set the hypervisor bit, VMX (which hv doesn't
+//       support for children), and a hypervisor leaf, then drop it.
+// Expected: hv gets a finalized partition with both VPs. Each VP's CPUID table, which the fake
+//       checks against what hv supports, holds the root's leaves with what hv supports, the VMM's
+//       leaves and the topology over it, and the VP's APIC ID in leaves 01h and 0Bh, but neither
+//       VMX nor the TSC-deadline timer, which the root reports. The entries of leaves 07h, 0Bh,
+//       and 0Dh name their subleaf, and leaf 0Dh has one for AVX, the component that hv reports.
+//       Dropping the partition and its VPs deletes it.
+#[async_test]
+async fn builds_a_partition_with_each_vps_cpuid(driver: DefaultDriver) {
+    let fake = fake_hv();
+    let topology = TopologyBuilder::new_x86().build(2).unwrap();
+    let requested = HYPERVISOR | VMX;
+    let leaves = [
+        CpuidLeaf::new(1, [0, 0, requested, 0]).masked([0, 0, requested, 0]),
+        CpuidLeaf::new(0x4000_0080, [1, 2, 3, 4]),
+    ];
+    let (partition, vps) = build(&driver, &fake, &topology, &leaves).await.unwrap();
+
+    let [id] = fake.partitions()[..] else {
+        panic!("one partition expected");
+    };
+    assert!(fake.is_finalized(id));
+    assert_eq!(fake.vps(id), [0, 1]);
+    for vp in [0, 1] {
+        let entries = fake.cpuid(id, vp);
+        let features = entry(&entries, 1, 0).result;
+        assert_eq!(features.ebx >> 24, vp);
+        assert_eq!(features.ecx, HYPERVISOR | X2APIC | XSAVE | AVX);
+        assert_eq!(entry(&entries, 0xb, 0).result.edx, vp);
+        assert_eq!(entry(&entries, 0xd, 2).result.eax, 0x100);
+        let significant = CpuidEntry::SUBLEAF_SIGNIFICANT;
+        assert!(
+            [(7, 0), (0xb, 0), (0xd, 2)].iter().all(|&(leaf, subleaf)| {
+                entry(&entries, leaf, subleaf).flags & significant != 0
+            })
+        );
+        assert_eq!(entry(&entries, 0x4000_0080, 0).result.ebx, 2);
+    }
+    let caps = virt::Partition::caps(&partition);
+    assert!(caps.x2apic && !caps.tsc_deadline && caps.vendor.is_intel_compatible());
+    drop((partition, vps));
+    assert!(fake.partitions().is_empty());
+}
+
+// Test: Build a partition without VMM leaves on a fake hv that reports zeros for what is the
+//       VMM's, as hv does.
+// Expected: the VP's CPUID has the root's vendor, highest leaves, signature, and caches, and leaf
+//       8000_0008h's address widths narrowed to hv's. It has neither the root's hypervisor bit
+//       nor hv's leaves, nor the leaves of features that hv doesn't virtualize, such as
+//       performance monitoring.
+#[async_test]
+async fn takes_the_vmms_part_from_the_roots_cpuid(driver: DefaultDriver) {
+    let fake = fake_hv();
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let (_partition, _vps) = build(&driver, &fake, &topology, &[]).await.unwrap();
+
+    let entries = fake.cpuid(fake.partitions()[0], 0);
+    let result = |leaf, subleaf| {
+        let result = entry(&entries, leaf, subleaf).result;
+        [result.eax, result.ebx, result.ecx, result.edx]
+    };
+    assert_eq!(result(0, 0), host(0, 0));
+    assert_eq!(result(1, 0)[0], 0x906a3);
+    assert_eq!(result(1, 0)[2] & HYPERVISOR, 0);
+    assert_eq!(result(4, 1)[1..], host(4, 1)[1..]);
+    assert_eq!(result(0x8000_0000, 0)[0], 0x8000_0008);
+    assert_eq!(result(0x8000_0008, 0)[0], 0x3027);
+    let copied = |leaf| entries.iter().any(|entry| entry.leaf == leaf);
+    assert!(!copied(0xa) && !copied(0x4000_0000));
+}
+
+// Test: Build a partition whose topology has no x2APIC, with a VMM leaf for leaf 01h's subleaf 0
+//       that sets x2APIC and the TSC-deadline timer.
+// Expected: its VP's CPUID has one entry for leaf 01h, for every subleaf, without x2APIC or the
+//       TSC-deadline timer, and its capabilities agree.
+#[async_test]
+async fn hides_x2apic_without_it_in_the_topology(driver: DefaultDriver) {
+    let fake = fake_hv();
+    let topology = TopologyBuilder::new_x86()
+        .x2apic(X2ApicState::Unsupported)
+        .build(1)
+        .unwrap();
+    let features = X2APIC | TSC_DEADLINE;
+    let leaf = CpuidLeaf::new(1, [0, 0, features, 0]).masked([0, 0, features, 0]);
+    let (partition, _vps) = build(&driver, &fake, &topology, &[leaf.indexed(0)])
+        .await
+        .unwrap();
+
+    let entries = fake.cpuid(fake.partitions()[0], 0);
+    let [leaf] = entries
+        .iter()
+        .filter(|entry| entry.leaf == 1)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("one entry for leaf 01h expected");
+    };
+    assert_eq!(leaf.flags & CpuidEntry::SUBLEAF_SIGNIFICANT, 0);
+    assert_eq!(leaf.result.ecx & features, 0);
+    let caps = virt::Partition::caps(&partition);
+    assert!(!caps.x2apic && !caps.tsc_deadline);
+}
+
+// Test: Ask for more VPs than hv allows a partition.
+// Expected: the partition fails before hv creates it.
+#[async_test]
+async fn refuses_more_vps_than_hv_allows(driver: DefaultDriver) {
+    let fake = fake_hv();
+    fake.set_info(libhv::uapi::Info {
+        max_vps: 1,
+        gpa_width: 48,
+        ..Default::default()
+    });
+    let topology = TopologyBuilder::new_x86().build(2).unwrap();
+    let result = build(&driver, &fake, &topology, &[]).await;
+
+    assert!(matches!(result, Err(Error::TooManyVps(2, 1))));
+    assert!(fake.partitions().is_empty());
+}
