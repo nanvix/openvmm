@@ -276,8 +276,12 @@ impl HvProcessor<'_> {
     }
 
     /// Starts a VP that waits for a SIPI in real mode, at the start-up page that `vector` names.
-    /// CS and RIP go to hv's registers, as INIT's state did, rather than to the register page:
-    /// the page's segment group, which a dirty CS would make hv take whole, may be stale since.
+    ///
+    /// Temporary workaround: CS and RIP go to hv's registers, as INIT's state did, rather than to
+    /// the register page. hv doesn't rewrite the page after SetVpRegisters yet (docs/abi.md says
+    /// it does; vp-calls-2 fixes it), so the page's other segments, which a dirty CS would make hv
+    /// take as a group, may be stale. Write CS and RIP to the page again once hv's fix is on the
+    /// integration line.
     fn sipi(&mut self, vector: u8) -> Result<(), Error> {
         if !self.apic.startup_suspend {
             return Ok(());
@@ -469,8 +473,10 @@ impl<T: CpuIo> ApicClient for HvApicClient<'_, T> {
         self.vp.run_page().registers.cr8 as u32
     }
 
-    // CR8 has no dirty bit in the register page, so it goes to hv's registers, and to the page
-    // too, where `cr8` and the scan read it until hv rewrites the page.
+    // CR8 has no dirty bit in the register page, so it goes to hv's registers. Temporary
+    // workaround: it goes to the page too, where `cr8` and the scan read it, since hv doesn't
+    // rewrite the page after SetVpRegisters yet (vp-calls-2 fixes it); drop the page write once
+    // hv's fix is on the integration line.
     fn set_cr8(&mut self, value: u32) {
         match (self.vp).set_registers(&[RegisterName::CR8], &[value.into()]) {
             Ok(()) => self.vp.run_page().registers.cr8 = value.into(),
