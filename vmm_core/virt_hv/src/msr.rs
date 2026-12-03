@@ -145,11 +145,17 @@ impl HvProcessor<'_> {
             HV_X64_MSR_APIC_FREQUENCY if self.apic.hv.is_some() => self.apic_msr_read(dev, msr)?,
             HV1_MSRS_FIRST..=HV1_MSRS_LAST => {
                 let hv = self.apic.hv.as_ref().ok_or(MsrError::Unknown)?;
-                match msr {
+                let value = match msr {
                     // The CPUID policy offers the invariant TSC, whatever the guest asks.
                     hv1::MSR_TSC_INVARIANT_CONTROL => 1,
                     _ => hv.msr_read(msr)?,
-                }
+                };
+                tracing::debug!(
+                    msr = format_args!("{msr:#x}"),
+                    value = format_args!("{value:#x}"),
+                    "EXPERIMENT: HV#1 MSR read"
+                );
+                value
             }
             X86X_IA32_MSR_MISC_ENABLE => MISC_ENABLE.into(),
             X86X_IA32_MSR_FEATURE_CONTROL => Ia32FeatureControl::new().with_locked(true).into(),
@@ -186,6 +192,11 @@ impl HvProcessor<'_> {
                 self.apic_msr_write(dev, msr, value)?
             }
             HV1_MSRS_FIRST..=HV1_MSRS_LAST => {
+                tracing::debug!(
+                    msr = format_args!("{msr:#x}"),
+                    value = format_args!("{value:#x}"),
+                    "EXPERIMENT: HV#1 MSR write"
+                );
                 let gm = &self.partition.gm;
                 let hv = self.apic.hv.as_mut().ok_or(MsrError::Unknown)?;
                 match msr {
