@@ -13,6 +13,7 @@ libhv.workspace = true
 pal.workspace = true
 safe_intrinsics.workspace = true
 sparse_mmap.workspace = true
+tracelimit.workspace = true
 tracing.workspace = true
 trycopy.workspace = true
 virt.workspace = true

@@ -4,6 +4,7 @@
 use crate::HvPartition;
 use crate::HvProcessorBinder;
 use crate::tests::build;
+use crate::tests::build_on;
 use crate::tests::fake_hv;
 use crate::vp::HvProcessor;
 use hvdef::Vtl;
@@ -25,6 +26,7 @@ use virt::irqcon::MsiRequest;
 use virt_support_apic::ApicClient;
 use vm_topology::processor::TopologyBuilder;
 use vmcore::vmtime::VmTime;
+use vmcore::vmtime::VmTimeKeeper;
 
 /// RFLAGS with interrupts on, and off.
 const IF_ON: u64 = 0x202;
@@ -250,6 +252,133 @@ async fn injects_the_pics_extint(driver: DefaultDriver) {
     processor.vp.run_page().registers.rflags = IF_ON;
     assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
     assert_eq!(processor.vp.run_page().control.injection, interrupt(0x20));
+}
+
+// Test: Have the PIC raise an ExtINT with vector 0, as a PIC does whose guest set its base (ICW2)
+//       to 0, to a VP that can take it, and scan.
+// Expected: the scan takes the PIC's vector, but injects nothing, since hv injects no external
+//       interrupt below vector 16, and asks for no window.
+#[async_test]
+async fn injects_no_pic_vector_below_16(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+    let lint0 = 0x700_u32.to_le_bytes();
+    (processor.apic.apic.access(&mut Client)).mmio_write(0xfee0_0350, &lint0);
+    let pic = Pic {
+        vector: Cell::new(Some(0)),
+    };
+
+    partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
+    assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
+    let control = processor.vp.run_page().control;
+    assert!(!control.injection.is_pending());
+    assert_eq!(control.interrupt_window, 0);
+    assert_eq!(pic.vector.get(), None);
+}
+
+// Test: Send an NMI and a fixed interrupt to a VP that can take both, and scan; then let hv take
+//       the NMI, as a dispatch does, and scan again without a new request, as after the interrupt
+//       window's exit.
+// Expected: the first scan injects the NMI and asks hv for an interrupt window with the
+//       interrupt's class, and the second injects the interrupt.
+#[async_test]
+async fn asks_for_a_window_for_an_interrupt_behind_an_nmi(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+
+    partition.request_msi(Vtl::Vtl0, msi(0x400));
+    partition.request_msi(Vtl::Vtl0, msi(0x30));
+    assert!(matches!(
+        scan(&mut processor, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    let control = processor.vp.run_page().control;
+    let nmi = PendingInterruption::new(PendingInterruption::NMI, 2);
+    assert_eq!(control.injection, nmi);
+    assert_eq!(
+        (control.interrupt_window, control.interrupt_priority),
+        (1, 3)
+    );
+    processor.vp.run_page().control.injection = PendingInterruption::default();
+    let cx = &mut Context::from_waker(Waker::noop());
+    assert!(matches!(
+        processor.scan(&Pic::default(), cx, false),
+        Poll::Ready(Ok(()))
+    ));
+    let control = processor.vp.run_page().control;
+    assert_eq!(
+        (control.injection, control.interrupt_window),
+        (interrupt(0x30), 0)
+    );
+}
+
+// Test: Leave an interrupt in the run page, as a cancelled dispatch does, then send the VP an NMI
+//       and another interrupt, and scan.
+// Expected: the scan keeps the run page's interrupt, and asks hv for an NMI window, and for an
+//       interrupt window with the other interrupt's class.
+#[async_test]
+async fn asks_for_windows_while_the_run_page_holds_an_event(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+    processor.vp.run_page().control.injection = interrupt(0x50);
+
+    partition.request_msi(Vtl::Vtl0, msi(0x400));
+    partition.request_msi(Vtl::Vtl0, msi(0x30));
+    assert!(matches!(
+        scan(&mut processor, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    let control = processor.vp.run_page().control;
+    assert_eq!(control.injection, interrupt(0x50));
+    assert_eq!(
+        (
+            control.nmi_window,
+            control.interrupt_window,
+            control.interrupt_priority
+        ),
+        (1, 1, 3)
+    );
+}
+
+// Test: With the time running, program VP 0's APIC timer as periodic, with a 5 ns period, shorter
+//       than a scan, then scan the VP while it runs, and while it halts with interrupts off.
+// Expected: every scan returns: it dispatches the running VP, with the timer's interrupt, and the
+//       halted one waits.
+#[async_test]
+async fn a_timer_shorter_than_a_scan_doesnt_hold_it(driver: DefaultDriver) {
+    let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+    let vmtime = keeper.builder().build(&driver).await.unwrap();
+    keeper.start().await;
+    let fake = fake_hv();
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let (_partition, mut binders) = build_on(&vmtime, &fake, &topology, &[]).unwrap();
+    let mut processor = binders[0].bind().unwrap();
+    // The spurious-interrupt register enables the APIC, and the timer counts at 200 MHz, divided
+    // by 1, down from 1, then raises vector 40h and starts again.
+    for (offset, value) in [
+        (0xf0, 0x1ff),
+        (0x3e0, 0xb),
+        (0x320, 0x2_0040),
+        (0x380, 1_u32),
+    ] {
+        let address = 0xfee0_0000 + offset;
+        (processor.apic.apic.access(&mut Client)).mmio_write(address, &value.to_le_bytes());
+    }
+    processor.vp.run_page().registers.rflags = IF_ON;
+
+    for _ in 0..100 {
+        assert!(matches!(
+            scan(&mut processor, &Pic::default()),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    assert_eq!(processor.vp.run_page().control.injection, interrupt(0x40));
+    processor.vp.run_page().control.injection = PendingInterruption::default();
+    processor.vp.run_page().registers.rflags = IF_OFF;
+    processor.apic.halt();
+    for _ in 0..100 {
+        assert!(scan(&mut processor, &Pic::default()).is_pending());
+    }
 }
 
 /// Devices with a PIC that may hold an interrupt's vector.

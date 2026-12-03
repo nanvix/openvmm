@@ -2,11 +2,11 @@
 // Licensed under the MIT License.
 
 //! The VMM's APIC, in hv's stage A (hv's `docs/openvmm-integration.md` §5): OpenVMM's user-mode
-//! APIC holds each VP's interrupts, and before each dispatch, the VP's thread scans it and puts the
-//! event to deliver in the run page, if the register page says that the VP can take it, or asks hv
-//! for an interrupt or NMI window. hv checks the event against the VP's live state when it enters
-//! the VP, and keeps it pending until the VP can take it, so a stale register page only delays an
-//! event.
+//! APIC holds each VP's interrupts, and before each dispatch, the VP's thread scans it and puts an
+//! event to deliver in the run page, if the register page says that the VP can take it, and asks
+//! hv for an interrupt or NMI window for each event that it leaves pending. hv checks the event
+//! against the VP's live state when it enters the VP, and keeps it pending until the VP can take
+//! it, so a stale register page only delays an event.
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +30,9 @@ use virt_support_apic::LocalApicSet;
 use vm_topology::processor::x86::X86VpInfo;
 use vmcore::vmtime::VmTimeAccess;
 use x86defs::RFlags;
+
+/// The lowest vector that hv injects as an external interrupt: lower ones are exceptions'.
+const MIN_EXTERNAL_VECTOR: u8 = 16;
 
 /// A VP's APIC, and the VP's activity that goes with it.
 pub(crate) struct ApicState {
@@ -117,6 +120,7 @@ impl HvProcessor<'_> {
         scan_requested: bool,
     ) -> Poll<Result<(), VpHaltReason>> {
         let mut scan_irr = scan_requested;
+        let mut rescanned = false;
         loop {
             let state = &mut *self.apic;
             let work = state.apic.scan(&mut state.vmtime, scan_irr);
@@ -139,40 +143,60 @@ impl HvProcessor<'_> {
             control.interrupt_window = 0;
             control.nmi_window = 0;
             control.interrupt_priority = 0;
-            // An event that a cancelled dispatch didn't deliver waits there for the next one, and a
-            // VP that waits for a SIPI takes none: they wait in the APIC.
-            if !state.startup_suspend && !control.injection.is_pending() {
+            // A VP that waits for a SIPI takes no events: they wait in the APIC. Otherwise the run
+            // page takes one event, unless it still holds one that a cancelled dispatch didn't
+            // deliver, and every event left pending asks hv for its window, so that hv exits once
+            // the VP can take it.
+            if !state.startup_suspend {
+                let mut free = !control.injection.is_pending();
                 if state.nmi_pending {
-                    if can_take_nmi {
+                    if free && can_take_nmi {
                         control.injection = PendingInterruption::new(PendingInterruption::NMI, 2);
                         state.nmi_pending = false;
                         state.halted = false;
+                        free = false;
                     } else {
                         control.nmi_window = 1;
                     }
-                } else if state.extint_pending {
+                }
+                if state.extint_pending {
                     // The TPR doesn't mask ExtINT, whose vector the PIC gives once the VP can take
                     // it. A PIC with nothing left to deliver gives none, and raises LINT0 again
                     // for its next interrupt, as `virt_whp` expects too.
-                    if can_interrupt && interrupts_on {
+                    if free && can_interrupt && interrupts_on {
                         state.extint_pending = false;
-                        if let Some(vector) = dev.acknowledge_pic_interrupt() {
-                            let kind = PendingInterruption::EXTERNAL_INTERRUPT;
-                            control.injection = PendingInterruption::new(kind, vector);
-                            state.halted = false;
+                        match dev.acknowledge_pic_interrupt() {
+                            // hv injects external interrupts from vector 16 on, so the interrupt
+                            // of a PIC whose guest put its vectors below, as a real-mode BIOS
+                            // does, is lost.
+                            Some(vector) if vector < MIN_EXTERNAL_VECTOR => {
+                                tracelimit::warn_ratelimited!(
+                                    vector,
+                                    "dropped the PIC's interrupt, whose vector hv can't inject"
+                                );
+                            }
+                            Some(vector) => {
+                                let kind = PendingInterruption::EXTERNAL_INTERRUPT;
+                                control.injection = PendingInterruption::new(kind, vector);
+                                state.halted = false;
+                                free = false;
+                            }
+                            None => {}
                         }
                     } else {
                         control.interrupt_window = 1;
                     }
-                } else if let Some(vector) = work.interrupt {
+                }
+                if let Some(vector) = work.interrupt {
                     let class = vector >> 4;
-                    if can_interrupt && interrupts_on && cr8 < u64::from(class) {
+                    if free && can_interrupt && interrupts_on && cr8 < u64::from(class) {
                         // A fixed interrupt is an external interrupt, in VMX's event types.
                         let kind = PendingInterruption::EXTERNAL_INTERRUPT;
                         control.injection = PendingInterruption::new(kind, vector);
                         state.apic.acknowledge_interrupt(vector);
                         state.halted = false;
-                    } else {
+                    } else if control.interrupt_window == 0 {
+                        // An ExtINT's window, which skips the CR8 check, opens first.
                         control.interrupt_window = 1;
                         control.interrupt_priority = class;
                     }
@@ -180,11 +204,20 @@ impl HvProcessor<'_> {
             }
 
             let waits = state.startup_suspend || (state.halted && !control.injection.is_pending());
-            // Polling the timer also arms its wake, which kicks a running VP.
+            // Polling the timer also arms its wake, which kicks a running VP. A timer that expired
+            // since the APIC's scan takes one more scan, which counts every tick that it missed as
+            // one. A timer shorter than a scan has expired again by then: the VP runs anyway, or,
+            // if it waits, its task yields once, as `virt_whp`'s does, so that the run loop can
+            // stop or yield before the next scan.
             match state.vmtime.poll_timeout(cx) {
-                Poll::Ready(_) => continue,
                 Poll::Pending if waits => return Poll::Pending,
                 Poll::Pending => return Poll::Ready(Ok(())),
+                Poll::Ready(_) if !rescanned => rescanned = true,
+                Poll::Ready(_) if waits => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Poll::Ready(_) => return Poll::Ready(Ok(())),
             }
         }
     }

@@ -22,6 +22,7 @@ use vm_topology::processor::TopologyBuilder;
 use vm_topology::processor::x86::X2ApicState;
 use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeKeeper;
+use vmcore::vmtime::VmTimeSource;
 
 /// CPUID.01H:ECX's features that the tests use.
 const VMX: u32 = 1 << 5;
@@ -63,7 +64,8 @@ pub(crate) fn fake_hv() -> FakeHv {
     fake
 }
 
-/// Builds a partition with `topology` and the VMM's CPUID `leaves` on `fake`, for `host`'s root.
+/// Builds a partition with `topology` and the VMM's CPUID `leaves` on `fake`, for `host`'s root,
+/// whose time stands still.
 pub(crate) async fn build(
     driver: &DefaultDriver,
     fake: &FakeHv,
@@ -72,6 +74,16 @@ pub(crate) async fn build(
 ) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
     let keeper = VmTimeKeeper::new(driver, VmTime::from_100ns(0));
     let vmtime = keeper.builder().build(driver).await.unwrap();
+    build_on(&vmtime, fake, topology, leaves)
+}
+
+/// Builds a partition as [`build`] does, on `vmtime`'s time.
+pub(crate) fn build_on(
+    vmtime: &VmTimeSource,
+    fake: &FakeHv,
+    topology: &ProcessorTopology,
+    leaves: &[CpuidLeaf],
+) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
     let mut hv = Hv {
         hv: libhv::Hv::with_device(fake.clone()),
         cpuid: host,
@@ -79,7 +91,7 @@ pub(crate) async fn build(
     let proto = hv.new_partition(ProtoPartitionConfig {
         processor_topology: topology,
         hv_config: None,
-        vmtime: &vmtime,
+        vmtime,
         isolation: ProtoPartitionIsolation::None,
         nested_virt: false,
     })?;
