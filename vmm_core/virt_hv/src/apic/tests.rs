@@ -283,6 +283,34 @@ async fn saves_and_restores_the_activity(driver: DefaultDriver) {
     assert_eq!(interrupt_state.0, InterruptState::NMI_MASKED);
 }
 
+// Test: Have the PIC raise an ExtINT through LINT0, in ExtINT mode, to a VP with interrupts off,
+//       and scan; then turn interrupts on and scan again.
+// Expected: the first scan asks hv for an interrupt window, which the TPR doesn't hold back (class
+//       0), and the second injects the vector that the PIC gives.
+#[async_test]
+async fn injects_the_pics_extint(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+    let lint0 = 0x700_u32.to_le_bytes();
+    processor.apic_write(&Pic::default(), 0xfee0_0350, &lint0);
+    let pic = Pic {
+        vector: Cell::new(Some(0x20)),
+    };
+
+    partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
+    processor.vp.run_page().registers.rflags = IF_OFF;
+    assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
+    let control = processor.vp.run_page().control;
+    assert!(!control.injection.is_pending());
+    assert_eq!(
+        (control.interrupt_window, control.interrupt_priority),
+        (1, 0)
+    );
+    processor.vp.run_page().registers.rflags = IF_ON;
+    assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
+    assert_eq!(processor.vp.run_page().control.injection, interrupt(0x20));
+}
+
 /// Devices with a PIC that may hold an interrupt's vector.
 #[derive(Default)]
 struct Pic {
