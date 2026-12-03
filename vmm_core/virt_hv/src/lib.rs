@@ -79,6 +79,9 @@ pub enum Error {
     /// The APIC state names an APIC base that the APIC can't take.
     #[error("invalid APIC base")]
     InvalidApicBase(#[source] virt_support_apic::InvalidApicBase),
+    /// hv didn't take the CR8 that a write of the APIC's task priority set.
+    #[error("failed to set CR8 to the APIC's task priority")]
+    SetCr8(#[source] libhv::Error),
 }
 
 /// The hv backend: an open `/dev/hv`, through which the VMM creates and runs its child
