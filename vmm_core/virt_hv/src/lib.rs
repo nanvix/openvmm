@@ -13,6 +13,8 @@
 #![cfg(all(target_os = "linux", guest_arch = "x86_64", guest_is_native))]
 
 mod cpuid;
+mod exit;
+mod kick;
 mod state;
 mod vp;
 
@@ -31,6 +33,7 @@ use virt::ProtoPartitionConfig;
 use virt::VpIndex;
 use virt::irqcon::MsiRequest;
 use vmcore::reference_time::ReferenceTimeSource;
+use vp::HvVpInner;
 
 /// An error of the hv backend.
 #[derive(Debug, Error)]
@@ -53,6 +56,15 @@ pub enum Error {
     /// The CPUID policy contradicts the processor topology.
     #[error("the CPUID policy does not match the processor topology")]
     Capabilities(#[source] virt::PartitionCapabilitiesError),
+    /// hv found an invalid register value when it dispatched the VP.
+    #[error("VP {0} has an invalid register value")]
+    InvalidVpRegisterValue(u32),
+    /// hv ended a dispatch with a message of a type that hv-abi v0 doesn't define.
+    #[error("unknown exit message type {0:#x}")]
+    UnknownExit(u32),
+    /// The backend doesn't handle the exit yet.
+    #[error("unhandled {0} exit")]
+    UnhandledExit(&'static str),
     /// The backend doesn't support the operation.
     #[error("operation not supported by the hv backend")]
     NotSupported,
@@ -121,6 +133,7 @@ impl virt::Hypervisor for Hv {
             return Err(Error::TooManyVps(vp_count, info.max_vps));
         }
         let supported = cpuid::Supported::query(&self.hv, self.cpuid)?;
+        kick::init();
         let partition = self.hv.create_partition()?;
         Ok(HvProtoPartition {
             config,
@@ -176,6 +189,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
         let inner = Arc::new(HvPartitionInner {
             partition: self.partition,
             caps,
+            vps: vps.iter().map(|_| HvVpInner::new()).collect(),
         });
         let binders = vps
             .into_iter()
@@ -197,6 +211,9 @@ struct HvPartitionInner {
     #[inspect(rename = "hv_partition_id", with = "|partition| partition.id().0")]
     partition: libhv::Partition,
     caps: virt::PartitionCapabilities,
+    /// The VPs, by index.
+    #[inspect(skip)]
+    vps: Vec<HvVpInner>,
 }
 
 impl virt::Partition for HvPartition {
@@ -208,14 +225,18 @@ impl virt::Partition for HvPartition {
         None
     }
 
-    // The partition's VPs don't run, so it takes no interrupts, and it has no runs to end.
+    // The partition has no APIC yet, so it takes no interrupts.
     fn request_msi(&self, _vtl: Vtl, _request: MsiRequest) {}
 
     fn caps(&self) -> &virt::PartitionCapabilities {
         &self.inner.caps
     }
 
-    fn request_yield(&self, _vp_index: VpIndex) {}
+    fn request_yield(&self, vp_index: VpIndex) {
+        if let Some(vp) = self.inner.vps.get(vp_index.index() as usize) {
+            vp.request_yield();
+        }
+    }
 }
 
 impl virt::Hv1 for HvPartition {
