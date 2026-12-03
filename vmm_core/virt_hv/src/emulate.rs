@@ -246,11 +246,12 @@ impl<D: CpuIo> EmulatorSupport for Emulation<'_, '_, D> {
     }
 
     fn inject_pending_event(&mut self, event: hvdef::HvX64PendingEvent) {
-        let names = [RegisterName::PENDING_EVENT0, RegisterName::PENDING_EVENT1];
-        let values = [u128::from(event.reg_0), u128::from(event.reg_1)];
+        // The emulator raises only exceptions, whose event fits in pending event 0, as hv requires:
+        // its pending event 1 takes only zero.
+        debug_assert_eq!(u128::from(event.reg_1), 0, "not an exception");
         self.processor
             .vp
-            .set_registers(&names, &values)
+            .set_registers(&[RegisterName::PENDING_EVENT0], &[u128::from(event.reg_0)])
             .expect("hv takes the emulator's exceptions");
     }
 
