@@ -12,6 +12,7 @@ use pal_async::DefaultDriver;
 use pal_async::async_test;
 use std::cell::Cell;
 use virt::CpuidLeaf;
+use virt::HvConfig;
 use virt::Hypervisor;
 use virt::PartitionConfig;
 use virt::ProtoPartition;
@@ -74,6 +75,17 @@ pub(crate) async fn build(
     topology: &ProcessorTopology,
     leaves: &[CpuidLeaf],
 ) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
+    build_with(driver, fake, topology, leaves, None).await
+}
+
+/// Builds a partition as [`build`] does, with the HV#1 interface if `hv_config` is set.
+pub(crate) async fn build_with(
+    driver: &DefaultDriver,
+    fake: &FakeHv,
+    topology: &ProcessorTopology,
+    leaves: &[CpuidLeaf],
+    hv_config: Option<HvConfig>,
+) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
     let keeper = VmTimeKeeper::new(driver, VmTime::from_100ns(0));
     let vmtime = keeper.builder().build(driver).await.unwrap();
     let mut hv = Hv {
@@ -82,7 +94,7 @@ pub(crate) async fn build(
     };
     let proto = hv.new_partition(ProtoPartitionConfig {
         processor_topology: topology,
-        hv_config: None,
+        hv_config,
         vmtime: &vmtime,
         isolation: ProtoPartitionIsolation::None,
         nested_virt: false,

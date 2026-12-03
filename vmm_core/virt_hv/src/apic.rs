@@ -15,6 +15,7 @@ use crate::Error;
 use crate::HvPartition;
 use crate::HvPartitionInner;
 use crate::vp::HvProcessor;
+use hv1_emulator::hv::ProcessorVtlHv;
 use hvdef::Vtl;
 use libhv::hv_abi::register::InterruptState;
 use libhv::hv_abi::register::PendingInterruption;
@@ -43,7 +44,8 @@ use x86defs::RFlags;
 /// CS's index in the register page's segments.
 const CS: usize = 1;
 
-/// A VP's APIC, and the VP's activity that goes with it.
+/// A VP's APIC, the VP's activity that goes with it, and the VP's HV#1 interface, if the
+/// partition has one.
 pub(crate) struct ApicState {
     apic: LocalApic,
     vp_info: X86VpInfo,
@@ -55,16 +57,19 @@ pub(crate) struct ApicState {
     startup_suspend: bool,
     nmi_pending: bool,
     extint_pending: bool,
+    /// The VP's HV#1 interface.
+    pub(crate) hv: Option<ProcessorVtlHv>,
 }
 
 impl ApicState {
     /// The APIC of VP `vp`, at reset: in x2APIC mode if the partition's capabilities enable it
-    /// at reset.
+    /// at reset. `hv` is the VP's HV#1 interface, if the partition has one.
     pub(crate) fn new(
         apics: &LocalApicSet,
         vp: &X86VpInfo,
         vmtime: VmTimeAccess,
         caps: &virt::PartitionCapabilities,
+        hv: Option<ProcessorVtlHv>,
     ) -> Result<Self, Error> {
         let mut apic = apics.add_apic(vp, false);
         if caps.x2apic_enabled {
@@ -79,6 +84,7 @@ impl ApicState {
             startup_suspend: !vp.base.is_bsp(),
             nmi_pending: false,
             extint_pending: false,
+            hv,
         })
     }
 

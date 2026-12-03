@@ -16,6 +16,7 @@ mod apic;
 mod cpuid;
 mod emulate;
 mod exit;
+mod hv1;
 mod kick;
 mod memory;
 mod msr;
@@ -29,6 +30,7 @@ pub use vp::HvProcessor;
 pub use vp::HvProcessorBinder;
 
 use guestmem::GuestMemory;
+use hv1_emulator::hv::GlobalHv;
 use hvdef::Vtl;
 use inspect::Inspect;
 use parking_lot::Mutex;
@@ -183,12 +185,27 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
         config: PartitionConfig<'_>,
     ) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
         let topology = self.config.processor_topology;
-        let cpuid = cpuid::policy(&self.supported, config.cpuid, topology)?;
+        // A partition with the HV#1 interface gets its leaves among the VMM's.
+        let hv1 = self.config.hv_config.is_some();
+        let mut vmm_leaves = config.cpuid.to_vec();
+        if hv1 {
+            vmm_leaves.extend(hv1::cpuid_leaves());
+        }
+        let cpuid = cpuid::policy(&self.supported, &vmm_leaves, topology)?;
         // The capabilities follow what the VPs see, so they read the policy as hv answers from it.
         let caps = virt::PartitionCapabilities::from_cpuid(topology, &mut |eax, ecx| {
             cpuid::answer(&cpuid, eax, ecx)
         })
         .map_err(Error::Capabilities)?;
+        let hv = hv1.then(|| {
+            let tsc_frequency = self.info.tsc_frequency;
+            hv1::new_global(
+                topology.vp_count(),
+                caps.vendor,
+                tsc_frequency,
+                self.config.vmtime,
+            )
+        });
 
         // hv checks a VP's registers against its CPUID, so each VP gets its CPUID first.
         let apics = virt_support_apic::LocalApicSet::builder()
@@ -200,7 +217,10 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             let vp = self.partition.create_vp(index)?;
             vp.set_cpuid(&cpuid::vp_entries(&cpuid, &vp_info))?;
             let vmtime = self.config.vmtime.access(format!("vp-{index}"));
-            let apic = apic::ApicState::new(&apics, &vp_info, vmtime, &caps)?;
+            let vp_hv = hv
+                .as_ref()
+                .map(|hv| hv.add_vp(vp_info.base.vp_index, Vtl::Vtl0));
+            let apic = apic::ApicState::new(&apics, &vp_info, vmtime, &caps, vp_hv)?;
             vps.push((vp, apic));
         }
         self.partition.finalize()?;
@@ -214,6 +234,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             read_only: Default::default(),
             gm: config.guest_memory.clone(),
             mem_layout: config.mem_layout.clone(),
+            hv,
         });
         let binders = vps
             .into_iter()
@@ -255,6 +276,9 @@ struct HvPartitionInner {
     gm: GuestMemory,
     #[inspect(skip)]
     mem_layout: MemoryLayout,
+    /// The HV#1 interface's partition-wide state, if the partition has the interface.
+    #[inspect(skip)]
+    hv: Option<GlobalHv<1>>,
 }
 
 impl virt::Partition for HvPartition {
@@ -304,8 +328,8 @@ impl virt::x86::vm::AccessVmState for &HvPartition {
         Ok(())
     }
 
-    // The HV#1 interface's hypercall page and reference time come with HV#1; until then, the
-    // partition's capabilities have no HV#1, so OpenVMM saves none of them.
+    // The HV#1 interface's hypercall MSRs and reference time aren't saved or restored yet; OpenVMM
+    // reads the guest OS ID as zero without them.
     fn hypercall(&mut self) -> Result<virt::x86::vm::HypercallMsrs, Error> {
         Err(Error::NotSupported)
     }
@@ -339,7 +363,8 @@ impl virt::Hv1 for HvPartition {
     type Device = virt::UnimplementedDevice;
 
     fn reference_time_source(&self) -> Option<ReferenceTimeSource> {
-        None
+        let hv = self.inner.hv.as_ref()?;
+        Some(hv.ref_time_source().clone())
     }
 
     fn new_virtual_device(

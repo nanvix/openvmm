@@ -4,6 +4,7 @@
 //! A child's MSRs outside its partition's MSR policy, which exit to the VMM:
 //! - the APIC's, which the VMM's APIC answers;
 //! - the MTRRs, which hv keeps in the VP's registers;
+//! - the HV#1 interface's synthetic MSRs, if the partition has the interface;
 //! - those of the features that the CPUID policy offers but hv doesn't answer, and those that
 //!   Linux reads on any Intel CPU, which the VMM answers as OpenHCL does for its guests:
 //!   `IA32_MISC_ENABLE`, a locked `IA32_FEATURE_CONTROL`, machine checks without banks, microcode
@@ -13,6 +14,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::hv1;
 use crate::vp::HvProcessor;
 use libhv::hv_abi::hypercall::Status;
 use libhv::hv_abi::register::RegisterName;
@@ -51,6 +53,9 @@ use x86defs::vmx::Ia32FeatureControl;
 
 /// The variable-range MTRRs that hv keeps.
 const VARIABLE_MTRRS: u32 = 8;
+/// The HV#1 interface's synthetic MSRs.
+const HV1_MSRS_FIRST: u32 = 0x4000_0000;
+const HV1_MSRS_LAST: u32 = 0x4fff_ffff;
 /// The last variable-range MTRR's `IA32_MTRR_PHYSMASKn`.
 const MTRR_PHYSMASK_LAST: u32 = X86X_MSR_MTRR_PHYSBASE0 + 2 * VARIABLE_MTRRS - 1;
 /// `IA32_MTRRCAP`: the variable ranges (VCNT), the fixed ranges (FIX), and write combining (WC).
@@ -133,6 +138,14 @@ impl HvProcessor<'_> {
                 self.apic_msr_read(dev, msr)?
             }
             X86X_MSR_MTRR_CAP => MTRR_CAP,
+            HV1_MSRS_FIRST..=HV1_MSRS_LAST => {
+                let hv = self.apic.hv.as_ref().ok_or(MsrError::Unknown)?;
+                match msr {
+                    // The CPUID policy offers the invariant TSC, whatever the guest asks.
+                    hv1::MSR_TSC_INVARIANT_CONTROL => 1,
+                    _ => hv.msr_read(msr)?,
+                }
+            }
             X86X_IA32_MSR_MISC_ENABLE => MISC_ENABLE.into(),
             X86X_IA32_MSR_FEATURE_CONTROL => Ia32FeatureControl::new().with_locked(true).into(),
             // The microcode revision, in EDX, is zero.
@@ -163,6 +176,15 @@ impl HvProcessor<'_> {
         match msr {
             X86X_MSR_APIC_BASE | X2APIC_MSR_BASE..=X2APIC_MSR_END => {
                 self.apic_msr_write(dev, msr, value)?
+            }
+            HV1_MSRS_FIRST..=HV1_MSRS_LAST => {
+                let gm = &self.partition.gm;
+                let hv = self.apic.hv.as_mut().ok_or(MsrError::Unknown)?;
+                match msr {
+                    hv1::MSR_TSC_INVARIANT_CONTROL if value & !1 == 0 => {}
+                    hv1::MSR_TSC_INVARIANT_CONTROL => return Err(MsrError::InvalidAccess.into()),
+                    _ => hv.msr_write(msr, value, &mut hv1::Overlays(gm))?,
+                }
             }
             // Linux clears the microcode revision before it reads it.
             X86X_MSR_MC_UPDATE_PATCH_LEVEL if value == 0 => {}
