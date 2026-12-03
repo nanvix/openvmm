@@ -2265,6 +2265,36 @@ mod tests {
 
     #[cfg(guest_arch = "x86_64")]
     #[test]
+    fn test_microvm_ordinary_restore_refuses_capture_only_options() {
+        let restore = ["openvmm", "--machine", "microvm", "--restore-snapshot", "A"];
+        Options::try_parse_from(restore)
+            .unwrap()
+            .validate_microvm_options()
+            .unwrap();
+        for extra in [
+            &["--snapshot-tier", "workload-start"][..],
+            &[
+                "--snapshot-generation-id",
+                "11111111111111111111111111111111",
+            ],
+            &["--memory-capacity", "128M"],
+        ] {
+            let error = Options::try_parse_from(restore.into_iter().chain(extra.iter().copied()))
+                .err()
+                .expect("capture-only options require a destination on an ordinary restore");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument
+            );
+            assert!(
+                error.to_string().contains("--snapshot-destination"),
+                "{error}"
+            );
+        }
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
     fn test_microvm_recapturable_restore_refuses_option_presence() {
         let base = [
             "openvmm",

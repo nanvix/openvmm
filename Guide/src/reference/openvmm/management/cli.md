@@ -392,12 +392,16 @@ describes the source definitions.
   See [virtio-fs](../../devices/virtio/virtio-fs.md).
 * `--snapshot-destination <DIR>`: Publish a microVM snapshot when the guest
   writes to PMIO port `0x605`. The destination must not exist and its parent
-  must already be a directory. OpenVMM automatically creates file-backed RAM
-  in that parent when no memory backing file was supplied, delivers the portb
-  console output that the guest wrote before its request, quiesces the VM,
-  writes and flushes a sibling staging directory, and atomically renames it to
-  `DIR`. After a successful commit, the source VM terminates without executing
-  the instruction after the snapshot `out`.
+  must already be a directory. For a **cold capture**, OpenVMM automatically
+  creates file-backed RAM in that parent when no memory backing file was
+  supplied. A restore may also set a destination: it inherits the saved
+  capture policy and exports the worker's restored copy-on-write RAM at
+  capture instead. See
+  [Recapturing a restored microVM](../../../user_guide/openvmm/snapshots.md#recapturing-a-restored-microvm).
+  Capture delivers the portb console output that the guest wrote before its
+  request, quiesces the VM, writes and flushes a sibling staging directory,
+  and atomically renames it to `DIR`. After a successful commit, the source VM
+  terminates without executing the instruction after the snapshot `out`.
 
   The capture has no deadline, from gating host input at the snapshot boundary
   through the commit: the process that launches OpenVMM bounds it by ending
@@ -408,10 +412,10 @@ describes the source definitions.
   that portb has not delivered, because no peer is connected or a write to the
   endpoint failed, is saved in the snapshot and written by the restored VM.
   A request with no configured destination is ignored and the guest
-  continues. Capture requires 1, 2, 4, or 8 vCPUs,
-  KVM, MSHV, or WHP, and shared file-backed RAM. Sandbox block media must
-  be cached regular raw files with nonzero 512-byte-aligned geometry. An
-  attached virtio console saves accepted but undelivered input and the offset
+  continues. Capture requires 1, 2, 4, or 8 vCPUs and KVM, MSHV, or WHP.
+  Cold capture additionally requires shared file-backed RAM. Sandbox block
+  media must be cached regular raw files with nonzero 512-byte-aligned geometry.
+  An attached virtio console saves accepted but undelivered input and the offset
   of a partially forwarded guest transmit descriptor. An attached microVM
   virtio-net device saves its static identity, queue progress, drained packet
   ownership, endpoint generation, and policy requirement.
@@ -419,11 +423,18 @@ describes the source definitions.
   when attached, its negotiated FUSE policy, namespace and handle identifiers,
   aliases, and directory cookies. The host tree remains external live state.
 
-  `--memory-capacity <SIZE>` opts the snapshot into restore-time memory
-  expansion. `SIZE` is an immutable 128-MiB-aligned upper bound, must be at
-  least the base `--memory` size, and reserves the complete canonical GPA
-  aperture without adding it to the initial Linux direct e820 RAM map or
-  `memory.bin`.
+  For cold capture, `--memory-capacity <SIZE>` opts the snapshot into
+  restore-time memory expansion. `SIZE` is an immutable 128-MiB-aligned upper
+  bound, must be at least the base `--memory` size, and reserves the complete
+  canonical GPA aperture without adding it to the initial Linux direct e820
+  RAM map or `memory.bin`. A recapturable restore inherits the capacity contract and
+  refuses any explicit `--memory-capacity`, even an equal value.
+
+  An ordinary restore without `--snapshot-destination` rejects
+  `--snapshot-tier`, `--snapshot-generation-id`, and `--memory-capacity` at
+  parse time: all three require a destination. Earlier these arguments were
+  accepted and silently ignored on ordinary restores; the management RPC
+  already required `destination_path` for their corresponding fields.
 
   ```bash
   openvmm --machine microvm --hypervisor kvm --memory 128M \
@@ -649,7 +660,7 @@ describes the source definitions.
   guest, print one `NVX-TIME-ABI-VERIFY:` line, and exit with status 0 or 1.
   Host qualification uses it; it cannot be combined with snapshot capture or
   restore.
-* `--snapshot-tier <TIER>`: Required for snapshot capture with sandbox blocks. Choose
+* `--snapshot-tier <TIER>`: Required for cold snapshot capture with sandbox blocks. Choose
   `platform`, `workload-start`, or `instance-checkpoint`. The first two are
   reusable clone policies; instance checkpoints use single-use resume policy.
   A `platform` capture's kernel command line may hold only the tokens that all
@@ -657,14 +668,20 @@ describes the source definitions.
   `maxcpus=`, and these guest kernel tuning parameters, each at most once:
   `mitigations=off`, `mitigations=auto`, or `mitigations=auto,nosmt`,
   `no_timer_check`, `quiet`, and `loglevel=0` to `loglevel=7`. Capture and
-  every restore refuse any other token.
+  every restore refuse any other token. A recapturable restore inherits the
+  saved tier; omit this option or repeat that tier. See the
+  [recapture inheritance rules](../../../user_guide/openvmm/snapshots.md#recapturing-a-restored-microvm).
 * `--snapshot-generation-id <32-HEX-DIGITS>`: Supply the immutable storage
   generation of the capture's sandbox blocks. A `workload-start` or
-  `instance-checkpoint` capture requires it and records it as the identity of
+  `instance-checkpoint` cold capture requires it and records it as the identity of
   every read-only layer and of any paired scratch, instead of reading them; a
   restore must state it again with `--restore-generation-id`. A platform
   capture binds no block and records none. The storage owner must keep the
   generation bound to the exact immutable artifacts supplied at restore.
+  A RAM-upper recapture inherits A's generation; a scratch-upper recapture
+  needs a new nonzero generation unequal to A's, while
+  `--restore-generation-id` still names A's. See the
+  [recapture inheritance rules](../../../user_guide/openvmm/snapshots.md#recapturing-a-restored-microvm).
 * `--snapshot-scratch-restore-mode <MODE>`: Record `private-copy`,
   `copy-on-write`, or `direct-claimed` for paired scratch. Private copy is the
   default and may fall back to sparse copying. Copy-on-write is available only

@@ -1077,6 +1077,7 @@ message MicrovmSnapshotConfig {
     }
 
     // Publish a guest-requested snapshot to this previously nonexistent path.
+    // May accompany restore_path to recapture the restored microVM.
     // The capture has no deadline; the client bounds it by ending the server.
     string destination_path = 1;
     // Restore authoritatively from this snapshot directory.
@@ -1095,18 +1096,22 @@ message MicrovmSnapshotConfig {
     uint32 restore_processor_count = 5;
     // Maximum time allowed for gated guest repair. Zero selects 60 seconds.
     uint64 restore_gate_timeout_ms = 6;
-    // Immutable total RAM capacity reserved by a captured microVM snapshot.
-    // Zero disables restore-time memory expansion.
+    // Immutable total RAM capacity reserved by a cold-captured microVM snapshot.
+    // For cold capture, zero reserves no restore-time memory expansion.
+    // For recapture, zero inherits the source snapshot's capacity contract;
+    // any nonzero value is refused.
     uint64 memory_capacity_bytes = 7;
     // Per-launch total RAM target for restore. Zero selects the snapshot base.
+    // Recapture requires zero: explicit restore-time targets are refused.
     uint64 restore_memory_bytes = 8;
-    // Capture tier (--snapshot-tier). Required exactly for a capture with
-    // sandbox blocks.
+    // Capture tier (--snapshot-tier). Required exactly for a cold capture with
+    // sandbox blocks. Recapture inherits the tier; an explicit value must match.
     SnapshotTier snapshot_tier = 9;
     // Immutable storage generation of the sandbox blocks of a capture
-    // (--snapshot-generation-id): 16 bytes, not all zero. Required for the
-    // workload-start and instance-checkpoint tiers, which bind the blocks to
-    // it.
+    // (--snapshot-generation-id): 16 bytes, not all zero. Required for cold
+    // workload-start and instance-checkpoint captures, which bind the blocks.
+    // A RAM-upper recapture inherits the source generation; a scratch-upper
+    // recapture requires a fresh nonzero generation unequal to the source's.
     bytes snapshot_generation_id = 10;
     // Restore-time materialization policy recorded for the paired scratch of
     // a capture (--snapshot-scratch-restore-mode).
@@ -1135,7 +1140,7 @@ message CreateVMRequest {
     // server/virtstack to make use of this field. Useful for debugging to be able to
     // correlate events in the virtstack for a given vm that the client launched.
     string log_id = 2;
-    // Optional microVM snapshot capture or restore configuration.
+    // Optional microVM snapshot capture and/or restore configuration.
     MicrovmSnapshotConfig microvm_snapshot = 3;
 }
 

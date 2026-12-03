@@ -38,7 +38,15 @@ impl RecaptureFixture {
         capacity: Option<u64>,
         filesystem: Option<microvm::MicrovmFilesystemSource<'_>>,
     ) -> Self {
-        Self::with_attachments(tier, ram_upper, capacity, filesystem, None)
+        Self::with_attachments(
+            tempfile::tempdir().unwrap(),
+            tier,
+            ram_upper,
+            capacity,
+            filesystem,
+            None,
+            None,
+        )
     }
 
     pub(crate) fn with_disconnected_console() -> Self {
@@ -54,17 +62,72 @@ impl RecaptureFixture {
             opt.virtio_console.as_ref().unwrap(),
         )
         .unwrap();
-        Self::with_attachments(None, false, None, None, Some(attachment))
+        Self::with_attachments(
+            tempfile::tempdir().unwrap(),
+            None,
+            false,
+            None,
+            None,
+            Some(attachment),
+            None,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_console_listeners(tier: Option<SnapshotTierCli>, ram_upper: bool) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        fs_err::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let boot = crate::cli_args::SerialConfigCli::Pipe(directory.path().join("saved-boot.sock"));
+        let control =
+            crate::cli_args::SerialConfigCli::Pipe(directory.path().join("saved-control.sock"));
+        let (_, _, boot) = super::super::console::effective_microvm_console(Some(&boot), None)
+            .unwrap()
+            .unwrap();
+        let (_, _, control) =
+            super::super::console::effective_microvm_control_console(Some(&control), None)
+                .unwrap()
+                .unwrap();
+        Self::with_attachments(
+            directory,
+            tier,
+            ram_upper,
+            None,
+            None,
+            Some(boot),
+            Some(control),
+        )
+    }
+
+    pub(crate) fn console_resources(&self, opt: &Options) -> crate::microvm::MicrovmResources {
+        let contract = self.manifest.machine_contract.as_ref().unwrap();
+        crate::microvm::MicrovmResources {
+            console_attachment: super::super::console::effective_microvm_console(
+                opt.virtio_console.as_ref(),
+                Some(contract),
+            )
+            .unwrap()
+            .map(|(_, _, attachment)| attachment),
+            control_console_attachment: super::super::console::effective_microvm_control_console(
+                opt.microvm.microvm_control_console.as_ref(),
+                Some(contract),
+            )
+            .unwrap()
+            .map(|(_, _, attachment)| attachment),
+            ..Default::default()
+        }
     }
 
     fn with_attachments(
+        directory: tempfile::TempDir,
         tier: Option<SnapshotTierCli>,
         ram_upper: bool,
         capacity: Option<u64>,
         filesystem: Option<microvm::MicrovmFilesystemSource<'_>>,
         console: Option<microvm::SnapshotAttachment>,
+        control_console: Option<microvm::SnapshotAttachment>,
     ) -> Self {
-        let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("A");
         let mut command_line = format!(
             "earlycon=xe9 {}",
@@ -157,6 +220,18 @@ impl RecaptureFixture {
                 });
             }
         }
+        if control_console.is_some() {
+            use openvmm_defs::microvm::MICROVM_CONTROL_TTY_COMMAND_LINE;
+            use openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_IRQ;
+            use openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE;
+            use openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN;
+            command_line.push_str(&format!(
+                " {MICROVM_CONTROL_TTY_COMMAND_LINE} virtio_mmio.device={MICROVM_VIRTIO_MMIO_LEN:#x}@{MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE:#x}:{MICROVM_VIRTIO_CONTROL_CONSOLE_IRQ}"
+            ));
+            state_units.push(format!(
+                "virtio-control-console-{MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE}"
+            ));
+        }
         let contract = microvm::microvm_machine_contract(
             "kvm",
             microvm::MICROVM_BOOT_LAYOUT_VERSION,
@@ -164,7 +239,7 @@ impl RecaptureFixture {
             None,
             filesystem,
             console,
-            None,
+            control_console,
             blocks,
             1,
             MEMORY_SIZE,

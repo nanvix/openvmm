@@ -376,23 +376,23 @@ repeats the settings that the command line's restore requires.
 `CreateVMRequest.microvm_snapshot` exposes the microVM capture and
 restore flow over both transports:
 
-* `destination_path` configures guest-requested capture. Supply a microVM
-  configuration, including `DirectBoot` kernel/initrd files, memory, and the
-  processor count. The path must not exist. Before quiescing, the source
-  delivers the serial port 0 (portb) output the guest wrote before its
-  request, so the endpoint receives it before the source terminates. The
+* `destination_path` configures guest-requested capture. For a **cold capture**,
+  supply a microVM configuration, including `DirectBoot` kernel/initrd files,
+  memory, and the processor count. The path must not exist. Before quiescing,
+  the source delivers the serial port 0 (portb) output the guest wrote before
+  its request, so the endpoint receives it before the source terminates. The
   capture has no deadline, from gating host input through the commit; the
   client bounds it by ending the server.
-  `memory_capacity_bytes` optionally reserves an immutable, 128-MiB-aligned
-  RAM capacity while keeping the configured base memory as the exact
-  `memory.bin` payload and initial Linux direct e820 map. Without
+  For a cold capture, `memory_capacity_bytes` optionally reserves an immutable,
+  128-MiB-aligned RAM capacity while keeping the configured base memory as the
+  exact `memory.bin` payload and initial Linux direct e820 map. Without
   `MemoryConfig.backing_file_path`, the server backs guest RAM with a file
   that it creates next to the destination and moves into the snapshot; with
   one, the capture copies that file, which it leaves in place.
-  `snapshot_tier` is required exactly for a microVM with sandbox blocks: a
-  `platform` capture records the blocks unbound and its scratch fresh, and
-  its kernel command line, `kernel_cmdline` included, may hold only the
-  tokens that all its clones share, so it leaves the filesystem slot dormant;
+  For a cold capture, `snapshot_tier` is required exactly for a microVM with
+  sandbox blocks: a `platform` capture records the blocks unbound and its
+  scratch fresh, and its kernel command line, `kernel_cmdline` included, may
+  hold only the tokens that all its clones share, so it leaves the filesystem slot dormant;
   the `workload-start` and `instance-checkpoint` tiers bind the blocks to
   `snapshot_generation_id`. A scratch upper publishes paired scratch, whose
   restore-time materialization `snapshot_scratch_restore_mode` records.
@@ -400,6 +400,25 @@ restore flow over both transports:
   `kernel_cmdline` and only one read-only, bound `distro` block, with no scratch
   or scratch restore mode. See
   [Snapshots](../../../user_guide/openvmm/snapshots.md).
+  To **recapture** a restored microVM, also set `restore_path`. Recapture
+  supports untiered blockless snapshots and workload tiers, not platform
+  snapshots. The tier is
+  inherited; `snapshot_tier` may be omitted or repeat it. A RAM upper inherits
+  A's storage generation, so `snapshot_generation_id` may be omitted or equal
+  A's; a scratch upper requires a fresh nonzero generation unequal to A's.
+  `restore_generation_id` still asserts A's generation. Restored copy-on-write
+  RAM is exported only after the later capture request quiesces the VM, instead
+  of creating shared file-backed RAM at launch. The restore configuration may
+  contain only processor identity, with the documented matching-profile,
+  `cpu_profile`, serial-attachment, guest-power-action, and restore-device
+  exceptions below; boot and memory configuration remain invalid.
+  Recapture refuses nonzero `restore_memory_bytes` or
+  `restore_processor_count`, `restore_absent_scratch`,
+  `restore_network_policy`, a nonempty `restore_activation_record_path`,
+  nonzero `memory_capacity_bytes`, and host shares, including
+  `virtiofs_config` and a source snapshot's active share. Zero capacity
+  inherits A's capacity contract. See
+  [Recapturing a restored microVM](../../../user_guide/openvmm/snapshots.md#recapturing-a-restored-microvm).
 * `restore_path` selects manifest-authoritative restore. `config` may be
   absent, or may contain only the matching microVM profile, an optional exact
   processor-count assertion, a `cpu_profile` that the restore accepts (see
@@ -478,7 +497,9 @@ snapshot an aggregate; after `ResumeVM`, the guest explicitly mounts tag
 `microvm`. The fixed device uses MMIO `0xd0001000`, IRQ 17, one request queue,
 and no DAX window.
 
-Capture and restore paths are mutually exclusive. A successful capture halts
+A restore may also set `destination_path` to
+[recapture the restored microVM](../../../user_guide/openvmm/snapshots.md#recapturing-a-restored-microvm).
+A successful capture halts
 the managed source VM at the committed boundary and terminates the OpenVMM
 source process; clients observe the transport closing. Restore creates a private
 copy-on-write RAM view and leaves the VM paused until `ResumeVM`.

@@ -50,19 +50,15 @@ fn restored_controller_with_options(
 ) -> MicrovmController {
     let restore = crate::microvm::prepare_restore(&mut opt, Some(&fixture.opened())).unwrap();
     crate::microvm::MicrovmConfigBuilder::new(&opt, &restore).unwrap();
+    restored_controller_from_restore(fixture, &opt, restore)
+}
+
+fn restored_controller_from_restore(
+    fixture: &RecaptureFixture,
+    opt: &crate::Options,
+    restore: crate::microvm::MicrovmRestore,
+) -> MicrovmController {
     let saved = fixture.manifest.machine_contract.as_ref().unwrap();
-    let console_attachment = saved
-        .attachments
-        .iter()
-        .find(|attachment| attachment.stable_id == crate::microvm::MICROVM_CONSOLE_STABLE_ID)
-        .map(|attachment| {
-            crate::microvm::microvm_console_attachment_from_snapshot(
-                attachment,
-                opt.virtio_console.as_ref(),
-            )
-            .unwrap()
-            .2
-        });
     let mut sources = Vec::new();
     for block in &saved.microvm_sandbox_blocks {
         let role = if block.role == "scratch" {
@@ -104,18 +100,11 @@ fn restored_controller_with_options(
         });
     }
     let config = crate::microvm::launch_config(&saved.effective_command_line);
-    MicrovmLaunch::new(
-        &opt,
-        &config,
-        MicrovmResources {
-            sandbox_block_sources: sources,
-            console_attachment,
-            ..Default::default()
-        },
-        restore,
-    )
-    .unwrap()
-    .into_controller(&opt, "kvm".to_owned(), None)
+    let mut resources = fixture.console_resources(opt);
+    resources.sandbox_block_sources = sources;
+    MicrovmLaunch::new(opt, &config, resources, restore)
+        .unwrap()
+        .into_controller(opt, "kvm".to_owned(), None)
 }
 
 fn next_capture(fixture: &RecaptureFixture) -> SnapshotSaveResponse {
@@ -385,6 +374,171 @@ fn recapture_listener_must_be_beside_both_snapshot_directories() {
         &mut opt.microvm.snapshot_destination,
     );
     assert!(crate::microvm::MicrovmConfigBuilder::new(&opt, &restore).is_err());
+}
+
+#[cfg(target_os = "linux")]
+fn with_control_capability(name: &str, test: impl FnOnce()) {
+    use std::process::Command;
+    use std::process::Stdio;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    const CHILD: &str = "OPENVMM_TEST_RECAPTURE_CONTROL_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        test();
+        return;
+    }
+    let (read, mut write) = pal::pipe_pair().unwrap();
+    write.write_all(&[0x5a; 32]).unwrap();
+    drop(write);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("vm_controller::microvm::recapture_tests::{name}"),
+            "--nocapture",
+        ])
+        .env(CHILD, name)
+        .stdin(Stdio::from(read))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!("control-console capture test timed out: {output:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{name}: {output:?}");
+}
+
+#[cfg(target_os = "linux")]
+fn live_console_options(fixture: &RecaptureFixture) -> crate::Options {
+    let mut opt = fixture.options();
+    opt.virtio_console = Some(SerialConfigCli::Pipe(
+        fixture.directory.path().join("live-boot.sock"),
+    ));
+    opt.microvm.microvm_control_console = Some(SerialConfigCli::Pipe(
+        fixture.directory.path().join("live-control.sock"),
+    ));
+    opt.microvm.microvm_control_auth_stdin = true;
+    opt
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_live_listener_capture(
+    fixture: &RecaptureFixture,
+    opt: &crate::Options,
+    microvm: &mut MicrovmController,
+) {
+    let expected = fixture.console_resources(opt);
+    let expected = vec![
+        expected.console_attachment.unwrap(),
+        expected.control_console_attachment.unwrap(),
+    ];
+    let saved = &fixture
+        .manifest
+        .machine_contract
+        .as_ref()
+        .unwrap()
+        .attachments;
+    for attachment in &expected {
+        assert_ne!(
+            attachment.identity,
+            saved
+                .iter()
+                .find(|saved| saved.stable_id == attachment.stable_id)
+                .unwrap()
+                .identity
+        );
+    }
+    let (action, _) = capture(
+        microvm,
+        fixture.manifest.memory_size_bytes,
+        next_capture(fixture),
+        CaptureFault::None,
+    )
+    .await;
+    assert!(matches!(
+        action,
+        GuestSnapshotAction::Terminate { exit_code: 0 }
+    ));
+    let opened = OpenedSnapshot::open(microvm.snapshot_destination.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        opened
+            .manifest()
+            .machine_contract
+            .as_ref()
+            .unwrap()
+            .attachments,
+        expected
+    );
+    assert_no_capture_temporaries(fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recapture_keeps_rebound_boot_and_control_listener_identities() {
+    with_control_capability(
+        "recapture_keeps_rebound_boot_and_control_listener_identities",
+        || {
+            block_on(async {
+                let fixture = RecaptureFixture::with_console_listeners(None, false);
+                let opt = live_console_options(&fixture);
+                let mut microvm =
+                    restored_controller_with_options(&fixture, live_console_options(&fixture));
+                assert_live_listener_capture(&fixture, &opt, &mut microvm).await;
+            });
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recapture_control_listener_namespace_is_checked_before_claim() {
+    use std::os::unix::fs::PermissionsExt;
+
+    with_control_capability(
+        "recapture_control_listener_namespace_is_checked_before_claim",
+        || {
+            block_on(async {
+                let fixture = RecaptureFixture::with_console_listeners(
+                    Some(SnapshotTierCli::InstanceCheckpoint),
+                    true,
+                );
+                let elsewhere = tempfile::tempdir().unwrap();
+                fs_err::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                let mut opt = live_console_options(&fixture);
+                opt.microvm.microvm_control_console =
+                    Some(SerialConfigCli::Pipe(elsewhere.path().join("control.sock")));
+                let opened = fixture.opened();
+                let restore = crate::microvm::prepare_restore(&mut opt, Some(&opened)).unwrap();
+                let error = crate::microvm::MicrovmConfigBuilder::new(&opt, &restore)
+                    .err()
+                    .expect("control listener outside both snapshot parents must be refused");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("console socket must be inside the snapshot parent namespace")
+                );
+                assert!(!fixture.source.join("resume.claim").exists());
+                assert!(!opt.microvm.snapshot_destination.as_ref().unwrap().exists());
+
+                opt.microvm.microvm_control_console = live_console_options(&fixture)
+                    .microvm
+                    .microvm_control_console;
+                let mut microvm = restored_controller_from_restore(&fixture, &opt, restore);
+                opened.claim_for_restore().unwrap();
+                assert!(fixture.source.join("resume.claim").is_file());
+                assert_live_listener_capture(&fixture, &opt, &mut microvm).await;
+            });
+        },
+    );
 }
 
 #[test]
