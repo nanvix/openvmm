@@ -26,6 +26,7 @@ use std::task::Waker;
 use virt::NeedsYield;
 use virt::StopVp;
 use virt::VpHaltReason;
+use virt::VpIndex;
 use virt::io::CpuIo;
 
 /// How many times a kick tries to send its signal while the kernel can't queue it (`EAGAIN`).
@@ -166,6 +167,10 @@ pub struct HvProcessor<'a> {
 }
 
 impl HvProcessor<'_> {
+    pub(crate) fn vp_index(&self) -> VpIndex {
+        VpIndex::new(self.vp.index().0)
+    }
+
     /// Prepares the VP's next dispatch, such as with an event from the APIC, and says whether to
     /// dispatch: `Ready(Ok(()))` dispatches the VP; `Pending` waits for a wake, as a halted VP
     /// does, after arranging one, with `cx` for a timer; and an error halts the VP.
