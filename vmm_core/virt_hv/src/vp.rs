@@ -72,6 +72,10 @@ impl HvVpInner {
             if let Some(thread) = *self.thread.read() {
                 if thread != Pthread::current() {
                     let signaled = thread.signal(libc::SIGRTMIN());
+                    if let Err(error) = &signaled {
+                        let error = error as &dyn std::error::Error;
+                        tracing::error!(error, "failed to kick the VP's thread");
+                    }
                     debug_assert!(signaled.is_ok(), "failed to kick the VP's thread");
                 }
             }

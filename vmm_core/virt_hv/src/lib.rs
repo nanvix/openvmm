@@ -244,8 +244,9 @@ impl virt::Partition for HvPartition {
     fn request_yield(&self, vp_index: VpIndex) {
         let vp = self.inner.vps.get(vp_index.index() as usize);
         debug_assert!(vp.is_some(), "no VP {}", vp_index.index());
-        if let Some(vp) = vp {
-            vp.request_yield();
+        match vp {
+            Some(vp) => vp.request_yield(),
+            None => tracing::warn!(vp_index = vp_index.index(), "yield requested for no VP"),
         }
     }
 }
