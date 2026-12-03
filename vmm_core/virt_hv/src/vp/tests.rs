@@ -151,7 +151,9 @@ async fn request_yield_kicks_the_vps_thread(driver: DefaultDriver) {
     kick_self();
     let dev = Devices::default();
     let reason = run(&mut binder, &dev).await;
-    assert!(kick::unblock());
+    // run_vp blocked the signal again; unblocking it restores the test thread's own mask.
+    let blocked_again = kick::unblock();
+    assert!(blocked_again);
     assert!(matches!(
         reason,
         VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }

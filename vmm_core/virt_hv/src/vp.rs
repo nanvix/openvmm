@@ -71,9 +71,8 @@ impl HvVpInner {
             // fail but for a broken invariant.
             if let Some(thread) = *self.thread.read() {
                 if thread != Pthread::current() {
-                    thread
-                        .signal(libc::SIGRTMIN())
-                        .expect("failed to kick the VP's thread");
+                    let signaled = thread.signal(libc::SIGRTMIN());
+                    debug_assert!(signaled.is_ok(), "failed to kick the VP's thread");
                 }
             }
         }

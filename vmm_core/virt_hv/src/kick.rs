@@ -13,19 +13,23 @@ use crate::Error;
 use libhv::DispatchOutcome;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::AtomicU8;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-/// The thread isn't dispatching.
-const IDLE: usize = 0;
-/// A kick arrived while the thread wasn't dispatching, so its next dispatch returns at once.
-const KICKED: usize = 1;
+/// Where a kick lands while the thread isn't dispatching, for its next dispatch to find. Kicks
+/// that follow it set it too, which nothing reads.
+static KICKED: AtomicU8 = AtomicU8::new(0);
 
 thread_local! {
-    /// The thread's dispatch state: `IDLE`, `KICKED`, or the address of the `immediate_exit` of
-    /// the VP that it dispatches.
-    static CURRENT: AtomicUsize = const { AtomicUsize::new(IDLE) };
+    /// The flag that a kick sets on this thread: none while the thread doesn't dispatch, [`KICKED`]
+    /// once a kick came then, or the `immediate_exit` of the VP that the thread dispatches.
+    static CURRENT: AtomicPtr<AtomicU8> = const { AtomicPtr::new(std::ptr::null_mut()) };
+}
+
+/// The pointer that stands for [`KICKED`] in [`CURRENT`].
+fn kicked() -> *mut AtomicU8 {
+    std::ptr::from_ref(&KICKED).cast_mut()
 }
 
 /// Sets up the kick signal's handler, once per process.
@@ -33,8 +37,7 @@ pub(crate) fn init() -> Result<(), Error> {
     static INIT: OnceLock<Result<(), Arc<std::io::Error>>> = OnceLock::new();
     let init = INIT.get_or_init(|| {
         // SAFETY: The handler only accesses atomics: the thread's state, which needs no lazy
-        // initialization that it could interrupt, and the `immediate_exit` that `dispatch`
-        // publishes in it.
+        // initialization that it could interrupt, and the flag that the state names.
         let registered = unsafe { signal_hook::low_level::register(libc::SIGRTMIN(), kick) };
         registered.map(drop).map_err(Arc::new)
     });
@@ -65,8 +68,8 @@ fn mask(how: libc::c_int) -> bool {
         libc::sigaddset(&mut set, libc::SIGRTMIN());
         // It fails only for an invalid `how`.
         let result = libc::pthread_sigmask(how, &set, &mut old);
-        debug_assert_eq!(result, 0, "pthread_sigmask failed");
-        result == 0 && libc::sigismember(&old, libc::SIGRTMIN()) == 1
+        assert_eq!(result, 0, "pthread_sigmask failed");
+        libc::sigismember(&old, libc::SIGRTMIN()) == 1
     }
 }
 
@@ -75,15 +78,13 @@ fn kick() {
     CURRENT.with(|current| {
         // The handler interrupts the thread's other accesses to its state, which needs no
         // compare-and-exchange then.
-        match current.load(Ordering::Relaxed) {
-            IDLE => current.store(KICKED, Ordering::Relaxed),
-            KICKED => {}
-            immediate_exit => {
-                let immediate_exit = std::ptr::with_exposed_provenance::<AtomicU8>(immediate_exit);
-                // SAFETY: `dispatch` publishes the `immediate_exit` of a VP that it borrows, and
-                // withdraws it before it returns, so the VP and its run page live.
-                unsafe { &*immediate_exit }.store(1, Ordering::Relaxed);
-            }
+        let flag = current.load(Ordering::Relaxed);
+        if flag.is_null() {
+            current.store(kicked(), Ordering::Relaxed);
+        } else {
+            // SAFETY: The flag is `KICKED`, a static, or the `immediate_exit` that `dispatch`
+            // publishes while it borrows the VP, and withdraws before it returns, so it's live.
+            unsafe { &*flag }.store(1, Ordering::Relaxed);
         }
     });
 }
@@ -93,7 +94,7 @@ struct Dispatching;
 
 impl Drop for Dispatching {
     fn drop(&mut self) {
-        CURRENT.with(|current| current.store(IDLE, Ordering::Relaxed));
+        CURRENT.with(|current| current.store(std::ptr::null_mut(), Ordering::Relaxed));
     }
 }
 
@@ -104,9 +105,9 @@ pub(crate) fn dispatch(vp: &libhv::Vp) -> libhv::Result<DispatchOutcome> {
     // hvdrv never clears it. The clear loses only kicks during an earlier dispatch, and the loop
     // has checked since the state that their kickers set first.
     immediate_exit.store(0, Ordering::Relaxed);
-    let address = std::ptr::from_ref(immediate_exit).expose_provenance();
-    // Release: the clear comes before the handler can see the address.
-    if CURRENT.with(|current| current.swap(address, Ordering::Release)) == KICKED {
+    let flag = std::ptr::from_ref(immediate_exit).cast_mut();
+    // Release: the clear comes before the handler can see the flag.
+    if CURRENT.with(|current| current.swap(flag, Ordering::Release)) == kicked() {
         immediate_exit.store(1, Ordering::Relaxed);
     }
     let _dispatching = Dispatching;
