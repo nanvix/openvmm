@@ -17,6 +17,7 @@ mod cpuid;
 mod emulate;
 mod exit;
 mod hv1;
+mod hypercall;
 mod kick;
 mod memory;
 mod msr;

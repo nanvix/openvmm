@@ -1,0 +1,175 @@
+// Copyright(c) The Maintainers of Nanvix.
+// Licensed under the MIT License.
+
+use crate::HvPartition;
+use crate::HvProcessorBinder;
+use crate::tests::Pic;
+use crate::tests::build_with;
+use crate::tests::fake_hv;
+use hvdef::Vtl;
+use libhv::hv_abi::message::AccessType;
+use libhv::hv_abi::message::ExecutionState;
+use libhv::hv_abi::message::HypercallIntercept;
+use libhv::hv_abi::message::InterceptHeader;
+use libhv::hv_abi::message::MessageType;
+use libhv::hv_abi::register::PendingException;
+use libhv::hv_abi::register::RegisterName;
+use libhv::hv_abi::register::SegmentRegister;
+use libhv::hv_abi::run_page::RegisterPage;
+use libhv_fake::FakeHv;
+use libhv_fake::message;
+use pal_async::DefaultDriver;
+use pal_async::async_test;
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::task::Context;
+use std::task::Poll;
+use virt::BindProcessor;
+use virt::Hv1;
+use virt::HvConfig;
+use vm_topology::processor::TopologyBuilder;
+use vmcore::synic::EventPort;
+use vmcore::synic::MessagePort;
+
+const RAX: usize = 0;
+const RCX: usize = 1;
+const RDX: usize = 2;
+const R8: usize = 8;
+/// `HvCallPostMessage` and `HvCallSignalEvent`, and the fast-call bit of the control.
+const POST_MESSAGE: u64 = 0x5c;
+const SIGNAL_EVENT: u64 = 0x5d;
+const FAST: u64 = 1 << 16;
+
+/// A one-VP partition, with the HV#1 interface if `hv1`, with its fake hv and its ID there.
+async fn one_vp(
+    driver: &DefaultDriver,
+    hv1: bool,
+) -> (FakeHv, u64, HvPartition, HvProcessorBinder) {
+    let fake = fake_hv();
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let hv_config = hv1.then_some(HvConfig {
+        allow_device_assignment: false,
+        vtl2: None,
+    });
+    let (partition, mut binders) = build_with(driver, &fake, &topology, &[], hv_config)
+        .await
+        .unwrap();
+    let [id] = fake.partitions()[..] else {
+        panic!("one partition expected");
+    };
+    (fake, id, partition, binders.remove(0))
+}
+
+/// The exit of a VMCALL at 1000h in 64-bit mode, at privilege level `cpl`.
+fn vmcall(cpl: u16) -> libhv::hv_abi::message::Message {
+    let header = InterceptHeader {
+        vp: libhv::hv_abi::vp::VpIndex(0),
+        instruction_length_and_cr8: 3,
+        access_type: AccessType::EXECUTE,
+        execution_state: ExecutionState(ExecutionState::CR0_PE | ExecutionState::EFER_LMA | cpl),
+        cs: SegmentRegister {
+            base: 0,
+            limit: 0xffff_ffff,
+            selector: 8,
+            attributes: 0xa09b,
+        },
+        rip: 0x1000,
+        rflags: 2,
+    };
+    let exit = HypercallIntercept {
+        header,
+        rax: 0,
+        rbx: 0,
+        rcx: 0,
+        rdx: 0,
+        r8: 0,
+        rsi: 0,
+        rdi: 0,
+        xmm: [0; 6],
+        flags: 0,
+        reserved: [0; 3],
+    };
+    message(MessageType::HYPERCALL_INTERCEPT, exit)
+}
+
+/// A message port that keeps the messages that it gets.
+#[derive(Default)]
+struct Messages(Mutex<Vec<Vec<u8>>>);
+
+impl MessagePort for Messages {
+    fn poll_handle_message(&self, _cx: &mut Context<'_>, msg: &[u8], _trusted: bool) -> Poll<()> {
+        self.0.lock().push(msg.to_vec());
+        Poll::Ready(())
+    }
+}
+
+/// An event port that keeps the flags that it gets.
+#[derive(Default)]
+struct Flags(Mutex<Vec<u16>>);
+
+impl EventPort for Flags {
+    fn handle_event(&self, flag: u16) {
+        self.0.lock().push(flag);
+    }
+}
+
+// Test: With the HV#1 interface, have VP 0 post a 4-byte message to connection 7 through a slow
+//       HvPostMessage, whose input page is at 30000h, and signal flag 5 of connection 8 through a
+//       fast HvSignalEvent, each with VMCALL at 1000h.
+// Expected: The ports of connections 7 and 8 get the message and the flag. Each call returns
+//       success in RAX, and RIP moves past the VMCALL.
+#[async_test]
+async fn posts_messages_and_signals_events(driver: DefaultDriver) {
+    let (_fake, _id, partition, mut binder) = one_vp(&driver, true).await;
+    let ports = partition.synic().unwrap();
+    let messages = Arc::new(Messages::default());
+    let _message_port = ports
+        .add_message_port(7, Vtl::Vtl0, messages.clone())
+        .unwrap();
+    let flags = Arc::new(Flags::default());
+    let _event_port = ports
+        .add_event_port(8, Vtl::Vtl0, flags.clone(), None)
+        .unwrap();
+    let mut input = [0; 20];
+    input[..4].copy_from_slice(&7_u32.to_le_bytes());
+    input[8..12].copy_from_slice(&1_u32.to_le_bytes());
+    input[12..16].copy_from_slice(&4_u32.to_le_bytes());
+    input[16..].copy_from_slice(&[1, 2, 3, 4]);
+    partition.inner.gm.write_at(0x30_000, &input).unwrap();
+    let mut processor = binder.bind().unwrap();
+
+    let calls = [
+        (POST_MESSAGE, 0x30_000, 0),
+        (SIGNAL_EVENT | FAST, 8 | 5 << 32, 0),
+    ];
+    for (control, rdx, r8) in calls {
+        let registers = &mut processor.vp.run_page().registers;
+        registers.rip = 0x1000;
+        (registers.gp[RCX], registers.gp[RDX], registers.gp[R8]) = (control, rdx, r8);
+        processor.vp.run_page().control.message = vmcall(0);
+        processor.handle_exit(&Pic::default()).await.unwrap();
+        let registers = &processor.vp.run_page().registers;
+        assert_eq!((registers.rip, registers.gp[RAX]), (0x1003, 0));
+        assert_ne!(registers.dirty & RegisterPage::DIRTY_INSTRUCTION_POINTER, 0);
+    }
+    assert_eq!(*messages.0.lock(), [vec![1, 2, 3, 4]]);
+    assert_eq!(*flags.0.lock(), [5]);
+}
+
+// Test: Have VP 0 make a hypercall without the HV#1 interface, and then from user mode with it.
+// Expected: Each VMCALL raises #UD, which goes to hv's PENDING_EVENT0 register, and RIP stays.
+#[async_test]
+async fn raises_ud_without_the_interface_or_from_user_mode(driver: DefaultDriver) {
+    for (hv1, cpl) in [(false, 0), (true, 3)] {
+        let (fake, id, _partition, mut binder) = one_vp(&driver, hv1).await;
+        let mut processor = binder.bind().unwrap();
+        let registers = &mut processor.vp.run_page().registers;
+        registers.rip = 0x1000;
+        registers.dirty |= RegisterPage::DIRTY_INSTRUCTION_POINTER;
+        processor.vp.run_page().control.message = vmcall(cpl);
+        processor.handle_exit(&Pic::default()).await.unwrap();
+        assert_eq!(processor.vp.run_page().registers.rip, 0x1000);
+        let ud = PendingException::PENDING | 6 << PendingException::VECTOR_SHIFT;
+        assert_eq!(fake.register(id, 0, RegisterName::PENDING_EVENT0.0), ud);
+    }
+}

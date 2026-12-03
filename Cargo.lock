@@ -10224,6 +10224,7 @@ dependencies = [
  "build_rs_guest_arch",
  "guestmem",
  "hv1_emulator",
+ "hv1_hypercall",
  "hvdef",
  "inspect",
  "libc",
