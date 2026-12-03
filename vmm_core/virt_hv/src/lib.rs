@@ -34,6 +34,7 @@ use thiserror::Error;
 use virt::PartitionConfig;
 use virt::ProtoPartitionConfig;
 use virt::VpIndex;
+use virt::irqcon::IoApicRouting;
 use virt::irqcon::MsiRequest;
 use vm_topology::memory::MemoryLayout;
 use vmcore::reference_time::ReferenceTimeSource;
@@ -258,6 +259,74 @@ impl virt::Partition for HvPartition {
             Some(vp) => vp.request_yield(),
             None => tracing::warn!(vp_index = vp_index.index(), "yield requested for no VP"),
         }
+    }
+}
+
+// Until the VMM's APIC comes, the partition takes no interrupts, as `request_msi` says.
+impl virt::X86Partition for HvPartition {
+    fn ioapic_routing(&self) -> Arc<dyn IoApicRouting> {
+        Arc::new(NoApic)
+    }
+
+    fn pulse_lint(&self, _vp_index: VpIndex, _vtl: Vtl, _lint: u8) {}
+}
+
+/// The IOAPIC's routes to the APIC, which the partition doesn't have yet.
+struct NoApic;
+
+impl IoApicRouting for NoApic {
+    fn set_irq_route(&self, _irq: u8, _request: Option<MsiRequest>) {}
+
+    fn assert_irq(&self, _irq: u8) {}
+}
+
+impl virt::PartitionAccessState for HvPartition {
+    type StateAccess<'a> = &'a HvPartition;
+
+    fn access_state(&self, vtl: Vtl) -> &HvPartition {
+        assert_eq!(vtl, Vtl::Vtl0);
+        self
+    }
+}
+
+impl virt::x86::vm::AccessVmState for &HvPartition {
+    type Error = Error;
+
+    fn caps(&self) -> &virt::PartitionCapabilities {
+        &self.inner.caps
+    }
+
+    fn commit(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    // The HV#1 interface's hypercall page and reference time come with HV#1; until then, the
+    // partition's capabilities have no HV#1, so OpenVMM saves none of them.
+    fn hypercall(&mut self) -> Result<virt::x86::vm::HypercallMsrs, Error> {
+        Err(Error::NotSupported)
+    }
+
+    fn set_hypercall(&mut self, _value: &virt::x86::vm::HypercallMsrs) -> Result<(), Error> {
+        Err(Error::NotSupported)
+    }
+
+    fn reftime(&mut self) -> Result<virt::x86::vm::ReferenceTime, Error> {
+        Err(Error::NotSupported)
+    }
+
+    fn set_reftime(&mut self, _value: &virt::x86::vm::ReferenceTime) -> Result<(), Error> {
+        Err(Error::NotSupported)
+    }
+
+    fn reference_tsc_page(&mut self) -> Result<virt::x86::vm::ReferenceTscPage, Error> {
+        Err(Error::NotSupported)
+    }
+
+    fn set_reference_tsc_page(
+        &mut self,
+        _value: &virt::x86::vm::ReferenceTscPage,
+    ) -> Result<(), Error> {
+        Err(Error::NotSupported)
     }
 }
 
