@@ -92,13 +92,14 @@ fn scan(processor: &mut HvProcessor<'_>, dev: &impl CpuIo) -> Poll<Result<(), Vp
 
 /// Has `from` send the APIC whose ID is `apic_id` an IPI with delivery mode `mode` and `vector`,
 /// asserted, as a guest sends INIT and SIPI: it writes the ICR's high half, which names the
-/// destination, then its low half, which sends the IPI.
+/// destination, then its low half, which sends the IPI. The xAPIC's ICR takes 8-bit APIC IDs.
 fn send_ipi(from: &mut HvProcessor<'_>, apic_id: u32, mode: DeliveryMode, vector: u8) {
+    let destination = u8::try_from(apic_id).expect("an xAPIC destination");
     let icr = Icr::new()
         .with_vector(vector)
         .with_delivery_mode(mode.0)
         .with_level_assert(true)
-        .with_xapic_mda(apic_id as u8);
+        .with_xapic_mda(destination);
     let icr = u64::from(icr);
     for (offset, value) in [(0x310, icr >> 32), (0x300, icr & 0xffff_ffff)] {
         let value = (value as u32).to_le_bytes();
