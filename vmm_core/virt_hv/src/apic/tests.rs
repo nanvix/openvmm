@@ -70,6 +70,38 @@ fn scan(processor: &mut HvProcessor<'_>, dev: &Pic) -> Poll<Result<(), VpHaltRea
     processor.scan(dev, &mut Context::from_waker(Waker::noop()), true)
 }
 
+// Test: Send an NMI to an AP, which waits for a SIPI from reset, and scan it; then let it run, as
+//       a SIPI does, and scan it again.
+// Expected: the first scan waits, takes no event, and keeps the NMI pending; the second injects
+//       the NMI.
+#[async_test]
+async fn an_ap_that_waits_for_a_sipi_takes_no_events(driver: DefaultDriver) {
+    let fake = fake_hv();
+    let topology = TopologyBuilder::new_x86().build(2).unwrap();
+    let (partition, mut binders) = build(&driver, &fake, &topology, &[]).await.unwrap();
+    let mut ap = binders[1].bind().unwrap();
+    let apic_id = topology.vps_arch().nth(1).unwrap().apic_id;
+    let nmi = MsiRequest {
+        address: 0xfee0_0000 | u64::from(apic_id) << 12,
+        data: 0x400,
+    };
+
+    partition.request_msi(Vtl::Vtl0, nmi);
+    assert!(scan(&mut ap, &Pic::default()).is_pending());
+    assert!(!ap.vp.run_page().control.injection.is_pending());
+    assert!(ap.apic.nmi_pending);
+    ap.apic.startup_suspend = false;
+    assert!(matches!(
+        scan(&mut ap, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    let injection = ap.vp.run_page().control.injection;
+    assert_eq!(
+        injection,
+        PendingInterruption::new(PendingInterruption::NMI, 2)
+    );
+}
+
 // Test: Send an MSI to a VP that can take it, scan, then send another before hv takes the first.
 // Expected: the first scan injects the interrupt through the run page, without a window, and the
 //       second leaves it there, rather than replace it.
