@@ -16,6 +16,7 @@ use pal::unix::pthread::Pthread;
 use parking_lot::RwLock;
 use std::convert::Infallible;
 use std::future::poll_fn;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -27,24 +28,38 @@ use virt::StopVp;
 use virt::VpHaltReason;
 use virt::io::CpuIo;
 
+/// How many times a kick tries to send its signal while the kernel can't queue it (`EAGAIN`).
+const KICK_ATTEMPTS: usize = 8;
+
 /// What other threads reach of a VP: they end its dispatch, and wake its task.
 pub(crate) struct HvVpInner {
     needs_yield: NeedsYield,
-    /// The thread in `run_vp`, which kicks signal.
+    /// The thread in `run_vp`, which the kick signal targets.
     thread: RwLock<Option<Pthread>>,
     /// The waker of the task in `run_vp`.
     waker: RwLock<Option<Waker>>,
     /// Whether [`Self::wake`] asked for a scan since the last one.
     scan: AtomicBool,
+    /// Whether a yield request's kick didn't reach the thread, which `needs_yield` doesn't tell
+    /// once it holds the request: the next request kicks again.
+    unkicked: AtomicBool,
+    /// Sends the kick signal to a thread: [`kick::send`], or a test's.
+    send: fn(Pthread) -> io::Result<()>,
 }
 
 impl HvVpInner {
     pub(crate) fn new() -> Self {
+        Self::with_send(kick::send)
+    }
+
+    fn with_send(send: fn(Pthread) -> io::Result<()>) -> Self {
         Self {
             needs_yield: NeedsYield::new(),
             thread: RwLock::new(None),
             waker: RwLock::new(None),
             scan: AtomicBool::new(false),
+            unkicked: AtomicBool::new(false),
+            send,
         }
     }
 
@@ -65,21 +80,42 @@ impl HvVpInner {
     /// Ends the VP's dispatch soon, or its next one, so that its task yields:
     /// `Partition::request_yield`.
     pub(crate) fn request_yield(&self) {
-        if self.needs_yield.request_yield() {
-            // `Running` clears the record under the write lock before `run_vp` returns, so the
-            // thread is in `run_vp`, and alive, while this holds the read lock: the signal can't
-            // fail but for a broken invariant.
-            if let Some(thread) = *self.thread.read() {
-                if thread != Pthread::current() {
-                    let signaled = thread.signal(libc::SIGRTMIN());
-                    if let Err(error) = &signaled {
-                        let error = error as &dyn std::error::Error;
-                        tracing::error!(error, "failed to kick the VP's thread");
-                    }
-                    debug_assert!(signaled.is_ok(), "failed to kick the VP's thread");
+        if self.needs_yield.request_yield() || self.unkicked.load(Ordering::Acquire) {
+            self.kick();
+        }
+    }
+
+    /// Sends the kick signal to the thread in `run_vp`, unless it's the calling thread.
+    fn kick(&self) {
+        // `Running` clears the record under the write lock before `run_vp` returns, so the
+        // thread is in `run_vp`, and alive, while this holds the read lock.
+        let thread = self.thread.read();
+        let Some(target) = *thread else {
+            return;
+        };
+        if target == Pthread::current() {
+            return;
+        }
+        for attempt in 1..=KICK_ATTEMPTS {
+            match (self.send)(target) {
+                Ok(()) => {
+                    self.unkicked.store(false, Ordering::Release);
+                    return;
                 }
+                // The kernel couldn't queue a real-time signal: its queue limit or its memory
+                // ran out for now.
+                Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => {
+                    if attempt < KICK_ATTEMPTS {
+                        std::thread::yield_now();
+                    }
+                }
+                // The thread lives and the signal is valid, so no other error can happen; a VP
+                // that no kick reaches could run on indefinitely, so fail fast.
+                Err(error) => panic!("failed to kick the VP's thread: {error}"),
             }
         }
+        self.unkicked.store(true, Ordering::Release);
+        tracing::warn!("failed to kick the VP's thread, for now: the next yield request retries");
     }
 }
 
