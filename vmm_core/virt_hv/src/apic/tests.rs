@@ -14,12 +14,12 @@ use chipset_device::interrupt::AcknowledgePicInterrupt;
 use chipset_device::interrupt::LineInterruptTarget;
 use chipset_device::pio::ExternallyManagedPortIoIntercepts;
 use chipset_device::pio::PortIoIntercept;
-use hvdef::HvRegisterValue;
-use hvdef::HvX64SegmentRegister;
 use hvdef::Vtl;
 use libhv::hv_abi::register::InterruptState;
 use libhv::hv_abi::register::PendingInterruption;
 use libhv::hv_abi::register::RegisterName;
+use libhv::hv_abi::register::SegmentRegister;
+use libhv::hv_abi::run_page::RegisterPage;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 use std::cell::RefCell;
@@ -245,11 +245,11 @@ async fn waits_for_an_nmi_window(driver: DefaultDriver) {
 }
 
 // Test: Send VP 1 an NMI and scan it; have VP 0 send it an INIT through its ICR, and scan it;
-//       then clear its register page's segments, as a page that hv hasn't rewritten since the
-//       INIT shows them, have VP 0 send it a SIPI for page 9Ah, and scan it again.
+//       then have VP 0 send it a SIPI for page 9Ah, and scan it again.
 // Expected: VP 1 waits for a SIPI until the SIPI, without taking the NMI, which the INIT drops.
-//       The SIPI starts VP 1 in real mode at 9A00:0000, in hv's registers, with INIT's data
-//       segments and nothing dirty in the register page, and without an event.
+//       The SIPI starts VP 1 in real mode at 9A00:0000, with CS and RIP dirty in its register
+//       page, next to the data segments that hv rewrote the page with when INIT's state went to
+//       its registers, and without an event.
 #[async_test]
 async fn starts_an_ap_with_init_and_sipi(driver: DefaultDriver) {
     let (partition, mut binders) = vps(&driver, 2).await;
@@ -270,28 +270,24 @@ async fn starts_an_ap_with_init_and_sipi(driver: DefaultDriver) {
         bsp.apic_write(&Pic::default(), 0xfee0_0000 + offset, &value.to_le_bytes());
     }
     assert!(scan(&mut ap, &Pic::default()).is_pending());
-    ap.vp.run_page().registers.segments = Default::default();
     bsp.apic_write(&Pic::default(), 0xfee0_0300, &0x469a_u32.to_le_bytes());
     assert!(matches!(
         scan(&mut ap, &Pic::default()),
         Poll::Ready(Ok(()))
     ));
-    let names = [RegisterName::CS, RegisterName::DS, RegisterName::RIP];
-    let mut values = [0; 3];
-    ap.vp.get_registers(&names, &mut values).unwrap();
-    let segment = |base, limit, selector, attributes| {
-        let segment = HvX64SegmentRegister {
-            base,
-            limit,
-            selector,
-            attributes,
-        };
-        HvRegisterValue::from(segment).as_u128()
-    };
-    let cs = segment(0x9a000, 0xffff, 0x9a00, 0x9b);
-    assert_eq!(values, [cs, segment(0, 0xffff, 0, 0x93), 0]);
     let page = ap.vp.run_page();
-    assert_eq!(page.registers.dirty, 0);
+    let segment = |base, limit, selector, attributes| SegmentRegister {
+        base,
+        limit,
+        selector,
+        attributes,
+    };
+    let [es, cs, ss, ds, fs, gs] = page.registers.segments;
+    assert_eq!(cs, segment(0x9a000, 0xffff, 0x9a00, 0x9b));
+    assert_eq!([es, ss, ds, fs, gs], [segment(0, 0xffff, 0, 0x93); 5]);
+    assert_eq!(page.registers.rip, 0);
+    let dirty = RegisterPage::DIRTY_SEGMENTS | RegisterPage::DIRTY_INSTRUCTION_POINTER;
+    assert_eq!(page.registers.dirty, dirty);
     assert!(!page.control.injection.is_pending());
 }
 
@@ -322,8 +318,8 @@ async fn switches_to_x2apic_through_the_base_msr(driver: DefaultDriver) {
 
 // Test: Write VP 0's TPR through the APIC page; then change the register page's CR8, as hv does at
 //       an exit after the guest's MOV to CR8, and read the TPR.
-// Expected: the write sets hv's CR8 to the TPR's class, and the register page's, and the read
-//       gives the new CR8's class back.
+// Expected: the write sets hv's CR8 to the TPR's class, which the register page then shows, and
+//       the read gives the new CR8's class back.
 #[async_test]
 async fn aliases_the_tpr_to_cr8(driver: DefaultDriver) {
     let (_partition, mut binder) = one_vp(&driver).await;

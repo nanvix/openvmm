@@ -15,12 +15,12 @@ use crate::Error;
 use crate::HvPartition;
 use crate::HvPartitionInner;
 use crate::vp::HvProcessor;
-use hvdef::HvRegisterValue;
-use hvdef::HvX64SegmentRegister;
 use hvdef::Vtl;
 use libhv::hv_abi::register::InterruptState;
 use libhv::hv_abi::register::PendingInterruption;
 use libhv::hv_abi::register::RegisterName;
+use libhv::hv_abi::register::SegmentRegister;
+use libhv::hv_abi::run_page::RegisterPage;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -40,6 +40,8 @@ use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeAccess;
 use x86defs::RFlags;
 
+/// CS's index in the register page's segments.
+const CS: usize = 1;
 /// The lowest vector that hv injects as an external interrupt: lower ones are exceptions'.
 const MIN_EXTERNAL_VECTOR: u8 = 16;
 /// The PICs' command ports, which take their EOIs.
@@ -178,9 +180,7 @@ impl HvProcessor<'_> {
                 self.apic.halted = false;
             }
             if let Some(vector) = work.sipi {
-                if let Err(error) = self.sipi(vector) {
-                    return Poll::Ready(Err(dev.fatal_error(error.into())));
-                }
+                self.sipi(vector);
             }
 
             let state = &mut *self.apic;
@@ -309,28 +309,23 @@ impl HvProcessor<'_> {
     }
 
     /// Starts a VP that waits for a SIPI in real mode, at the start-up page that `vector` names.
-    ///
-    /// Temporary workaround: CS and RIP go to hv's registers, as INIT's state did, rather than to
-    /// the register page. hv doesn't rewrite the page after SetVpRegisters yet (docs/abi.md says
-    /// it does; vp-calls-2 fixes it), so the page's other segments, which a dirty CS would make hv
-    /// take as a group, may be stale. Write CS and RIP to the page again once hv's fix is on the
-    /// integration line.
-    fn sipi(&mut self, vector: u8) -> Result<(), Error> {
+    /// CS and RIP go to the register page: hv rewrote it when INIT's state went to its registers,
+    /// so the segments that a dirty CS makes hv take with it are INIT's.
+    fn sipi(&mut self, vector: u8) {
         if !self.apic.startup_suspend {
-            return Ok(());
+            return;
         }
-        let cs = HvX64SegmentRegister {
+        let registers = &mut self.vp.run_page().registers;
+        registers.segments[CS] = SegmentRegister {
             base: u64::from(vector) << 12,
             limit: 0xffff,
             selector: u16::from(vector) << 8,
             attributes: 0x9b,
         };
-        let names = [RegisterName::CS, RegisterName::RIP];
-        self.vp
-            .set_registers(&names, &[HvRegisterValue::from(cs).as_u128(), 0])?;
+        registers.rip = 0;
+        registers.dirty |= RegisterPage::DIRTY_SEGMENTS | RegisterPage::DIRTY_INSTRUCTION_POINTER;
         self.apic.startup_suspend = false;
         self.apic.halted = false;
-        Ok(())
     }
 
     /// The APIC page's base, while the APIC is enabled in xAPIC mode: the instruction emulator
@@ -467,17 +462,14 @@ impl<T: CpuIo> ApicClient for HvApicClient<'_, T> {
         self.vp.run_page().registers.cr8 as u32
     }
 
-    // CR8 has no dirty bit in the register page, so it goes to hv's registers. Temporary
-    // workaround: it goes to the page too, where `cr8` and the scan read it, since hv doesn't
-    // rewrite the page after SetVpRegisters yet (vp-calls-2 fixes it); drop the page write once
-    // hv's fix is on the integration line.
+    // CR8 has no dirty bit in the register page, so it goes through hv's registers; hv then
+    // rewrites the page, where `cr8` and the scan read it.
     fn set_cr8(&mut self, value: u32) {
-        match (self.vp).set_registers(&[RegisterName::CR8], &[value.into()]) {
-            Ok(()) => self.vp.run_page().registers.cr8 = value.into(),
-            Err(error) => tracing::error!(
+        if let Err(error) = (self.vp).set_registers(&[RegisterName::CR8], &[value.into()]) {
+            tracing::error!(
                 error = &error as &dyn std::error::Error,
                 "failed to set CR8"
-            ),
+            );
         }
     }
 
