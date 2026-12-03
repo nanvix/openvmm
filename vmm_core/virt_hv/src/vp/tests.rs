@@ -621,16 +621,19 @@ async fn lets_a_device_unmap_memory_during_an_emulation(driver: DefaultDriver) {
         assert_eq!(run.registers.rip, 0x1002);
         *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
     });
+    // The device unmaps from another thread, as a chipset handler would on the VP's own: a view
+    // that the emulator held would then fail the test after the timeout, rather than hang it.
     let mapper = partition.memory_mapper(Vtl::Vtl0);
     let unmap_window = move || {
         let mapper = mapper.clone();
         let (done, unmapped) = mpsc::channel();
-        std::thread::spawn(move || {
+        let unmapper = std::thread::spawn(move || {
             let result = mapper.unmap_range(VGA.start, VGA.end - VGA.start);
             done.send(result.is_ok()).unwrap();
         });
         let unmapped = unmapped.recv_timeout(Duration::from_secs(10));
         assert_eq!(unmapped, Ok(true), "the unmap waited for the emulator");
+        unmapper.join().unwrap();
     };
     let dev = Devices {
         input: 0x77,

@@ -10,9 +10,8 @@ use pal_async::DefaultDriver;
 use pal_async::async_test;
 use pal_async::timer::PolledTimer;
 use sparse_mmap::SparseMapping;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 use virt::PartitionMemoryMapper;
 use vm_topology::processor::TopologyBuilder;
@@ -91,21 +90,24 @@ async fn unmaps_only_after_the_views_of_the_mappings(driver: DefaultDriver) {
     let id = fake.partitions()[0];
 
     let view = partition.inner.mappings.view();
-    let unmapped = Arc::new(AtomicBool::new(false));
-    let unmapper = std::thread::spawn({
-        let unmapped = unmapped.clone();
-        move || {
-            mapper.unmap_range(0x10_0000, 0x1000).unwrap();
-            unmapped.store(true, Ordering::Release);
-        }
+    let (started_tx, started) = mpsc::channel();
+    let (unmapped_tx, unmapped) = mpsc::channel();
+    let unmapper = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        unmapped_tx
+            .send(mapper.unmap_range(0x10_0000, 0x1000).is_ok())
+            .unwrap();
     });
+    started.recv().unwrap();
     PolledTimer::new(&driver)
         .sleep(Duration::from_millis(100))
         .await;
-    assert!(!unmapped.load(Ordering::Acquire));
+    assert_eq!(unmapped.try_recv(), Err(TryRecvError::Empty));
     assert_eq!(view.writable(0x10_0000), Some(true));
     assert_eq!(fake.mappings(id).len(), 1);
     drop(view);
+    let result = unmapped.recv_timeout(Duration::from_secs(10));
+    assert_eq!(result, Ok(true), "the unmap waited on");
     unmapper.join().unwrap();
     assert!(fake.mappings(id).is_empty());
     assert_eq!(partition.inner.mappings.view().writable(0x10_0000), None);

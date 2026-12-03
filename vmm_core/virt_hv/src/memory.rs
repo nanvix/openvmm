@@ -30,6 +30,7 @@ use crate::HvPartitionInner;
 use hvdef::Vtl;
 use parking_lot::RwLock;
 use parking_lot::RwLockReadGuard;
+use parking_lot::RwLockWriteGuard;
 use sparse_mmap::SparseMapping;
 use std::sync::Arc;
 
@@ -75,9 +76,15 @@ impl MappingsView<'_> {
     }
 }
 
-/// Records the range of `size` bytes mapped at `gpa` in `mappings`, from `copy` if the guest may
-/// not write it.
-fn add(mappings: &mut Vec<Mapping>, gpa: u64, size: usize, copy: Option<SparseMapping>) {
+/// Records the range of `size` bytes mapped at `gpa`, from `copy` if the guest may not write it,
+/// in the record, through its write lock, which the caller has held since before it changed hv's
+/// mappings.
+fn add(
+    mappings: &mut RwLockWriteGuard<'_, Vec<Mapping>>,
+    gpa: u64,
+    size: usize,
+    copy: Option<SparseMapping>,
+) {
     let size = size as u64;
     // hvdrv refuses a mapping that overlaps another (`EEXIST`), and an unmap that would split one
     // (`EINVAL`), so the recorded ranges stay disjoint, as hvdrv's are.
