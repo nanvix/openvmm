@@ -16,13 +16,13 @@ use virt::io::CpuIo;
 /// Binds a VP to the thread that runs it.
 pub struct HvProcessorBinder {
     /// The VP, which lives as long as its binder, and goes before its partition.
-    _vp: libhv::Vp,
+    vp: libhv::Vp,
     partition: Arc<HvPartitionInner>,
 }
 
 impl HvProcessorBinder {
     pub(crate) fn new(partition: Arc<HvPartitionInner>, vp: libhv::Vp) -> Self {
-        Self { _vp: vp, partition }
+        Self { vp, partition }
     }
 }
 
@@ -32,6 +32,7 @@ impl virt::BindProcessor for HvProcessorBinder {
 
     fn bind(&mut self) -> Result<HvProcessor<'_>, Error> {
         Ok(HvProcessor {
+            vp: &mut self.vp,
             partition: &self.partition,
         })
     }
@@ -40,6 +41,8 @@ impl virt::BindProcessor for HvProcessorBinder {
 /// A VP bound to the current thread.
 #[derive(InspectMut)]
 pub struct HvProcessor<'a> {
+    #[inspect(skip)]
+    pub(crate) vp: &'a mut libhv::Vp,
     #[inspect(skip)]
     pub(crate) partition: &'a HvPartitionInner,
 }
