@@ -5,6 +5,7 @@
 //! and which the run page completes.
 
 use crate::Error;
+use crate::msr::MsrFault;
 use crate::vp::HvProcessor;
 use hvdef::Vtl;
 use libhv::Exit;
@@ -145,11 +146,12 @@ impl HvProcessor<'_> {
         };
         match result {
             Ok(()) => self.complete_instruction(&exit.header),
-            Err(error) => {
+            Err(MsrFault::Gp(error)) => {
                 tracing::debug!(msr = exit.msr, ?error, "the MSR access fails with #GP");
                 self.inject_exception(GP, Some(0))
                     .map_err(|e| dev.fatal_error(e.into()))?;
             }
+            Err(MsrFault::Hv(error)) => return Err(dev.fatal_error(Error::Hv(error).into())),
         }
         Ok(())
     }
