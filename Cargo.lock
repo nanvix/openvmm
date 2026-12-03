@@ -6496,6 +6496,7 @@ dependencies = [
  "tpm_device",
  "uidevices",
  "vhost_user_frontend",
+ "virt_hv",
  "virt_hvf",
  "virt_kvm",
  "virt_mshv",

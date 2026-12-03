@@ -41,6 +41,22 @@ impl ResourceId<HypervisorKind> for KvmHandle {
     const ID: &'static str = "kvm";
 }
 
+/// Handle for nanvix/hv's backend.
+///
+/// Contains the open `/dev/hv` file descriptor, which hv's driver in the root
+/// partition provides, so that it can be probed early and reused when creating
+/// the partition.
+#[derive(MeshPayload)]
+pub struct HvHandle {
+    /// An open `/dev/hv` file descriptor, open with read and write
+    /// permissions.
+    pub hv: std::fs::File,
+}
+
+impl ResourceId<HypervisorKind> for HvHandle {
+    const ID: &'static str = "hv";
+}
+
 /// Handle for the MSHV hypervisor backend.
 #[derive(MeshPayload)]
 pub struct MshvHandle {

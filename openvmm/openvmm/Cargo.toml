@@ -33,6 +33,8 @@ virt_hvf = ["openvmm_resources/virt_hvf", "openvmm_hypervisors/virt_hvf"]
 virt_kvm = ["openvmm_resources/virt_kvm", "openvmm_hypervisors/virt_kvm"]
 virt_mshv = ["openvmm_resources/virt_mshv", "openvmm_hypervisors/virt_mshv"]
 virt_whp = ["openvmm_resources/virt_whp", "openvmm_hypervisors/virt_whp"]
+# nanvix/hv's backend (`--hypervisor hv`), outside the default features.
+virt_hv = ["openvmm_resources/virt_hv", "openvmm_hypervisors/virt_hv"]
 
 net_consomme = ["openvmm_resources/net_consomme"]
 net_tap = ["openvmm_resources/net_tap"]
