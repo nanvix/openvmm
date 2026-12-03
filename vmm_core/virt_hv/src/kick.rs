@@ -11,6 +11,7 @@
 
 use crate::Error;
 use libhv::DispatchOutcome;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicUsize;
@@ -29,15 +30,15 @@ thread_local! {
 
 /// Sets up the kick signal's handler, once per process.
 pub(crate) fn init() -> Result<(), Error> {
-    static INIT: OnceLock<Result<(), std::io::ErrorKind>> = OnceLock::new();
+    static INIT: OnceLock<Result<(), Arc<std::io::Error>>> = OnceLock::new();
     let init = INIT.get_or_init(|| {
         // SAFETY: The handler only accesses atomics: the thread's state, which needs no lazy
         // initialization that it could interrupt, and the `immediate_exit` that `dispatch`
         // publishes in it.
         let registered = unsafe { signal_hook::low_level::register(libc::SIGRTMIN(), kick) };
-        registered.map(drop).map_err(|error| error.kind())
+        registered.map(drop).map_err(Arc::new)
     });
-    init.map_err(|kind| Error::KickSignal(kind.into()))
+    init.clone().map_err(Error::KickSignal)
 }
 
 /// Unblocks the kick signal on the calling thread, which may have inherited a mask that blocks
@@ -62,8 +63,10 @@ fn mask(how: libc::c_int) -> bool {
         let mut old: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, libc::SIGRTMIN());
-        let changed = libc::pthread_sigmask(how, &set, &mut old) == 0;
-        changed && libc::sigismember(&old, libc::SIGRTMIN()) == 1
+        // It fails only for an invalid `how`.
+        let result = libc::pthread_sigmask(how, &set, &mut old);
+        debug_assert_eq!(result, 0, "pthread_sigmask failed");
+        result == 0 && libc::sigismember(&old, libc::SIGRTMIN()) == 1
     }
 }
 

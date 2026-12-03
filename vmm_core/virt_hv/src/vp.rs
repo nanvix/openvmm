@@ -55,8 +55,10 @@ impl HvVpInner {
         // The task stores its waker before it takes the flag, and the waker's lock orders the two
         // sides: either the task takes the flag, or this finds its waker.
         self.scan.store(true, Ordering::Release);
-        if let Some(waker) = &*self.waker.read() {
-            waker.wake_by_ref();
+        // Woken without the lock, which the waker's own work then can't wait for.
+        let waker = self.waker.read().clone();
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 
@@ -64,7 +66,9 @@ impl HvVpInner {
     /// `Partition::request_yield`.
     pub(crate) fn request_yield(&self) {
         if self.needs_yield.request_yield() {
-            // The thread stays in `run_vp`, so it lives, while the lock is held.
+            // `Running` clears the record under the write lock before `run_vp` returns, so the
+            // thread is in `run_vp`, and alive, while this holds the read lock: the signal can't
+            // fail but for a broken invariant.
             if let Some(thread) = *self.thread.read() {
                 if thread != Pthread::current() {
                     thread

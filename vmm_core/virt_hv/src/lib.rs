@@ -58,7 +58,7 @@ pub enum Error {
     Capabilities(#[source] virt::PartitionCapabilitiesError),
     /// The kick signal's handler couldn't be set up.
     #[error("failed to set up the kick signal")]
-    KickSignal(#[source] std::io::Error),
+    KickSignal(#[source] Arc<std::io::Error>),
     /// hv found an invalid register value when it dispatched the VP.
     #[error("VP {0} has an invalid register value")]
     InvalidVpRegisterValue(u32),
