@@ -47,3 +47,17 @@ pub fn file_to_shared_memory_fd(file: std::fs::File) -> anyhow::Result<SharedMem
         windows => sparse_mmap::new_mappable_from_file(&file, true, false)?,
     })
 }
+
+/// Convert a `std::fs::File` to the platform-appropriate handle for
+/// [`GuestRamSource::MapPrivate`], which maps the file privately
+/// copy-on-write, so the guest's writes never reach it.
+///
+/// [`GuestRamSource::MapPrivate`]: openvmm_defs::worker::GuestRamSource::MapPrivate
+pub fn file_to_copy_on_write_memory_fd(file: std::fs::File) -> anyhow::Result<SharedMemoryFd> {
+    Ok(cfg_select! {
+        unix => std::os::unix::io::OwnedFd::from(file),
+        // A copy-on-write section maps only read-only and copy-on-write views,
+        // so nothing that maps it can write the file.
+        windows => sparse_mmap::new_mappable_from_file_copy_on_write(&file)?,
+    })
+}

@@ -90,11 +90,14 @@ Pass the same boot flags and files that were used at save time (for example
 not run the firmware or kernel loader, but they are used if the restored VM is
 later reset.
 
+The restored VM maps `memory.bin` privately copy-on-write: its writes to guest
+RAM stay in its OpenVMM process and never reach the snapshot, so a snapshot
+can be restored any number of times.
+
 ```admonish warning
-`memory.bin` is used in place as the restored VM's memory, so running the
-restored VM modifies the snapshot. A snapshot can be restored only once;
-restoring it again would combine modified memory with the original device
-state.
+Guest RAM that the restored VM hasn't written is still read from
+`memory.bin`, so the snapshot's files must not be modified or replaced while
+a VM restored from it runs.
 ```
 
 ```admonish note
@@ -199,10 +202,6 @@ immediately with a clear error if any active device does not support it.
 
 - Snapshots are **not portable** across architectures (e.g., you cannot
   restore an x86_64 snapshot on aarch64)
-- After restoring, `memory.bin` in the snapshot directory becomes the live
-  guest RAM backing file and will be modified as the VM runs. To restore
-  from the same snapshot multiple times, copy the snapshot directory before
-  each restore.
 - VMs using VPCI or PCIe devices do not currently support save/restore
 - OpenHCL-based VMs do not currently support this snapshot mechanism
 - VMs using PCAT firmware do not support save/restore

@@ -2797,14 +2797,12 @@ pub(crate) const GUEST_ARCH: &str = cfg_select! {
 };
 
 /// Open a snapshot directory and validate it against the current VM config.
-/// Returns the shared memory fd (from memory.bin) and the saved device state.
+/// Returns the guest RAM source, which maps memory.bin privately
+/// copy-on-write, and the saved device state.
 fn prepare_snapshot_restore(
     snapshot_dir: &Path,
     opt: &Options,
-) -> anyhow::Result<(
-    openvmm_defs::worker::SharedMemoryFd,
-    mesh::payload::message::ProtobufMessage,
-)> {
+) -> anyhow::Result<(GuestRamSource, mesh::payload::message::ProtobufMessage)> {
     let snapshot = openvmm_helpers::snapshot::restore::OpenedSnapshot::open(snapshot_dir)?;
 
     // Validate manifest against current VM config.
@@ -2817,9 +2815,12 @@ fn prepare_snapshot_restore(
     )?;
 
     // Use the memory.bin that was opened with the snapshot, after checking
-    // that it has the size that the manifest records.
+    // that it has the size that the manifest records. The VM's writes stay
+    // private to it, so the snapshot can be restored again.
     let memory_file = snapshot.duplicate_memory_file()?;
-    let shared_memory_fd = openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file)?;
+    let guest_ram = GuestRamSource::MapPrivate(
+        openvmm_helpers::shared_memory::file_to_copy_on_write_memory_fd(memory_file)?,
+    );
 
     // Reconstruct ProtobufMessage from the saved state bytes.
     // The save side wrote mesh::payload::encode(ProtobufMessage), so we decode
@@ -2828,7 +2829,7 @@ fn prepare_snapshot_restore(
         mesh::payload::decode(snapshot.state_bytes())
             .context("failed to decode saved state from snapshot")?;
 
-    Ok((shared_memory_fd, state_msg))
+    Ok((guest_ram, state_msg))
 }
 
 fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> {
@@ -3073,9 +3074,9 @@ async fn run_control_inner(
     let vm_worker = {
         let vm_host = mesh.make_host("vm", opt.log_file.clone()).await?;
 
-        let (shared_memory, saved_state) = if let Some(snapshot_dir) = &opt.restore_snapshot {
-            let (fd, state_msg) = prepare_snapshot_restore(snapshot_dir, &opt)?;
-            (Some(fd), Some(state_msg))
+        let (guest_ram, saved_state) = if let Some(snapshot_dir) = &opt.restore_snapshot {
+            let (guest_ram, state_msg) = prepare_snapshot_restore(snapshot_dir, &opt)?;
+            (Some(guest_ram), Some(state_msg))
         } else {
             let shared_memory = opt
                 .memory_backing_file()
@@ -3086,14 +3087,14 @@ async fn run_control_inner(
                     )
                 })
                 .transpose()?;
-            (shared_memory, None)
+            (shared_memory.map(GuestRamSource::MapShared), None)
         };
 
         let params = VmWorkerParameters {
             hypervisor,
             cfg: vm_config,
             saved_state,
-            guest_ram: shared_memory.map(GuestRamSource::MapShared),
+            guest_ram,
             rpc: rpc_recv,
             notify: notify_send,
         };
