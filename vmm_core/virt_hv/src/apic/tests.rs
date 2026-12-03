@@ -41,6 +41,7 @@ use virt::irqcon::MsiRequest;
 use virt::x86::MsrError;
 use virt::x86::vp;
 use vm_topology::processor::TopologyBuilder;
+use vm_topology::processor::x86::X2ApicState;
 use vmcore::line_interrupt::LineInterrupt;
 use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeKeeper;
@@ -386,6 +387,39 @@ async fn switches_to_x2apic_through_the_base_msr(driver: DefaultDriver) {
         processor.read_msr(&dev, 0x1234),
         Err(MsrFault::Gp(MsrError::Unknown))
     ));
+}
+
+// Test: Build a two-VP partition whose topology enables x2APIC, as `--x2apic on` does, and read
+//       each VP's APIC base MSR and x2APIC ID register; then write VP 0's TPR and EOI registers
+//       through their x2APIC MSRs.
+// Expected: each APIC starts in x2APIC mode, without a page, with its VP's base (the BSP flag on
+//       VP 0 only) and APIC ID. The TPR write sets hv's CR8, and the EOI write succeeds.
+#[async_test]
+async fn starts_in_x2apic_mode_when_the_topology_enables_it(driver: DefaultDriver) {
+    let fake = fake_hv();
+    let topology = TopologyBuilder::new_x86()
+        .x2apic(X2ApicState::Enabled)
+        .build(2)
+        .unwrap();
+    let (_partition, mut binders) = build(&driver, &fake, &topology, &[]).await.unwrap();
+    let dev = Pic::default();
+
+    for (index, binder) in binders.iter_mut().enumerate() {
+        let mut processor = binder.bind().unwrap();
+        let base = if index == 0 { 0xfee0_0d00 } else { 0xfee0_0c00 };
+        assert!(matches!(processor.read_msr(&dev, 0x1b), Ok(value) if value == base));
+        assert_eq!(processor.apic_base(), None);
+        assert!(matches!(processor.read_msr(&dev, 0x802), Ok(id) if id == index as u64));
+    }
+    let mut processor = binders[0].bind().unwrap();
+    assert!(processor.write_msr(&dev, 0x808, 0x30).is_ok());
+    let mut cr8 = [0];
+    processor
+        .vp
+        .get_registers(&[RegisterName::CR8], &mut cr8)
+        .unwrap();
+    assert_eq!(cr8[0], 3);
+    assert!(processor.write_msr(&dev, 0x80b, 0).is_ok());
 }
 
 // Test: Write VP 0's TPR through the APIC page; then change the register page's CR8, as hv does at
