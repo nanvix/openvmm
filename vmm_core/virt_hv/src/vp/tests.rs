@@ -131,18 +131,6 @@ fn io(
     message(MessageType::X64_IO_PORT_INTERCEPT, io)
 }
 
-/// An MSR access to `msr` by a 2-byte instruction at `rip`, with `rax` and `rdx`.
-fn msr(access_type: AccessType, rip: u64, msr: u32, rax: u64, rdx: u64) -> Message {
-    let msr = MsrIntercept {
-        header: header(access_type, rip, 2),
-        msr,
-        reserved: 0,
-        rdx,
-        rax,
-    };
-    message(MessageType::MSR_INTERCEPT, msr)
-}
-
 /// An access to `gva`, unmapped MMIO, by the instruction `bytes` at `rip`. hv found the GVA's
 /// translation, and the address is the same.
 fn memory(access_type: AccessType, rip: u64, gva: u64, bytes: &[u8]) -> Message {
@@ -160,6 +148,18 @@ fn memory(access_type: AccessType, rip: u64, gva: u64, bytes: &[u8]) -> Message 
         instruction_bytes,
     };
     message(MessageType::UNMAPPED_GPA, memory)
+}
+
+/// An MSR access to `msr` by a 2-byte instruction at `rip`, with `rax` and `rdx`.
+fn msr(access_type: AccessType, rip: u64, msr: u32, rax: u64, rdx: u64) -> Message {
+    let msr = MsrIntercept {
+        header: header(access_type, rip, 2),
+        msr,
+        reserved: 0,
+        rdx,
+        rax,
+    };
+    message(MessageType::MSR_INTERCEPT, msr)
 }
 
 /// Puts the register page in flat 32-bit protected mode without paging, or in 64-bit mode if
