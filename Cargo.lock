@@ -4439,6 +4439,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "libhv-fake"
+version = "0.1.0"
+source = "git+https://github.com/nanvix/hv?rev=4f8f5673696c7c3372705d858f6f044f6a3e3b29#4f8f5673696c7c3372705d858f6f044f6a3e3b29"
+dependencies = [
+ "libhv",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10211,9 +10219,19 @@ dependencies = [
 name = "virt_hv"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "build_rs_guest_arch",
+ "guestmem",
+ "hvdef",
+ "inspect",
  "libhv",
+ "libhv-fake",
+ "pal_async",
  "thiserror 2.0.16",
+ "virt",
+ "vm_topology",
+ "vmcore",
+ "x86defs",
 ]
 
 [[package]]
