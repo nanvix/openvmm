@@ -10,12 +10,16 @@ use libhv::hv_abi::policy::CpuidEntry;
 use libhv_fake::FakeHv;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use std::cell::Cell;
 use virt::CpuidLeaf;
 use virt::Hypervisor;
 use virt::PartitionConfig;
 use virt::ProtoPartition;
 use virt::ProtoPartitionConfig;
 use virt::ProtoPartitionIsolation;
+use virt::VpHaltReason;
+use virt::VpIndex;
+use virt::io::CpuIo;
 use vm_topology::memory::MemoryLayout;
 use vm_topology::processor::ProcessorTopology;
 use vm_topology::processor::TopologyBuilder;
@@ -103,6 +107,44 @@ pub(crate) fn build_on(
         vtl0_alias_map: None,
         fault_resolver: None,
     })
+}
+
+/// Devices with a PIC that may hold an interrupt's vector, and nothing else.
+#[derive(Default)]
+pub(crate) struct Pic {
+    vector: Cell<Option<u8>>,
+}
+
+impl CpuIo for Pic {
+    fn is_mmio(&self, _address: u64) -> bool {
+        false
+    }
+
+    fn acknowledge_pic_interrupt(&self) -> Option<u8> {
+        self.vector.take()
+    }
+
+    fn handle_eoi(&self, _irq: u32) {}
+
+    async fn read_mmio(&self, _vp: VpIndex, _address: u64, _data: &mut [u8]) {
+        unreachable!("no MMIO")
+    }
+
+    async fn write_mmio(&self, _vp: VpIndex, _address: u64, _data: &[u8]) {
+        unreachable!("no MMIO")
+    }
+
+    async fn read_io(&self, _vp: VpIndex, _port: u16, _data: &mut [u8]) {
+        unreachable!("no ports")
+    }
+
+    async fn write_io(&self, _vp: VpIndex, _port: u16, _data: &[u8]) {
+        unreachable!("no ports")
+    }
+
+    fn fatal_error(&self, error: Box<dyn std::error::Error + Send + Sync>) -> VpHaltReason {
+        panic!("fatal error: {error}")
+    }
 }
 
 /// The entry of `entries` for `leaf` and `subleaf`.
