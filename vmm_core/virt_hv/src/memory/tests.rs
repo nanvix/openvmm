@@ -107,7 +107,7 @@ async fn unmaps_only_after_the_views_of_the_mappings(driver: DefaultDriver) {
     assert_eq!(fake.mappings(id).len(), 1);
     drop(view);
     let result = unmapped.recv_timeout(Duration::from_secs(10));
-    assert_eq!(result, Ok(true), "the unmap waited on");
+    assert_eq!(result, Ok(true), "the unmap still blocks without the view");
     unmapper.join().unwrap();
     assert!(fake.mappings(id).is_empty());
     assert_eq!(partition.inner.mappings.view().writable(0x10_0000), None);
