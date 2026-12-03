@@ -12,7 +12,8 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
-const CHUNK_SIZE: usize = 1024 * 1024;
+const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+const ZERO_PAGE_SIZE: usize = 4096;
 
 pub(super) async fn export_worker_memory(
     parent: &Path,
@@ -147,10 +148,8 @@ async fn export_ranges(
                 "short snapshot RAM read at GPA {gpa:#x}, file offset {offset:#x}: expected {length:#x} bytes, got {:#x}",
                 bytes.len()
             );
-            if bytes.iter().any(|byte| *byte != 0) {
-                io.write_all_at(file, &bytes, offset)
-                    .with_context(|| format!("failed to write snapshot RAM at GPA {gpa:#x}, file offset {offset:#x}, length {length:#x}"))?;
-            }
+            write_nonzero_pages(file, &bytes, offset, io)
+                .with_context(|| format!("failed to write snapshot RAM at GPA {gpa:#x}, file offset {offset:#x}, length {length:#x}"))?;
             last_position = (gpa, offset);
             relative = relative
                 .checked_add(length as u64)
@@ -163,6 +162,35 @@ async fn export_ranges(
             last_position.0, last_position.1
         )
     })?;
+    Ok(())
+}
+
+fn is_zero(bytes: &[u8]) -> bool {
+    let (words, tail) = bytes.as_chunks::<8>();
+    let bits = words
+        .iter()
+        .fold(0_u64, |bits, word| bits | u64::from_ne_bytes(*word));
+    bits == 0 && tail.iter().all(|byte| *byte == 0)
+}
+
+fn write_nonzero_pages(
+    file: &File,
+    bytes: &[u8],
+    offset: u64,
+    io: &impl ExportIo,
+) -> io::Result<()> {
+    let mut run = None;
+    for (index, page) in bytes.chunks(ZERO_PAGE_SIZE).enumerate() {
+        let start = index * ZERO_PAGE_SIZE;
+        if !is_zero(page) {
+            run.get_or_insert(start);
+        } else if let Some(first) = run.take() {
+            io.write_all_at(file, &bytes[first..start], offset + first as u64)?;
+        }
+    }
+    if let Some(first) = run {
+        io.write_all_at(file, &bytes[first..], offset + first as u64)?;
+    }
     Ok(())
 }
 

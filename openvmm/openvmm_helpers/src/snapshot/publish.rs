@@ -200,10 +200,36 @@ pub fn write_snapshot_from_owned_memory_and_scratch_files(
     )
 }
 
+/// Publishes an owned RAM export that the caller has already flushed.
+///
+/// The ownership and termination requirements of
+/// [`write_snapshot_from_owned_memory_and_scratch_files`] apply. The caller must
+/// have successfully called `sync_all` after its last write, and must not write
+/// to the file again before this transaction ends.
+pub fn write_snapshot_from_synced_memory_and_scratch_files(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    saved_state_bytes: &[u8],
+    memory_file: &std::fs::File,
+    scratch_file: Option<&std::fs::File>,
+    options: SnapshotPublicationOptions<'_>,
+) -> Result<(), SnapshotWriteError> {
+    write_snapshot_with_memory_publication(
+        dir,
+        manifest,
+        saved_state_bytes,
+        memory_file,
+        scratch_file,
+        MemoryPublication::SyncedOwnedExactFile,
+        options,
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MemoryPublication {
     IndependentCopy,
     OwnedExactFile,
+    SyncedOwnedExactFile,
 }
 
 fn write_snapshot_with_memory_publication(
@@ -366,9 +392,14 @@ fn stage_snapshot(
             profile_path_counters(&manifest_path, manifest_bytes.len() as u64),
         );
 
-        if memory_publication == MemoryPublication::OwnedExactFile {
+        if memory_publication != MemoryPublication::IndependentCopy {
             let memory_publish = openvmm_defs::profile::ProfileSpan::start();
-            publish_owned_memory_file(&mut staging, memory_file, manifest.memory_size_bytes)?;
+            publish_owned_memory_file(
+                &mut staging,
+                memory_file,
+                manifest.memory_size_bytes,
+                memory_publication,
+            )?;
             memory_publish.complete(
                 "capture",
                 "publication_memory",
@@ -590,6 +621,7 @@ fn publish_owned_memory_file(
     staging: &mut StagingDirectory,
     source: &std::fs::File,
     expected_length: u64,
+    memory_publication: MemoryPublication,
 ) -> anyhow::Result<()> {
     let source_metadata = source
         .metadata()
@@ -604,11 +636,13 @@ fn publish_owned_memory_file(
         source_metadata.len()
     );
 
-    // The VM worker has stopped all writers before this call. Flush through
-    // the exact handle immediately before linking the same file generation.
-    source
-        .sync_all()
-        .context("failed to flush automatic snapshot RAM handle")?;
+    // The caller has stopped all writers. An exported file is already durable;
+    // ordinary automatic backing still needs its exact handle flushed here.
+    if memory_publication != MemoryPublication::SyncedOwnedExactFile {
+        source
+            .sync_all()
+            .context("failed to flush automatic snapshot RAM handle")?;
+    }
 
     let memory_path = staging.path().join(MEMORY_FILE_NAME);
     let directory = OpenedSnapshotDirectory::open_for_publication(staging.path())?;

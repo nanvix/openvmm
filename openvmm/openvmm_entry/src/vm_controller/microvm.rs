@@ -481,7 +481,16 @@ impl SnapshotBoundaryController<'_> {
             let publication_options = openvmm_helpers::snapshot::publish::SnapshotPublicationOptions {
                 pause_before_commit: self.microvm.snapshot_publish_pause.as_deref(),
             };
-            let write_result = if owned_memory {
+            let write_result = if exported_memory.is_some() {
+                openvmm_helpers::snapshot::publish::write_snapshot_from_synced_memory_and_scratch_files(
+                    &destination,
+                    &manifest,
+                    &saved_state_bytes,
+                    memory_file,
+                    scratch_file,
+                    publication_options,
+                )
+            } else if owned_memory {
                 openvmm_helpers::snapshot::publish::write_snapshot_from_owned_memory_and_scratch_files(
                     &destination,
                     &manifest,

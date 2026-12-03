@@ -280,7 +280,7 @@ fn worker_export_zero_chunks_remain_sparse() {
                 if first_byte == 0 {
                     vec![]
                 } else {
-                    vec![(0, CHUNK_SIZE)]
+                    vec![(0, ZERO_PAGE_SIZE)]
                 }
             );
             assert_eq!(io.syncs.get(), 1);
@@ -295,6 +295,53 @@ fn worker_export_zero_chunks_remain_sparse() {
             }
         }
     });
+}
+
+#[test]
+fn zero_scan_checks_every_word_and_tail_byte() {
+    for length in [0, 1, 7, 8, 9, ZERO_PAGE_SIZE, ZERO_PAGE_SIZE + 7] {
+        let mut bytes = vec![0; length + 1];
+        assert!(is_zero(&bytes[1..]));
+        for index in 1..=length {
+            bytes[index] = 0x80;
+            assert!(!is_zero(&bytes[1..]), "length={length}, index={index}");
+            bytes[index] = 0;
+        }
+    }
+}
+
+#[test]
+fn sparse_page_writes_are_independent_of_read_chunking() {
+    let directory = tempfile::tempdir().unwrap();
+    let size = CHUNK_SIZE + 3 * ZERO_PAGE_SIZE;
+    let mut expected = vec![0; size];
+    for offset in [
+        0,
+        ZERO_PAGE_SIZE - 1,
+        2 * ZERO_PAGE_SIZE,
+        CHUNK_SIZE - 1,
+        CHUNK_SIZE,
+        size - 1,
+    ] {
+        expected[offset] = 0xa5;
+    }
+    for chunk in [ZERO_PAGE_SIZE, 1024 * 1024, CHUNK_SIZE] {
+        let file = tempfile::tempfile_in(directory.path()).unwrap();
+        file.set_len(size as u64).unwrap();
+        let io = TestIo::new(ExportFault::None);
+        for (index, bytes) in expected.chunks(chunk).enumerate() {
+            write_nonzero_pages(&file, bytes, (index * chunk) as u64, &io).unwrap();
+        }
+        assert_eq!(read_bytes(&file, 0, size), expected);
+        assert_eq!(
+            io.writes
+                .borrow()
+                .iter()
+                .map(|(_, length)| length)
+                .sum::<usize>(),
+            5 * ZERO_PAGE_SIZE
+        );
+    }
 }
 
 #[test]

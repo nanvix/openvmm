@@ -232,7 +232,7 @@ async fn capture(
                         }));
                         operations.push(Operation::ReadMemory);
                         let (gpa, length) = *rpc.input();
-                        assert!(length <= 1024 * 1024);
+                        assert!(length <= 4 * 1024 * 1024);
                         reads += 1;
                         if reads == 2 {
                             match fault {
