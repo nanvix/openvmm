@@ -28,7 +28,6 @@ pub use vp::HvProcessorBinder;
 
 use hvdef::Vtl;
 use inspect::Inspect;
-use parking_lot::Mutex;
 use std::sync::Arc;
 use thiserror::Error;
 use virt::PartitionConfig;
@@ -202,7 +201,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             caps,
             vps: vps.iter().map(|_| Arc::new(HvVpInner::new())).collect(),
             apics,
-            irq_routes: Mutex::new(vec![None; virt::irqcon::IRQ_LINES]),
+            irq_routes: Default::default(),
             read_only: Default::default(),
         });
         let binders = vps
@@ -236,7 +235,7 @@ struct HvPartitionInner {
     apics: virt_support_apic::LocalApicSet,
     /// The IOAPIC's routes: each IRQ's MSI.
     #[inspect(skip)]
-    irq_routes: Mutex<Vec<Option<MsiRequest>>>,
+    irq_routes: virt::irqcon::IrqRoutes,
     /// The copies of the read-only ranges mapped into the partition, which outlive it.
     #[inspect(skip)]
     read_only: memory::ReadOnlyCopies,
