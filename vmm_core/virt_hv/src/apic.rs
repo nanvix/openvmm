@@ -128,7 +128,8 @@ impl HvProcessor<'_> {
             state.nmi_pending |= work.nmi;
             state.extint_pending |= work.extint;
             if work.init || work.sipi.is_some() {
-                tracing::warn!(vp = self.vp.index().0, "INIT and SIPI aren't supported yet");
+                let vp = self.vp.index().0;
+                tracelimit::warn_ratelimited!(vp, "INIT and SIPI aren't supported yet");
             }
 
             let page = self.vp.run_page();
