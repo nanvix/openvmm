@@ -21,6 +21,7 @@ use libhv::hv_abi::register::PendingInterruption;
 use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::register::SegmentRegister;
 use libhv::hv_abi::run_page::RegisterPage;
+use std::cmp::Ordering;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -49,6 +50,10 @@ const PRIMARY_PIC_COMMAND: u16 = 0x20;
 const SECONDARY_PIC_COMMAND: u16 = 0xa0;
 /// OCW2's specific EOI, for the line in its low 3 bits.
 const SPECIFIC_EOI: u8 = 0x60;
+/// OCW3s that select the ISR, and the IRR, which a PIC selects after its initialization, for
+/// reads of its command port.
+const READ_ISR: u8 = 0x0b;
+const READ_IRR: u8 = 0x0a;
 /// A PIC's line, in the low bits of its vectors.
 const PIC_LINE_MASK: u8 = 0b111;
 /// The primary PIC's line from the secondary.
@@ -159,6 +164,8 @@ impl HvProcessor<'_> {
         cx: &mut Context<'_>,
         scan_requested: bool,
     ) -> Poll<Result<(), VpHaltReason>> {
+        // `LocalApic::scan`'s `scan_irr`: the first round takes the interrupts that devices and
+        // other VPs requested, which the wake reported; later ones wake the VP for another scan.
         let mut scan_irr = scan_requested;
         let mut rescanned = false;
         loop {
@@ -285,26 +292,40 @@ impl HvProcessor<'_> {
     /// that it doesn't hold back the PIC's interrupts of the same or a lower priority, and says
     /// whether there was one.
     ///
-    /// A specific EOI clears its line's in-service bit, or nothing if the line isn't in service,
-    /// as after an acknowledge in AEOI mode, so it can't end another interrupt. The vector doesn't
-    /// say which PIC gave it, unless its line is the cascade's, IRQ2, which only the secondary
-    /// gives: so the line gets an EOI in both PICs, and the primary's cascade line gets one too,
-    /// in case the secondary gave it. Without nested interrupts, the PIC that didn't give the
-    /// vector has nothing in service there.
+    /// The acknowledge put the vector's line in service on the PIC that gave it, and if that was
+    /// the secondary, the primary's cascade line too. The vector doesn't say which PIC that was,
+    /// but the primary's ISR does, under the PICs' fixed priorities: the secondary gives a vector
+    /// only while the primary has nothing in service at or above the cascade line, and the
+    /// primary gives a line above the cascade line only while that one isn't in service. So a
+    /// line below the cascade line is the primary's if the primary has it in service, a line
+    /// above it is if the primary doesn't have the cascade line in service, and the cascade line
+    /// itself is the secondary's. The EOIs then end only that interrupt, and leave the ones that
+    /// the guest's handlers still run in service. Reading the ISR selects it for the guest's
+    /// reads of the primary's command port, so the IRR is selected again afterwards.
     pub(crate) async fn end_dropped_pic_interrupt(&mut self, dev: &impl CpuIo) -> bool {
         let Some(vector) = self.apic.dropped_pic_vector.take() else {
             return false;
         };
         let vp = self.vp_index();
         let line = vector & PIC_LINE_MASK;
-        if line != PIC_CASCADE_LINE {
+        let mut isr = [0];
+        dev.write_io(vp, PRIMARY_PIC_COMMAND, &[READ_ISR]).await;
+        dev.read_io(vp, PRIMARY_PIC_COMMAND, &mut isr).await;
+        dev.write_io(vp, PRIMARY_PIC_COMMAND, &[READ_IRR]).await;
+        let primary = match line.cmp(&PIC_CASCADE_LINE) {
+            Ordering::Less => isr[0] & (1 << line) != 0,
+            Ordering::Equal => false,
+            Ordering::Greater => isr[0] & (1 << PIC_CASCADE_LINE) == 0,
+        };
+        if primary {
             dev.write_io(vp, PRIMARY_PIC_COMMAND, &[SPECIFIC_EOI | line])
                 .await;
+        } else {
+            dev.write_io(vp, SECONDARY_PIC_COMMAND, &[SPECIFIC_EOI | line])
+                .await;
+            dev.write_io(vp, PRIMARY_PIC_COMMAND, &[SPECIFIC_EOI | PIC_CASCADE_LINE])
+                .await;
         }
-        dev.write_io(vp, SECONDARY_PIC_COMMAND, &[SPECIFIC_EOI | line])
-            .await;
-        dev.write_io(vp, PRIMARY_PIC_COMMAND, &[SPECIFIC_EOI | PIC_CASCADE_LINE])
-            .await;
         true
     }
 
