@@ -23,7 +23,7 @@ async fn map_base(file: &File, ranges: &[(MemoryRange, u64)], thp: bool) -> Gues
         .unwrap()
 }
 
-fn destination(directory: &std::path::Path, length: u64) -> File {
+fn destination(directory: &Path, length: u64) -> File {
     let file = tempfile::tempfile_in(directory).unwrap();
     file.set_len(length).unwrap();
     file
@@ -291,16 +291,117 @@ fn mapping_accepts_mount_device_without_relaxing_inode_or_offset() {
     };
     let ranges = [(MemoryRange::new(0..PAGE_SIZE), 0)];
     let maps = "1000-2000 rw-p 00000000 00:25 77 /base\n";
+    let check_path = |_, _| Ok(());
+    let mount = |device| {
+        Some(MountMappingIdentity {
+            device,
+            check_path: &check_path,
+        })
+    };
     assert!(validate_mapping(maps, 0x1000, &ranges, &source, None).is_err());
-    assert!(validate_mapping(maps, 0x1000, &ranges, &source, Some((0, 37))).is_ok());
-    assert!(validate_mapping(maps, 0x1000, &ranges, &source, Some((0, 38))).is_err());
+    assert!(validate_mapping(maps, 0x1000, &ranges, &source, mount((0, 37))).is_ok());
+    assert!(validate_mapping(maps, 0x1000, &ranges, &source, mount((0, 38))).is_err());
     for maps in [
         "1000-2000 rw-p 00000000 00:25 78 /different-inode\n",
         "1000-2000 rw-p 00001000 00:25 77 /different-offset\n",
         "1000-2000 rw-s 00000000 00:25 77 /shared\n",
     ] {
-        assert!(validate_mapping(maps, 0x1000, &ranges, &source, Some((0, 37))).is_err());
+        assert!(validate_mapping(maps, 0x1000, &ranges, &source, mount((0, 37))).is_err());
     }
+}
+
+#[test]
+fn subvolume_inode_collision_requires_the_same_descriptor_path() {
+    let source = FileGeneration {
+        device: libc::makedev(42, 3),
+        inode: 77,
+        length: PAGE_SIZE,
+        modified: (0, 0),
+    };
+    let mounts = "102 1 0:37 / /btrfs rw - btrfs /dev/loop0 rw\n";
+    let device = mount_device_from_info(mounts, 102).unwrap();
+    let maps = "1000-2000 rw-p 00000000 00:25 77 /btrfs/snapshot/memory.bin\n";
+    let ranges = [(MemoryRange::new(0..PAGE_SIZE), 0)];
+    let check_path = |low, high| {
+        assert_eq!((low, high), (0x1000, 0x2000));
+        validate_mapping_paths(
+            Path::new("/btrfs/original/memory.bin"),
+            Path::new("/btrfs/snapshot/memory.bin"),
+        )
+    };
+    let error = validate_mapping(
+        maps,
+        0x1000,
+        &ranges,
+        &source,
+        Some(MountMappingIdentity {
+            device,
+            check_path: &check_path,
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not match the base descriptor")
+    );
+}
+
+#[test]
+fn proc_mapping_paths_match_raw_names_and_deleted_files_without_privilege() {
+    DefaultPool::run_with(|_| async {
+        let directory = tempfile::tempdir().unwrap();
+        let base = tempfile::Builder::new()
+            .prefix("base with spaces\nand (deleted)-")
+            .tempfile_in(directory.path())
+            .unwrap();
+        let length = 2 * PAGE_SIZE;
+        base.as_file().set_len(length).unwrap();
+        let ranges = [(MemoryRange::new(0..length), 0)];
+        let manager = map_base(base.as_file(), &ranges, false).await;
+        let guest = manager.client().guest_memory().await.unwrap();
+        let (mapping, _) = guest.full_mapping().unwrap();
+        let mut source = FileGeneration::read(base.as_file()).unwrap();
+        let device = (libc::major(source.device), libc::minor(source.device));
+        source.device ^= 1;
+        let check_path = |low, high| validate_mapping_path(base.as_file(), low, high);
+        for deleted in [false, true] {
+            if deleted {
+                std::fs::remove_file(base.path()).unwrap();
+            }
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            validate_mapping(
+                &maps,
+                mapping.addr() as u64,
+                &ranges,
+                &source,
+                Some(MountMappingIdentity {
+                    device,
+                    check_path: &check_path,
+                }),
+            )
+            .unwrap();
+        }
+    });
+}
+
+#[test]
+fn mount_lookup_failure_keeps_the_original_mapping_error_primary() {
+    let error: anyhow::Error = MappingIdentityLookupError {
+        mapping: anyhow::anyhow!("original mapping inode mismatch"),
+        lookup: anyhow::anyhow!("mountinfo unavailable"),
+    }
+    .into();
+    assert!(
+        error
+            .to_string()
+            .starts_with("original mapping inode mismatch")
+    );
+    assert!(error.to_string().contains("mountinfo unavailable"));
+    assert_eq!(
+        error.root_cause().to_string(),
+        "original mapping inode mismatch"
+    );
 }
 
 #[test]

@@ -15,6 +15,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 const PAGE_SIZE: u64 = 4096;
 const COPY_SIZE: usize = 4 * 1024 * 1024;
@@ -127,16 +128,28 @@ impl MemoryExportSource {
         validate_ranges(ranges, mapping_length as u64, self.generation.length)?;
         let maps =
             std::fs::read_to_string("/proc/self/maps").context("RAM mappings are unavailable")?;
-        if validate_mapping(&maps, mapping.addr() as u64, ranges, &self.generation, None).is_err() {
+        if let Err(mapping_error) =
+            validate_mapping(&maps, mapping.addr() as u64, ranges, &self.generation, None)
+        {
             // Some filesystems expose a per-subvolume st_dev while maps uses
-            // the mount's superblock device. Inode and file offsets still match.
-            let device = mount_superblock_device(&self.file)?;
+            // the mount's superblock device. Inodes can collide across those
+            // subvolumes, so the retry must also match the descriptor's path.
+            let device = mount_superblock_device(&self.file).map_err(|lookup| {
+                MappingIdentityLookupError {
+                    mapping: mapping_error,
+                    lookup,
+                }
+            })?;
+            let check_path = |low, high| validate_mapping_path(&self.file, low, high);
             validate_mapping(
                 &maps,
                 mapping.addr() as u64,
                 ranges,
                 &self.generation,
-                Some(device),
+                Some(MountMappingIdentity {
+                    device,
+                    check_path: &check_path,
+                }),
             )?;
         }
 
@@ -268,12 +281,25 @@ fn validate_ranges(
     Ok(())
 }
 
+struct MountMappingIdentity<'a> {
+    device: (u32, u32),
+    check_path: &'a dyn Fn(u64, u64) -> anyhow::Result<()>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{mapping:#}; mount identity lookup also failed: {lookup:#}")]
+struct MappingIdentityLookupError {
+    #[source]
+    mapping: anyhow::Error,
+    lookup: anyhow::Error,
+}
+
 fn validate_mapping(
     maps: &str,
     base: u64,
     ranges: &[(MemoryRange, u64)],
     source: &FileGeneration,
-    mount_device: Option<(u32, u32)>,
+    mount_identity: Option<MountMappingIdentity<'_>>,
 ) -> anyhow::Result<()> {
     for &(range, file_offset) in ranges {
         let start = base
@@ -301,19 +327,26 @@ fn validate_mapping(
                 u32::from_str_radix(major, 16)?,
                 u32::from_str_radix(minor, 16)?,
             );
+            let original_device = (libc::major(source.device), libc::minor(source.device));
             let mapped_offset = u64::from_str_radix(fields[2], 16)?
                 .checked_add(cursor.checked_sub(low).context("RAM mapping has a hole")?)
                 .context("mapping offset overflow")?;
             anyhow::ensure!(
                 low <= cursor
                     && fields[1] == "rw-p"
-                    && (device == (libc::major(source.device), libc::minor(source.device))
-                        || Some(device) == mount_device)
+                    && (device == original_device
+                        || Some(device) == mount_identity.as_ref().map(|identity| identity.device))
                     && fields[4].parse::<u64>()? == source.inode
                     && mapped_offset == file_offset + (cursor - start),
                 "RAM mapping is not the original private file generation at GPA {:#x}",
                 range.start() + cursor - start
             );
+            if device != original_device {
+                let identity = mount_identity
+                    .as_ref()
+                    .context("missing RAM mount identity")?;
+                (identity.check_path)(low, high)?;
+            }
             cursor = high.min(end);
             if cursor == end {
                 break;
@@ -321,6 +354,24 @@ fn validate_mapping(
         }
         anyhow::ensure!(cursor == end, "RAM mapping has an uncovered range");
     }
+    Ok(())
+}
+
+fn validate_mapping_path(file: &File, low: u64, high: u64) -> anyhow::Result<()> {
+    let descriptor = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .context("failed to resolve RAM base descriptor path")?;
+    let mapping = std::fs::read_link(format!("/proc/self/map_files/{low:x}-{high:x}"))
+        .context("failed to resolve RAM mapping path")?;
+    validate_mapping_paths(&descriptor, &mapping)
+}
+
+fn validate_mapping_paths(descriptor: &Path, mapping: &Path) -> anyhow::Result<()> {
+    // Both proc symlinks return raw paths, including spaces/newlines and the
+    // same " (deleted)" suffix for an unlinked file; do not unescape or strip.
+    anyhow::ensure!(
+        descriptor == mapping,
+        "RAM mapping path {mapping:?} does not match the base descriptor {descriptor:?}"
+    );
     Ok(())
 }
 
