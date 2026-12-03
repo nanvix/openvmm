@@ -57,31 +57,7 @@ jobs:
           rustc --version
           protoc --version
 
-      # Only pushes to hv/main save the cache, which pull requests restore: their own entries would
-      # crowd the fork's shared cache space and evict hv/main's.
-      - name: Restore and save the cargo cache
-        if: github.event_name == 'push'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: hv-virt-hv-${{ runner.os }}-${{ hashFiles('flowey/flowey_lib_hvlite/src/cfg_rustup_version.rs') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: hv-virt-hv-${{ runner.os }}-${{ hashFiles('flowey/flowey_lib_hvlite/src/cfg_rustup_version.rs') }}-
-
-      - name: Restore the cargo cache
-        if: github.event_name != 'push'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: hv-virt-hv-${{ runner.os }}-${{ hashFiles('flowey/flowey_lib_hvlite/src/cfg_rustup_version.rs') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: hv-virt-hv-${{ runner.os }}-${{ hashFiles('flowey/flowey_lib_hvlite/src/cfg_rustup_version.rs') }}-
+      # No cargo cache, as in nanvix/hv's virt-hv.yml: the job takes a few minutes without one.
 
       # OpenVMM's house rules (rustfmt, and its lints: copyright headers, workspaced and unused
       # dependencies, and more) on what the change touches. xtask's --only-diffed checks the files

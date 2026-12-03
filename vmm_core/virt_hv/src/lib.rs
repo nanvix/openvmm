@@ -16,7 +16,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum Error {
     /// A request to hvdrv failed.
-    #[error("hv request failed")]
+    #[error(transparent)]
     Hv(#[from] libhv::Error),
 }
 
