@@ -1,12 +1,14 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-//! Exits: hv's exit messages (hv's `docs/abi.md`, "Exit messages"), which the VMM's devices handle.
+//! Exits: hv's exit messages (hv's `docs/abi.md`, "Exit messages"), which the VMM's devices handle,
+//! and which the run page completes.
 
 use crate::Error;
 use crate::vp::HvProcessor;
 use hvdef::Vtl;
 use libhv::Exit;
+use libhv::hv_abi::message::AccessType;
 use libhv::hv_abi::message::HypercallIntercept;
 use libhv::hv_abi::message::InterceptHeader;
 use libhv::hv_abi::message::InterruptionDeliverable;
@@ -14,8 +16,18 @@ use libhv::hv_abi::message::IoPortIntercept;
 use libhv::hv_abi::message::MemoryIntercept;
 use libhv::hv_abi::message::MessageType;
 use libhv::hv_abi::message::MsrIntercept;
+use libhv::hv_abi::run_page::RegisterPage;
 use virt::VpHaltReason;
 use virt::io::CpuIo;
+
+/// The access size, in bytes, in `IoPortIntercept::access_info`.
+const IO_SIZE: u8 = 0b111;
+/// A string instruction (`INS`, `OUTS`), in `IoPortIntercept::access_info`.
+const IO_STRING: u8 = 1 << 3;
+/// A REP prefix, in `IoPortIntercept::access_info`.
+const IO_REP: u8 = 1 << 4;
+/// RAX, in the register page's general-purpose registers.
+const RAX: usize = 0;
 
 impl HvProcessor<'_> {
     /// Handles the exit that ended the last dispatch.
@@ -23,7 +35,10 @@ impl HvProcessor<'_> {
         // A copy, so that the handlers may change the run page.
         let message = self.vp.run_page().control.message;
         match Exit::decode(&message) {
-            Exit::IoPort(exit) => self.handle_io_port(dev, exit).await,
+            Exit::IoPort(exit) if exit.access_info & (IO_STRING | IO_REP) == 0 => {
+                self.handle_io_port(dev, exit).await
+            }
+            Exit::IoPort(exit) => self.handle_emulated_io(dev, exit).await,
             Exit::Memory(kind, exit) => self.handle_memory(dev, kind, exit).await,
             Exit::Msr(exit) => self.handle_msr(dev, exit).await,
             Exit::Hypercall(exit) => self.handle_hypercall(dev, exit).await,
@@ -41,16 +56,58 @@ impl HvProcessor<'_> {
         }
     }
 
-    // The handlers below fail cleanly until the VMM's devices, emulator, APIC, MSRs, and
-    // hypercalls fill them in.
+    /// Completes the instruction that exited, as executing it would: RIP moves past it, which
+    /// also ends an STI or MOV SS interrupt shadow.
+    pub(crate) fn complete_instruction(&mut self, header: &InterceptHeader) {
+        let length = header.instruction_length_and_cr8 & 0xf;
+        let registers = &mut self.vp.run_page().registers;
+        registers.rip = header.rip.wrapping_add(length.into());
+        registers.dirty |= RegisterPage::DIRTY_INSTRUCTION_POINTER;
+    }
 
-    /// Port I/O.
+    /// Sets general-purpose register `index`, in the register page's order, which is x86emu's
+    /// `Gp`: RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, and R8 to R15.
+    pub(crate) fn set_gp(&mut self, index: usize, value: u64) {
+        let registers = &mut self.vp.run_page().registers;
+        registers.gp[index] = value;
+        registers.dirty |= RegisterPage::DIRTY_GENERAL_PURPOSE;
+    }
+
+    /// A plain `IN` or `OUT`, which hv's message describes in full.
     async fn handle_io_port(
+        &mut self,
+        dev: &impl CpuIo,
+        exit: &IoPortIntercept,
+    ) -> Result<(), VpHaltReason> {
+        let write = exit.header.access_type == AccessType::WRITE;
+        let mut rax = exit.rax;
+        let size = exit.access_info & IO_SIZE;
+        virt_support_x86emu::emulate::emulate_io(
+            self.vp_index(),
+            write,
+            exit.port,
+            &mut rax,
+            size,
+            dev,
+        )
+        .await;
+        if !write {
+            self.set_gp(RAX, rax);
+        }
+        self.complete_instruction(&exit.header);
+        Ok(())
+    }
+
+    // The handlers below fail cleanly until the VMM's emulator, APIC, MSRs, and hypercalls fill
+    // them in.
+
+    /// String or REP port I/O, which needs the instruction emulator.
+    async fn handle_emulated_io(
         &mut self,
         dev: &impl CpuIo,
         _exit: &IoPortIntercept,
     ) -> Result<(), VpHaltReason> {
-        Err(unhandled(dev, "port I/O"))
+        Err(unhandled(dev, "string or REP port I/O"))
     }
 
     /// An access to an unmapped guest page, such as MMIO, or one that the page's rights deny, as

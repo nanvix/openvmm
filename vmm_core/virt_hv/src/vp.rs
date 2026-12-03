@@ -25,6 +25,7 @@ use std::task::Waker;
 use virt::NeedsYield;
 use virt::StopVp;
 use virt::VpHaltReason;
+use virt::VpIndex;
 use virt::io::CpuIo;
 
 /// How many times a kick tries to send its signal while the kernel can't queue it (`EAGAIN`).
@@ -167,6 +168,12 @@ pub struct HvProcessor<'a> {
     pub(crate) inner: &'a HvVpInner,
     #[inspect(skip)]
     pub(crate) apic: &'a mut ApicState,
+}
+
+impl HvProcessor<'_> {
+    pub(crate) fn vp_index(&self) -> VpIndex {
+        VpIndex::new(self.vp.index().0)
+    }
 }
 
 /// Records the thread that runs the VP, for kicks, with the kick signal unblocked, until `run_vp`
