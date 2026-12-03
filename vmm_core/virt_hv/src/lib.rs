@@ -13,6 +13,7 @@
 #![cfg(all(target_os = "linux", guest_arch = "x86_64", guest_is_native))]
 
 mod cpuid;
+mod emulate;
 mod exit;
 mod kick;
 mod memory;
@@ -25,6 +26,7 @@ mod tests;
 pub use vp::HvProcessor;
 pub use vp::HvProcessorBinder;
 
+use guestmem::GuestMemory;
 use hvdef::Vtl;
 use inspect::Inspect;
 use std::sync::Arc;
@@ -33,6 +35,7 @@ use virt::PartitionConfig;
 use virt::ProtoPartitionConfig;
 use virt::VpIndex;
 use virt::irqcon::MsiRequest;
+use vm_topology::memory::MemoryLayout;
 use vmcore::reference_time::ReferenceTimeSource;
 use vp::HvVpInner;
 
@@ -195,6 +198,8 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             caps,
             vps: vps.iter().map(|_| Arc::new(HvVpInner::new())).collect(),
             read_only: Default::default(),
+            gm: config.guest_memory.clone(),
+            mem_layout: config.mem_layout.clone(),
         });
         let binders = vps
             .into_iter()
@@ -223,6 +228,11 @@ struct HvPartitionInner {
     /// The copies of the read-only ranges mapped into the partition, which outlive it.
     #[inspect(skip)]
     read_only: memory::ReadOnlyCopies,
+    /// The guest's RAM, as the VMM maps it, for the instruction emulator.
+    #[inspect(skip)]
+    gm: GuestMemory,
+    #[inspect(skip)]
+    mem_layout: MemoryLayout,
 }
 
 impl virt::Partition for HvPartition {

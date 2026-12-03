@@ -5,6 +5,7 @@
 //! and which the run page completes.
 
 use crate::Error;
+use crate::emulate::Intercept;
 use crate::vp::HvProcessor;
 use hvdef::Vtl;
 use libhv::Exit;
@@ -13,8 +14,6 @@ use libhv::hv_abi::message::HypercallIntercept;
 use libhv::hv_abi::message::InterceptHeader;
 use libhv::hv_abi::message::InterruptionDeliverable;
 use libhv::hv_abi::message::IoPortIntercept;
-use libhv::hv_abi::message::MemoryIntercept;
-use libhv::hv_abi::message::MessageType;
 use libhv::hv_abi::message::MsrIntercept;
 use libhv::hv_abi::run_page::RegisterPage;
 use virt::VpHaltReason;
@@ -38,8 +37,8 @@ impl HvProcessor<'_> {
             Exit::IoPort(exit) if exit.access_info & (IO_STRING | IO_REP) == 0 => {
                 self.handle_io_port(dev, exit).await
             }
-            Exit::IoPort(exit) => self.handle_emulated_io(dev, exit).await,
-            Exit::Memory(kind, exit) => self.handle_memory(dev, kind, exit).await,
+            Exit::IoPort(exit) => self.emulate(dev, Intercept::Io(exit)).await,
+            Exit::Memory(_, exit) => self.emulate(dev, Intercept::Memory(exit)).await,
             Exit::Msr(exit) => self.handle_msr(dev, exit).await,
             Exit::Hypercall(exit) => self.handle_hypercall(dev, exit).await,
             Exit::Halt(exit) => self.handle_halt(dev, exit).await,
@@ -98,28 +97,7 @@ impl HvProcessor<'_> {
         Ok(())
     }
 
-    // The handlers below fail cleanly until the VMM's emulator, APIC, MSRs, and hypercalls fill
-    // them in.
-
-    /// String or REP port I/O, which needs the instruction emulator.
-    async fn handle_emulated_io(
-        &mut self,
-        dev: &impl CpuIo,
-        _exit: &IoPortIntercept,
-    ) -> Result<(), VpHaltReason> {
-        Err(unhandled(dev, "string or REP port I/O"))
-    }
-
-    /// An access to an unmapped guest page, such as MMIO, or one that the page's rights deny, as
-    /// `kind` says.
-    async fn handle_memory(
-        &mut self,
-        dev: &impl CpuIo,
-        _kind: MessageType,
-        _exit: &MemoryIntercept,
-    ) -> Result<(), VpHaltReason> {
-        Err(unhandled(dev, "memory"))
-    }
+    // The handlers below fail cleanly until the VMM's APIC, MSRs, and hypercalls fill them in.
 
     /// `RDMSR` or `WRMSR` of an MSR outside the partition's policy.
     async fn handle_msr(
