@@ -14,6 +14,7 @@
 
 mod apic;
 mod cpuid;
+mod emulate;
 mod exit;
 mod kick;
 mod memory;
@@ -27,6 +28,7 @@ mod tests;
 pub use vp::HvProcessor;
 pub use vp::HvProcessorBinder;
 
+use guestmem::GuestMemory;
 use hvdef::Vtl;
 use inspect::Inspect;
 use std::sync::Arc;
@@ -207,7 +209,8 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             vps: vps.iter().map(|_| Arc::new(HvVpInner::new())).collect(),
             apics,
             irq_routes: Default::default(),
-            read_only: Default::default(),
+            mappings: Default::default(),
+            gm: config.guest_memory.clone(),
         });
         let binders = vps
             .into_iter()
@@ -241,9 +244,13 @@ struct HvPartitionInner {
     /// The IOAPIC's routes: each IRQ's MSI.
     #[inspect(skip)]
     irq_routes: virt::irqcon::IrqRoutes,
-    /// The copies of the read-only ranges mapped into the partition, which outlive it.
+    /// The ranges mapped into the partition, with the copies of those that the guest may not
+    /// write, which outlive it.
     #[inspect(skip)]
-    read_only: memory::ReadOnlyCopies,
+    mappings: memory::Mappings,
+    /// The guest's RAM, as the VMM maps it, for the instruction emulator.
+    #[inspect(skip)]
+    gm: GuestMemory,
 }
 
 impl virt::Partition for HvPartition {

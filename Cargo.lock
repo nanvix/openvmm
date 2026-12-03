@@ -10244,6 +10244,7 @@ dependencies = [
  "vm_topology",
  "vmcore",
  "x86defs",
+ "x86emu",
 ]
 
 [[package]]
