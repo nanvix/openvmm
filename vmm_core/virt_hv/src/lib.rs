@@ -33,7 +33,6 @@ pub use vp::HvProcessorBinder;
 use guestmem::GuestMemory;
 use hvdef::Vtl;
 use inspect::Inspect;
-use parking_lot::Mutex;
 use std::sync::Arc;
 use thiserror::Error;
 use virt::PartitionConfig;
@@ -230,7 +229,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             caps,
             vps: vps.iter().map(|_| Arc::new(HvVpInner::new())).collect(),
             apics,
-            irq_routes: Mutex::new(vec![None; virt::irqcon::IRQ_LINES]),
+            irq_routes: Default::default(),
             read_only: Default::default(),
             gm: config.guest_memory.clone(),
             mem_layout: config.mem_layout.clone(),
@@ -272,7 +271,7 @@ struct HvPartitionInner {
     apics: virt_support_apic::LocalApicSet,
     /// The IOAPIC's routes: each IRQ's MSI.
     #[inspect(skip)]
-    irq_routes: Mutex<Vec<Option<MsiRequest>>>,
+    irq_routes: virt::irqcon::IrqRoutes,
     /// The copies of the read-only ranges mapped into the partition, which outlive it.
     #[inspect(skip)]
     read_only: memory::ReadOnlyCopies,
@@ -299,7 +298,9 @@ impl virt::Partition for HvPartition {
         None
     }
 
-    fn request_msi(&self, _vtl: Vtl, request: MsiRequest) {
+    // hv partitions have only VTL0: `new_partition` refuses VTL2.
+    fn request_msi(&self, vtl: Vtl, request: MsiRequest) {
+        debug_assert_eq!(vtl, Vtl::Vtl0);
         self.inner.request_msi(request);
     }
 
