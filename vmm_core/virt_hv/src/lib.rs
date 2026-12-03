@@ -279,6 +279,7 @@ struct HvPartitionInner {
     /// The guest's RAM, as the VMM maps it, for the instruction emulator.
     #[inspect(skip)]
     gm: GuestMemory,
+    /// Where the guest's RAM is, which the instruction emulator accesses in `gm`.
     #[inspect(skip)]
     mem_layout: MemoryLayout,
     /// The HV#1 interface's partition-wide state, if the partition has the interface.

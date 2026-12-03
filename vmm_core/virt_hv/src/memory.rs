@@ -44,6 +44,17 @@ struct ReadOnlyCopy {
     copy: SparseMapping,
 }
 
+impl ReadOnlyCopies {
+    /// Whether a read-only range covers `gpa`.
+    pub(crate) fn contains(&self, gpa: u64) -> bool {
+        let copies = self.0.lock();
+        copies.iter().any(|ReadOnlyCopy { gpa: start, copy }| {
+            gpa.checked_sub(*start)
+                .is_some_and(|offset| offset < copy.len() as u64)
+        })
+    }
+}
+
 impl virt::PartitionMemoryMapper for HvPartition {
     // Device regions change their mappings while they're mapped, which pinned memory doesn't
     // follow.
