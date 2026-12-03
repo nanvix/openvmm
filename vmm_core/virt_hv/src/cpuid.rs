@@ -1,107 +1,227 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-//! A child's CPUID, which hv answers from each VP's table (hv's `docs/abi.md`, "Policy"): what hv
-//! can virtualize for a child, with the VMM's leaves and the topology leaves over it, and each
-//! VP's APIC ID.
+//! A child's CPUID, which hv answers from each VP's table (hv's `docs/abi.md`, "Policy"). hv
+//! reports only what it can virtualize for a child: the features that it supports, leaf 0Dh's
+//! XSAVE layout, and leaf 8000_0008h's address widths. The rest is the VMM's, such as the vendor,
+//! the highest leaves, the signature, and the caches, so a child's CPUID starts from the root's,
+//! for the leaves that a child gets, with only what hv supports. The VMM's leaves and the topology
+//! leaves go over it, and each VP's table has the VP's APIC ID. hv refuses a table that sets a
+//! feature that it doesn't support for children, so the VMM's leaves can take features away, not
+//! add them.
+
+#[cfg(test)]
+mod tests;
 
 use crate::Error;
 use libhv::hv_abi::policy::CpuidEntry;
 use libhv::hv_abi::policy::CpuidQuery;
 use libhv::hv_abi::policy::CpuidResult;
 use libhv::hv_abi::policy::XSAVE_COMPONENTS;
+use libhv::hv_abi::policy::feature_bits;
+use std::ops::RangeInclusive;
 use virt::CpuidLeaf;
 use virt::CpuidLeafSet;
 use vm_topology::processor::ProcessorTopology;
+use vm_topology::processor::x86::ApicMode;
 use vm_topology::processor::x86::X86VpInfo;
+use x86defs::cpuid::CacheParametersEax;
 use x86defs::cpuid::CpuidFunction;
+use x86defs::cpuid::VersionAndFeaturesEcx;
 
-/// The leaves, one past the base of each range, that this asks hv about at most: no CPU has as
-/// many, so the bounds only guard against an absurd answer.
-const MAX_LEAVES: u32 = 0x100;
-/// The subleaves of leaf 04h, the deterministic cache parameters, that this asks hv about: one per
-/// cache, which no CPU has as many of.
+/// The highest standard leaf that a child gets: 1Fh, the V2 extended topology leaf, which the
+/// topology fills if the root has it.
+const MAX_LEAF: u32 = 0x1f;
+/// The highest extended leaf that a child gets: 8000_0008h, the address widths.
+const MAX_EXTENDED_LEAF: u32 = 0x8000_0008;
+/// Leaf 16h, the processor's frequencies, which `CpuidFunction` doesn't name.
+const FREQUENCIES: u32 = 0x16;
+/// The subleaves of leaf 04h, the deterministic cache parameters, that a child gets at most: one
+/// per cache, which no CPU has as many of.
 const CACHE_SUBLEAVES: u32 = 8;
-/// The subleaves of leaf 07h that this asks hv about at most.
+/// The subleaves of leaf 07h that a child gets at most.
 const FEATURE_SUBLEAVES: u32 = 8;
+/// The hypervisor leaves, which belong to the VMM for its children.
+const HYPERVISOR_LEAVES: RangeInclusive<u32> = 0x4000_0000..=0x4fff_ffff;
+/// CPUID.(0DH,1):EAX's XFD bit: children get no extended feature disable.
+const XFD: u32 = 1 << 4;
 
-/// Asks hv what it can virtualize for a child: each leaf up to the highest standard and extended
-/// leaves that it reports, by subleaf where the subleaves differ. The topology leaves, 0Bh and
-/// 1Fh, are the VMM's.
-pub(crate) fn supported(hv: &libhv::Hv) -> Result<CpuidLeafSet, Error> {
-    let query = |keys: &[(u32, Option<u32>)]| -> Result<Vec<[u32; 4]>, Error> {
+/// A function that answers CPUID at a leaf and subleaf.
+pub(crate) type CpuidFn = fn(u32, u32) -> [u32; 4];
+
+/// The root's CPUID: the CPU's, as hv shows it to the root.
+pub(crate) fn native(leaf: u32, subleaf: u32) -> [u32; 4] {
+    let result = safe_intrinsics::cpuid(leaf, subleaf);
+    [result.eax, result.ebx, result.ecx, result.edx]
+}
+
+/// What a child may get.
+pub(crate) struct Supported {
+    /// The root's CPUID at the leaves that a child gets, with only what hv supports for
+    /// children, and leaf 0Dh's XSAVE layout as hv reports it.
+    pub(crate) base: CpuidLeafSet,
+    /// What hv reports at the same leaves: the features and address widths that it supports for
+    /// children, which bound the VMM's leaves too.
+    hv: CpuidLeafSet,
+}
+
+impl Supported {
+    /// Asks hv what it supports for children at the leaves that a child gets, given the root's
+    /// CPUID, `native`.
+    pub(crate) fn query(hv: &libhv::Hv, native: CpuidFn) -> Result<Self, Error> {
+        let root = |leaf, subleaf| root_cpuid(native, leaf, subleaf);
+        let keys = keys(&root);
         let queries = keys.iter().map(|&(leaf, subleaf)| CpuidQuery {
             leaf,
             subleaf: subleaf.unwrap_or(0),
         });
         let results = hv.supported_cpuid(&queries.collect::<Vec<_>>())?;
-        Ok(results
-            .iter()
-            .map(|r| [r.eax, r.ebx, r.ecx, r.edx])
-            .collect())
-    };
-    let [max, max_extended, features, xsave] = query(&[
-        (CpuidFunction::VendorAndMaxFunction.0, None),
-        (CpuidFunction::ExtendedMaxFunction.0, None),
-        (CpuidFunction::ExtendedFeatures.0, Some(0)),
-        (CpuidFunction::ExtendedStateEnumeration.0, Some(0)),
-    ])?[..] else {
-        unreachable!("hv answers each query")
-    };
-    let keys = keys(max[0], max_extended[0], features[0], xsave[0]);
-    let results = query(&keys)?;
-    let leaves = keys.iter().zip(results).map(|(&(leaf, subleaf), result)| {
-        let leaf = CpuidLeaf::new(leaf, result);
-        subleaf.map_or(leaf, |subleaf| leaf.indexed(subleaf))
-    });
-    Ok(CpuidLeafSet::new(leaves.collect()))
+        let results = results.iter().map(|r| [r.eax, r.ebx, r.ecx, r.edx]);
+        let cpuid_leaf = |(leaf, subleaf): (u32, Option<u32>), result| {
+            let leaf = CpuidLeaf::new(leaf, result);
+            subleaf.map_or(leaf, |subleaf| leaf.indexed(subleaf))
+        };
+        let reported = keys.iter().zip(results).map(|(&key, r)| cpuid_leaf(key, r));
+        let reported = CpuidLeafSet::new(reported.collect());
+
+        // A child gets the subleaves of the XSAVE components that hv reports.
+        let xsave = CpuidFunction::ExtendedStateEnumeration.0;
+        let components = u64::from(reported.result(xsave, 0, &[0; 4])[0]) & XSAVE_COMPONENTS;
+        let base = keys.into_iter().filter_map(|key @ (function, subleaf)| {
+            let subleaf = subleaf.unwrap_or(0);
+            if function == xsave && subleaf >= 2 && components & 1 << subleaf == 0 {
+                return None;
+            }
+            let supported = reported.result(function, subleaf, &[0; 4]);
+            let mut result = if function == xsave {
+                supported
+            } else {
+                root(function, subleaf)
+            };
+            restrict(function, subleaf, &mut result, supported);
+            Some(cpuid_leaf(key, result))
+        });
+        Ok(Self {
+            base: CpuidLeafSet::new(base.collect()),
+            hv: reported,
+        })
+    }
 }
 
-/// The leaves to ask hv about, given the highest standard and extended leaves, leaf 07h's highest
-/// subleaf, and the XSAVE components in leaf 0Dh: with the subleaf where the subleaves differ.
-fn keys(max: u32, max_extended: u32, features: u32, xsave: u32) -> Vec<(u32, Option<u32>)> {
-    // Subleaves 0 and 1, and one per component that a child may enable.
-    let components = xsave & XSAVE_COMPONENTS as u32 | 0b11;
+/// The root's CPUID, `native`, at `leaf` and `subleaf`, within what a child gets: its highest
+/// leaves, leaf 07h's highest subleaf, and no hypervisor bit, which tells the root about hv's
+/// leaves, and which the VMM sets for its children with its own.
+fn root_cpuid(native: CpuidFn, leaf: u32, subleaf: u32) -> [u32; 4] {
+    let mut result = native(leaf, subleaf);
+    match CpuidFunction(leaf) {
+        CpuidFunction::VendorAndMaxFunction => result[0] = result[0].min(MAX_LEAF),
+        CpuidFunction::VersionAndFeatures => {
+            let hypervisor = VersionAndFeaturesEcx::new().with_hypervisor_present(true);
+            result[2] &= !u32::from(hypervisor);
+        }
+        CpuidFunction::ExtendedFeatures if subleaf == 0 => {
+            result[0] = result[0].min(FEATURE_SUBLEAVES - 1);
+        }
+        CpuidFunction::ExtendedMaxFunction => result[0] = result[0].min(MAX_EXTENDED_LEAF),
+        _ => {}
+    }
+    result
+}
+
+/// The leaves that a child gets, given the root's CPUID, `root`, with the subleaf where the
+/// subleaves differ: the vendor, the signature and features, the caches, the extended features,
+/// the XSAVE layout of the components that a child may enable, the TSC and processor
+/// frequencies, and the extended leaves. Not the topology leaves, which are the VMM's, or those
+/// of the features that hv doesn't virtualize, such as performance monitoring.
+fn keys(root: &dyn Fn(u32, u32) -> [u32; 4]) -> Vec<(u32, Option<u32>)> {
     let mut keys = Vec::new();
-    for leaf in 0..=max.min(MAX_LEAVES - 1) {
+    for leaf in 0..=root(CpuidFunction::VendorAndMaxFunction.0, 0)[0] {
         let subleaves: Vec<u32> = match CpuidFunction(leaf) {
-            CpuidFunction::CacheParameters => (0..CACHE_SUBLEAVES).collect(),
-            CpuidFunction::ExtendedFeatures => (0..=features.min(FEATURE_SUBLEAVES - 1)).collect(),
-            CpuidFunction::ExtendedStateEnumeration => {
-                (0..32).filter(|i| components & 1 << i != 0).collect()
-            }
-            CpuidFunction::ExtendedTopologyEnumeration
-            | CpuidFunction::V2ExtendedTopologyEnumeration => continue,
-            _ => {
+            CpuidFunction::VendorAndMaxFunction
+            | CpuidFunction::VersionAndFeatures
+            | CpuidFunction::CacheAndTlbInformation
+            | CpuidFunction::CoreCrystalClockInformation
+            | CpuidFunction(FREQUENCIES) => {
                 keys.push((leaf, None));
                 continue;
             }
+            CpuidFunction::CacheParameters => (0..CACHE_SUBLEAVES)
+                .take_while(|&i| CacheParametersEax::from(root(leaf, i)[0]).cache_type() != 0)
+                .collect(),
+            CpuidFunction::ExtendedFeatures => (0..=root(leaf, 0)[0]).collect(),
+            CpuidFunction::ExtendedStateEnumeration => (0..64)
+                .filter(|&i| i < 2 || XSAVE_COMPONENTS & 1 << i != 0)
+                .collect(),
+            _ => continue,
         };
         keys.extend(subleaves.into_iter().map(|subleaf| (leaf, Some(subleaf))));
     }
     let extended = CpuidFunction::ExtendedMaxFunction.0;
-    if max_extended >= extended {
-        let last = max_extended.min(extended + MAX_LEAVES - 1);
-        keys.extend((extended..=last).map(|leaf| (leaf, None)));
-    }
+    keys.extend((extended..=root(extended, 0)[0]).map(|leaf| (leaf, None)));
     keys
 }
 
-/// The partition's CPUID: what hv supports, then the VMM's leaves and the topology's over it.
+/// The partition's CPUID: what a child may get, then the VMM's leaves and the topology's over
+/// it, without the TSC-deadline mode, which the VMM's APIC lacks, and without x2APIC if the
+/// topology has none. It keeps only what hv supports for children.
 pub(crate) fn policy(
-    supported: &CpuidLeafSet,
+    supported: &Supported,
     vmm: &[CpuidLeaf],
     topology: &ProcessorTopology,
 ) -> Result<CpuidLeafSet, Error> {
-    let mut leaves = supported.leaves().to_vec();
+    let mut leaves = supported.base.leaves().to_vec();
     leaves.extend_from_slice(vmm);
     virt::x86::topology::topology_cpuid(
         topology,
-        &|eax, ecx| supported.result(eax, ecx, &[0; 4]),
+        &|eax, ecx| supported.base.result(eax, ecx, &[0; 4]),
         &mut leaves,
     )
     .map_err(Error::TopologyCpuid)?;
+    let mut hidden_features = VersionAndFeaturesEcx::new().with_tsc_deadline_tmr(true);
+    if matches!(topology.apic_mode(), ApicMode::XApic) {
+        hidden_features.set_x2_apic(true);
+    }
+    let hidden = CpuidLeaf::new(CpuidFunction::VersionAndFeatures.0, [0; 4]);
+    leaves.push(hidden.masked([0, 0, hidden_features.into(), 0]));
+    let mut leaves = CpuidLeafSet::new(leaves).into_leaves();
+    for leaf in &mut leaves {
+        let subleaf = leaf.index.unwrap_or(0);
+        let supported = supported.hv.result(leaf.function, subleaf, &[0; 4]);
+        restrict(leaf.function, subleaf, &mut leaf.result, supported);
+    }
     Ok(CpuidLeafSet::new(leaves))
+}
+
+/// Clears from `result`, of leaf `leaf` and subleaf `subleaf`, what hv doesn't support for
+/// children, given what it reports as `supported`: the features that hv-abi's `feature_bits` and
+/// `XSAVE_COMPONENTS` name, and leaf 8000_0008h's address widths beyond hv's.
+fn restrict(leaf: u32, subleaf: u32, result: &mut [u32; 4], supported: [u32; 4]) {
+    if HYPERVISOR_LEAVES.contains(&leaf) {
+        return;
+    }
+    let features = feature_bits(leaf, subleaf);
+    for ((value, features), supported) in result.iter_mut().zip(features).zip(supported) {
+        *value &= !features | supported;
+    }
+    match CpuidFunction(leaf) {
+        CpuidFunction::ExtendedStateEnumeration => match subleaf {
+            0 => {
+                result[0] &= XSAVE_COMPONENTS as u32 & supported[0];
+                result[3] = 0;
+            }
+            1 => *result = [result[0] & supported[0] & !XFD, result[1], 0, 0],
+            2..64 if XSAVE_COMPONENTS & 1 << subleaf != 0 => *result = supported,
+            _ => *result = [0; 4],
+        },
+        CpuidFunction::ExtendedAddressSpaceSizes => {
+            // The physical and linear address widths, in bits 7:0 and 15:8, may only narrow.
+            let width = |value: u32, shift: u32| value >> shift & 0xff;
+            let narrowed =
+                [0, 8].map(|shift| width(result[0], shift).min(width(supported[0], shift)));
+            result[0] = result[0] & !0xffff | narrowed[0] | narrowed[1] << 8;
+        }
+        _ => {}
+    }
 }
 
 /// VP `vp`'s CPUID table: the partition's `policy`, with the VP's APIC ID in leaves 01h, 0Bh, and

@@ -26,7 +26,6 @@ use hvdef::Vtl;
 use inspect::Inspect;
 use std::sync::Arc;
 use thiserror::Error;
-use virt::CpuidLeafSet;
 use virt::PartitionConfig;
 use virt::ProtoPartitionConfig;
 use virt::VpIndex;
@@ -63,6 +62,8 @@ pub enum Error {
 /// partitions.
 pub struct Hv {
     hv: libhv::Hv,
+    /// The root's CPUID, which a child's starts from.
+    cpuid: cpuid::CpuidFn,
 }
 
 impl Hv {
@@ -79,7 +80,10 @@ impl Hv {
 
     /// Uses `hv`, such as libhv over a test's fake of `/dev/hv`.
     pub fn from_libhv(hv: libhv::Hv) -> Self {
-        Self { hv }
+        Self {
+            hv,
+            cpuid: cpuid::native,
+        }
     }
 
     /// What hvdrv and hv report: their interface versions, and hv's limits.
@@ -116,7 +120,7 @@ impl virt::Hypervisor for Hv {
         if vp_count > info.max_vps {
             return Err(Error::TooManyVps(vp_count, info.max_vps));
         }
-        let supported = cpuid::supported(&self.hv)?;
+        let supported = cpuid::Supported::query(&self.hv, self.cpuid)?;
         let partition = self.hv.create_partition()?;
         Ok(HvProtoPartition {
             config,
@@ -131,8 +135,8 @@ impl virt::Hypervisor for Hv {
 pub struct HvProtoPartition<'a> {
     config: ProtoPartitionConfig<'a>,
     info: libhv::Info,
-    /// What hv can virtualize for a child.
-    supported: CpuidLeafSet,
+    /// What a child may get.
+    supported: cpuid::Supported,
     partition: libhv::Partition,
 }
 
@@ -143,7 +147,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
 
     fn max_physical_address_size(&self) -> u8 {
         let cpuid = virt::x86::max_physical_address_size_from_cpuid(&|eax, ecx| {
-            self.supported.result(eax, ecx, &[0; 4])
+            self.supported.base.result(eax, ecx, &[0; 4])
         });
         cpuid.min(self.info.gpa_width.try_into().unwrap_or(u8::MAX))
     }
