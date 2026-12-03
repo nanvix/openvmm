@@ -257,7 +257,11 @@ impl virt::Partition for HvPartition {
 
     // hv partitions have only VTL0: `new_partition` refuses VTL2.
     fn request_msi(&self, vtl: Vtl, request: MsiRequest) {
-        debug_assert_eq!(vtl, Vtl::Vtl0);
+        if vtl != Vtl::Vtl0 {
+            let (address, data) = (request.address, request.data);
+            tracing::warn!(?vtl, address, data, "only VTL0 takes MSIs");
+            return;
+        }
         self.inner.request_msi(request);
     }
 
