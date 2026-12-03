@@ -10237,6 +10237,7 @@ dependencies = [
  "signal-hook",
  "sparse_mmap",
  "thiserror 2.0.16",
+ "tracelimit",
  "tracing",
  "trycopy",
  "virt",

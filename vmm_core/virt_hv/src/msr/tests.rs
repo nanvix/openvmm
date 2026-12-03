@@ -85,7 +85,8 @@ async fn fails_mtrr_writes_that_hv_refuses(driver: DefaultDriver) {
 //       that the CPU takes, and write values that it refuses.
 // Expected: IA32_MISC_ENABLE has fast strings and no BTS or PEBS, IA32_FEATURE_CONTROL is locked,
 //       and the others read as zero. The CPU's writes succeed. Writes to read-only or locked
-//       MSRs, of a reserved bit, or of a microcode revision, raise #GP, as do an unknown MSR's.
+//       MSRs, of a reserved bit, or of a microcode revision, raise #GP, as does a read of an
+//       unknown MSR.
 #[async_test]
 async fn answers_the_msrs_that_linux_reads(driver: DefaultDriver) {
     let (_fake, _id, _partition, mut binder) = one_vp(&driver).await;

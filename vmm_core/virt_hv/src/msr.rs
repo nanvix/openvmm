@@ -1,7 +1,9 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-//! A child's MSRs outside its partition's MSR policy, which exit to the VMM:
+//! A child's MSRs outside its partition's MSR policy, which exit to the VMM. hv answers the MSRs
+//! whose state it switches itself (hv-abi's `HANDLEABLE_MSRS`), which a new child's policy holds,
+//! so these are the others:
 //! - the APIC's, which the VMM's APIC answers;
 //! - the MTRRs, which hv keeps in the VP's registers;
 //! - the HV#1 interface's synthetic MSRs, if the partition has the interface;
@@ -9,7 +11,7 @@
 //!   Linux reads on any Intel CPU, which the VMM answers as OpenHCL does for its guests:
 //!   `IA32_MISC_ENABLE`, a locked `IA32_FEATURE_CONTROL`, machine checks without banks, microcode
 //!   revision 0, and zero for the platform's MSRs, whose writes it ignores;
-//! - and #GP for the others.
+//! - and #GP for the others, as for an MSR that the CPU doesn't implement.
 
 #[cfg(test)]
 mod tests;
