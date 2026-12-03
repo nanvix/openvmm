@@ -8,7 +8,12 @@ use hvdef::Vtl;
 use libhv::hv_abi::memory::Access;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use pal_async::timer::PolledTimer;
 use sparse_mmap::SparseMapping;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 use virt::PartitionMemoryMapper;
 use vm_topology::processor::TopologyBuilder;
 
@@ -58,9 +63,52 @@ async fn maps_and_unmaps_guest_memory(driver: DefaultDriver) {
         (0x20_0000, 0x1000, second)
     );
     // The partition's record of its mappings, which the instruction emulator reads, agrees.
-    let mappings = &partition.inner.mappings;
+    let mappings = partition.inner.mappings.view();
     assert_eq!(mappings.writable(0x10_0000), None);
     assert_eq!(mappings.writable(0x20_0fff), Some(true));
+}
+
+// Test: Map a page, take a view of the partition's mappings, as the instruction emulator does for
+//       a guest-memory access, and unmap the page from another thread; drop the view a while
+//       later.
+// Expected: the unmap waits for the view, which still sees the page mapped, and so does hv: the
+//       unmap changes hv's mappings and the record together, after the view. Then neither holds
+//       the page.
+#[async_test]
+async fn unmaps_only_after_the_views_of_the_mappings(driver: DefaultDriver) {
+    let memory = GuestMemory::allocate(0x1000);
+    let (base, _) = memory.full_mapping().unwrap();
+    let fake = fake_hv();
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let (partition, _vps) = build(&driver, &fake, &topology, &[]).await.unwrap();
+    let mapper = partition.memory_mapper(Vtl::Vtl0);
+    // SAFETY: The memory stays allocated, and unused by the test, while the page is mapped.
+    unsafe {
+        mapper
+            .map_range(base, 0x1000, 0x10_0000, true, true)
+            .unwrap();
+    }
+    let id = fake.partitions()[0];
+
+    let view = partition.inner.mappings.view();
+    let unmapped = Arc::new(AtomicBool::new(false));
+    let unmapper = std::thread::spawn({
+        let unmapped = unmapped.clone();
+        move || {
+            mapper.unmap_range(0x10_0000, 0x1000).unwrap();
+            unmapped.store(true, Ordering::Release);
+        }
+    });
+    PolledTimer::new(&driver)
+        .sleep(Duration::from_millis(100))
+        .await;
+    assert!(!unmapped.load(Ordering::Acquire));
+    assert_eq!(view.writable(0x10_0000), Some(true));
+    assert_eq!(fake.mappings(id).len(), 1);
+    drop(view);
+    unmapper.join().unwrap();
+    assert!(fake.mappings(id).is_empty());
+    assert_eq!(partition.inner.mappings.view().writable(0x10_0000), None);
 }
 
 // Test: Map a page that the VMM maps read only, from a memfd, as OpenVMM maps ROM, for the guest
@@ -97,7 +145,8 @@ async fn maps_read_only_memory_from_a_copy(driver: DefaultDriver) {
     // SAFETY: The copy stays mapped, and unchanged, until the unmap below.
     let copy = unsafe { std::slice::from_raw_parts(mapping.user_address as *const u8, 4) };
     assert_eq!(copy, b"rom!");
-    assert_eq!(partition.inner.mappings.writable(0xf_0000), Some(false));
+    let writable = partition.inner.mappings.view().writable(0xf_0000);
+    assert_eq!(writable, Some(false));
     mapper.unmap_range(0xf_0000, 0x1000).unwrap();
 
     assert!(fake.mappings(id).is_empty());
