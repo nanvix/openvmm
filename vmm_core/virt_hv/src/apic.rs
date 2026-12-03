@@ -76,6 +76,9 @@ pub(crate) struct ApicState {
     /// The vector of a PIC interrupt that the scan dropped, which the run loop then ends in the
     /// PIC.
     dropped_pic_vector: Option<u8>,
+    /// Why hv didn't take the CR8 that a TPR write set, which fails the VP's next scan: the
+    /// APIC's accesses can't fail, and the VP mustn't run with a CR8 that its TPR doesn't match.
+    cr8_error: Option<libhv::Error>,
     /// The VP's HV#1 interface.
     pub(crate) hv: Option<ProcessorVtlHv>,
 }
@@ -104,6 +107,7 @@ impl ApicState {
             nmi_pending: false,
             extint_pending: false,
             dropped_pic_vector: None,
+            cr8_error: None,
             hv,
         })
     }
@@ -161,7 +165,8 @@ impl HvProcessor<'_> {
     /// Prepares the VP's next dispatch with an event from its APIC, and says whether to dispatch:
     /// `Ready(Ok(()))` dispatches the VP, once the run loop has ended the PIC interrupt that the
     /// scan dropped, if any ([`Self::end_dropped_pic_interrupt`]); `Pending` waits for a wake, as
-    /// a halted VP or one that waits for a SIPI does, or for the APIC's timer, through `cx`.
+    /// a halted VP or one that waits for a SIPI does, or for the APIC's timer, through `cx`; and
+    /// `Ready(Err(_))` halts the VP, whose INIT failed, or whose CR8 hv didn't take.
     /// `scan_requested` says whether [`HvVpInner::wake`](crate::vp::HvVpInner::wake) asked for a
     /// scan since the last one.
     pub(crate) fn scan(
@@ -170,6 +175,9 @@ impl HvProcessor<'_> {
         cx: &mut Context<'_>,
         scan_requested: bool,
     ) -> Poll<Result<(), VpHaltReason>> {
+        if let Some(error) = self.apic.cr8_error.take() {
+            return Poll::Ready(Err(dev.fatal_error(Error::SetCr8(error).into())));
+        }
         // `LocalApic::scan`'s `scan_irr`: the first round takes the interrupts that devices and
         // other VPs requested, which the wake reported; later ones wake the VP for another scan.
         let mut scan_irr = scan_requested;
@@ -181,15 +189,25 @@ impl HvProcessor<'_> {
             state.nmi_pending |= work.nmi;
             state.extint_pending |= work.extint;
             if work.init {
-                // INIT drops a pending NMI or ExtINT, as a reset does, and the event that waits in
-                // the run page.
+                // INIT drops a pending NMI or ExtINT, as a reset does, the event that waits in the
+                // run page, and those that hv would deliver at the VP's next entry: an event whose
+                // delivery an exit interrupted, and an exception that an exit's handler raised.
                 (state.nmi_pending, state.extint_pending) = (false, false);
                 self.vp.run_page().control.injection = PendingInterruption::default();
+                let events = [
+                    RegisterName::PENDING_INTERRUPTION,
+                    RegisterName::PENDING_EVENT0,
+                ];
+                if let Err(error) = self.vp.set_registers(&events, &[0, 0]) {
+                    return Poll::Ready(Err(dev.fatal_error(Error::Hv(error).into())));
+                }
+                // `x86_init` resets the VP's registers and APIC, and makes an AP wait for a SIPI
+                // through its activity, whether it ran before or not; the BSP runs from the reset
+                // vector.
                 let vp_info = self.apic.vp_info;
                 if let Err(error) = vp::x86_init(&mut &mut *self, &vp_info) {
                     return Poll::Ready(Err(dev.fatal_error(error.into())));
                 }
-                // An AP now waits for a SIPI, and the BSP runs from the reset vector.
                 self.apic.halted = false;
             }
             if let Some(vector) = work.sipi {
@@ -363,22 +381,19 @@ impl HvProcessor<'_> {
 
     /// Reads the APIC page at `address`.
     pub(crate) fn apic_read(&mut self, dev: &impl CpuIo, address: u64, data: &mut [u8]) {
-        let ApicState { apic, vmtime, .. } = &mut *self.apic;
-        let mut client = HvApicClient::new(self.partition, self.vp, vmtime, dev);
+        let (apic, mut client) = self.apic_client(dev);
         apic.access(&mut client).mmio_read(address, data);
     }
 
     /// Writes the APIC page at `address`.
     pub(crate) fn apic_write(&mut self, dev: &impl CpuIo, address: u64, data: &[u8]) {
-        let ApicState { apic, vmtime, .. } = &mut *self.apic;
-        let mut client = HvApicClient::new(self.partition, self.vp, vmtime, dev);
+        let (apic, mut client) = self.apic_client(dev);
         apic.access(&mut client).mmio_write(address, data);
     }
 
     /// Reads one of the APIC's MSRs: `IA32_APIC_BASE`, or an x2APIC register.
     pub(crate) fn apic_msr_read(&mut self, dev: &impl CpuIo, msr: u32) -> Result<u64, MsrError> {
-        let ApicState { apic, vmtime, .. } = &mut *self.apic;
-        let mut client = HvApicClient::new(self.partition, self.vp, vmtime, dev);
+        let (apic, mut client) = self.apic_client(dev);
         apic.access(&mut client).msr_read(msr)
     }
 
@@ -389,9 +404,26 @@ impl HvProcessor<'_> {
         msr: u32,
         value: u64,
     ) -> Result<(), MsrError> {
-        let ApicState { apic, vmtime, .. } = &mut *self.apic;
-        let mut client = HvApicClient::new(self.partition, self.vp, vmtime, dev);
+        let (apic, mut client) = self.apic_client(dev);
         apic.access(&mut client).msr_write(msr, value)
+    }
+
+    /// The VP's APIC, and its view of the VP and the partition, for a register access.
+    fn apic_client<'b, T>(&'b mut self, dev: &'b T) -> (&'b mut LocalApic, HvApicClient<'b, T>) {
+        let ApicState {
+            apic,
+            vmtime,
+            cr8_error,
+            ..
+        } = &mut *self.apic;
+        let client = HvApicClient {
+            partition: self.partition,
+            vp: &mut *self.vp,
+            vmtime,
+            cr8_error,
+            dev,
+        };
+        (apic, client)
     }
 
     /// The VP's activity: the VMM keeps its run state and pending NMI with its APIC, and hv its
@@ -465,23 +497,8 @@ struct HvApicClient<'a, T> {
     partition: &'a HvPartitionInner,
     vp: &'a mut libhv::Vp,
     vmtime: &'a VmTimeAccess,
+    cr8_error: &'a mut Option<libhv::Error>,
     dev: &'a T,
-}
-
-impl<'a, T> HvApicClient<'a, T> {
-    fn new(
-        partition: &'a HvPartitionInner,
-        vp: &'a mut libhv::Vp,
-        vmtime: &'a VmTimeAccess,
-        dev: &'a T,
-    ) -> Self {
-        Self {
-            partition,
-            vp,
-            vmtime,
-            dev,
-        }
-    }
 }
 
 impl<T: CpuIo> ApicClient for HvApicClient<'_, T> {
@@ -493,10 +510,7 @@ impl<T: CpuIo> ApicClient for HvApicClient<'_, T> {
     // rewrites the page, where `cr8` and the scan read it.
     fn set_cr8(&mut self, value: u32) {
         if let Err(error) = (self.vp).set_registers(&[RegisterName::CR8], &[value.into()]) {
-            tracing::error!(
-                error = &error as &dyn std::error::Error,
-                "failed to set CR8"
-            );
+            *self.cr8_error = Some(error);
         }
     }
 
