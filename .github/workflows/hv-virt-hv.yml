@@ -1,0 +1,100 @@
+# Copyright(c) The Maintainers of Nanvix.
+# Licensed under the MIT License.
+
+# CI for hv's backend, virt_hv, on hv/main: one Linux job that checks virt_hv and only what it
+# builds on. hv's work lands on hv/main (nanvix/hv's docs/openvmm-integration.md), whose pull
+# requests upstream's workflows don't run for. The nanvix organization's Actions jobs are shared,
+# so the job stays small: no matrix, and none of OpenVMM's own gates.
+name: hv-virt-hv
+
+on:
+  pull_request:
+    branches: [hv/main]
+  push:
+    branches: [hv/main]
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its superseded run; every push to hv/main gets its own run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  # The distribution's protoc, as upstream's distribution build uses it, in place of the one that
+  # `cargo xflowey restore-packages` downloads (.cargo/config.toml). virt_hv's `virt` dependencies
+  # compile protobuf files.
+  PROTOC: /usr/bin/protoc
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  virt_hv:
+    name: virt_hv
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # OpenVMM pins its toolchain in flowey rather than in a rust-toolchain.toml.
+      - name: Install OpenVMM's toolchain and protoc
+        run: |
+          toolchain=$(sed -n 's/^pub const RUSTUP_TOOLCHAIN: &str = "\(.*\)";$/\1/p' \
+            flowey/flowey_lib_hvlite/src/cfg_rustup_version.rs)
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal --component clippy,rustfmt \
+            --no-self-update
+          rustup default "$toolchain"
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends protobuf-compiler libprotobuf-dev
+          rustc --version
+          protoc --version
+
+      # Only pushes to hv/main save the cache, which pull requests restore: their own entries would
+      # crowd the fork's shared cache space and evict hv/main's.
+      - name: Restore and save the cargo cache
+        if: github.event_name == 'push'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: hv-virt-hv-${{ runner.os }}-${{ hashFiles('flowey/flowey_lib_hvlite/src/cfg_rustup_version.rs') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: hv-virt-hv-${{ runner.os }}-${{ hashFiles('flowey/flowey_lib_hvlite/src/cfg_rustup_version.rs') }}-
+
+      - name: Restore the cargo cache
+        if: github.event_name != 'push'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: hv-virt-hv-${{ runner.os }}-${{ hashFiles('flowey/flowey_lib_hvlite/src/cfg_rustup_version.rs') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: hv-virt-hv-${{ runner.os }}-${{ hashFiles('flowey/flowey_lib_hvlite/src/cfg_rustup_version.rs') }}-
+
+      # OpenVMM's house rules: rustfmt, and its lints (copyright headers, workspaced and unused
+      # dependencies, and more).
+      - name: Format and house rules
+        run: cargo xtask fmt --pass rustfmt --pass lints
+
+      - name: Clippy
+        run: cargo clippy --locked -p virt_hv --all-targets -- -D warnings
+
+      - name: Docs
+        run: cargo doc --locked --no-deps -p virt_hv
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      - name: Test
+        run: cargo test --locked -p virt_hv

@@ -3603,6 +3603,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "hv-abi"
+version = "0.1.0"
+source = "git+https://github.com/nanvix/hv?rev=4f8f5673696c7c3372705d858f6f044f6a3e3b29#4f8f5673696c7c3372705d858f6f044f6a3e3b29"
+
+[[package]]
 name = "hv1_emulator"
 version = "0.0.0"
 dependencies = [
@@ -3658,6 +3663,11 @@ dependencies = [
  "static_assertions",
  "zerocopy",
 ]
+
+[[package]]
+name = "hvdrv-uapi"
+version = "0.1.0"
+source = "git+https://github.com/nanvix/hv?rev=4f8f5673696c7c3372705d858f6f044f6a3e3b29#4f8f5673696c7c3372705d858f6f044f6a3e3b29"
 
 [[package]]
 name = "hvs_file"
@@ -4416,6 +4426,16 @@ checksum = "5037190e1f70cbeef565bd267599242926f724d3b8a9f510fd7e0b540cfa4404"
 dependencies = [
  "arbitrary",
  "cc",
+]
+
+[[package]]
+name = "libhv"
+version = "0.1.0"
+source = "git+https://github.com/nanvix/hv?rev=4f8f5673696c7c3372705d858f6f044f6a3e3b29#4f8f5673696c7c3372705d858f6f044f6a3e3b29"
+dependencies = [
+ "hv-abi",
+ "hvdrv-uapi",
+ "libc",
 ]
 
 [[package]]
@@ -10185,6 +10205,15 @@ dependencies = [
  "vmcore",
  "x86defs",
  "zerocopy",
+]
+
+[[package]]
+name = "virt_hv"
+version = "0.0.0"
+dependencies = [
+ "build_rs_guest_arch",
+ "libhv",
+ "thiserror 2.0.16",
 ]
 
 [[package]]
