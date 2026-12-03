@@ -15,12 +15,12 @@ use crate::Error;
 use crate::HvPartition;
 use crate::HvPartitionInner;
 use crate::vp::HvProcessor;
+use hvdef::HvRegisterValue;
+use hvdef::HvX64SegmentRegister;
 use hvdef::Vtl;
 use libhv::hv_abi::register::InterruptState;
 use libhv::hv_abi::register::PendingInterruption;
 use libhv::hv_abi::register::RegisterName;
-use libhv::hv_abi::register::SegmentRegister;
-use libhv::hv_abi::run_page::RegisterPage;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -40,8 +40,6 @@ use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeAccess;
 use x86defs::RFlags;
 
-/// CS's index in the register page's segments.
-const CS: usize = 1;
 /// The lowest vector that hv injects as an external interrupt: lower ones are exceptions'.
 const MIN_EXTERNAL_VECTOR: u8 = 16;
 
@@ -153,9 +151,11 @@ impl HvProcessor<'_> {
             state.nmi_pending |= work.nmi;
             state.extint_pending |= work.extint;
             if work.init {
-                // INIT drops a pending NMI or ExtINT, as a reset does.
+                // INIT drops a pending NMI or ExtINT, as a reset does, and the event that waits in
+                // the run page.
                 (state.nmi_pending, state.extint_pending) = (false, false);
-                let vp_info = state.vp_info;
+                self.vp.run_page().control.injection = PendingInterruption::default();
+                let vp_info = self.apic.vp_info;
                 if let Err(error) = vp::x86_init(&mut &mut *self, &vp_info) {
                     return Poll::Ready(Err(dev.fatal_error(error.into())));
                 }
@@ -163,7 +163,9 @@ impl HvProcessor<'_> {
                 self.apic.halted = false;
             }
             if let Some(vector) = work.sipi {
-                self.sipi(vector);
+                if let Err(error) = self.sipi(vector) {
+                    return Poll::Ready(Err(dev.fatal_error(error.into())));
+                }
             }
 
             let state = &mut *self.apic;
@@ -259,22 +261,24 @@ impl HvProcessor<'_> {
     }
 
     /// Starts a VP that waits for a SIPI in real mode, at the start-up page that `vector` names.
-    fn sipi(&mut self, vector: u8) {
+    /// CS and RIP go to hv's registers, as INIT's state did, rather than to the register page:
+    /// the page's segment group, which a dirty CS would make hv take whole, may be stale since.
+    fn sipi(&mut self, vector: u8) -> Result<(), Error> {
         if !self.apic.startup_suspend {
-            return;
+            return Ok(());
         }
-        let registers = &mut self.vp.run_page().registers;
-        let base = u64::from(vector) << 12;
-        registers.segments[CS] = SegmentRegister {
-            base,
+        let cs = HvX64SegmentRegister {
+            base: u64::from(vector) << 12,
             limit: 0xffff,
             selector: u16::from(vector) << 8,
             attributes: 0x9b,
         };
-        registers.rip = 0;
-        registers.dirty |= RegisterPage::DIRTY_SEGMENTS | RegisterPage::DIRTY_INSTRUCTION_POINTER;
+        let names = [RegisterName::CS, RegisterName::RIP];
+        self.vp
+            .set_registers(&names, &[HvRegisterValue::from(cs).as_u128(), 0])?;
         self.apic.startup_suspend = false;
         self.apic.halted = false;
+        Ok(())
     }
 
     /// The APIC page's base, while the APIC is enabled in xAPIC mode: the instruction emulator
@@ -423,14 +427,15 @@ impl<T: CpuIo> ApicClient for HvApicClient<'_, T> {
         self.vp.run_page().registers.cr8 as u32
     }
 
-    // CR8 has no dirty bit in the register page, so it goes through hv's registers; hv then
-    // updates the page.
+    // CR8 has no dirty bit in the register page, so it goes to hv's registers, and to the page
+    // too, where `cr8` and the scan read it until hv rewrites the page.
     fn set_cr8(&mut self, value: u32) {
-        if let Err(error) = (self.vp).set_registers(&[RegisterName::CR8], &[value.into()]) {
-            tracing::error!(
+        match (self.vp).set_registers(&[RegisterName::CR8], &[value.into()]) {
+            Ok(()) => self.vp.run_page().registers.cr8 = value.into(),
+            Err(error) => tracing::error!(
                 error = &error as &dyn std::error::Error,
                 "failed to set CR8"
-            );
+            ),
         }
     }
 
