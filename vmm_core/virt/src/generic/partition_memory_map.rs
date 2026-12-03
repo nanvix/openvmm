@@ -21,11 +21,18 @@ pub trait PartitionMemoryMap: Send + Sync {
     /// This may fail if the range overlaps any other mapped range.
     ///
     /// # Safety
-    /// The caller must ensure that the VA region (data..data+size) is not
-    /// reused for the lifetime of this mapping. Unmapping or remapping any part
-    /// of the region counts as reuse: a hypervisor may pin the pages behind the
-    /// region when it maps it, rather than follow later changes to the VA, so
-    /// the caller unmaps the range with `unmap_range` first.
+    /// The caller must ensure that the VA region (data..data+size) stays
+    /// reserved, and is not reused, for the lifetime of this mapping, and that
+    /// no Rust reference covers its memory while it's mapped, other than
+    /// references to atomics: the guest reads and writes the memory
+    /// concurrently, so the VMM touches it only through raw pointers and
+    /// atomics.
+    ///
+    /// A partition that doesn't support device memory
+    /// (`PartitionMemoryMapper::supports_device_memory`) may pin the pages
+    /// behind the region when it maps it, rather than follow later changes to
+    /// the VA: for it, unmapping or remapping any part of the region also
+    /// counts as reuse, until `unmap_range` unmaps the range.
     unsafe fn map_range(
         &self,
         data: *mut u8,

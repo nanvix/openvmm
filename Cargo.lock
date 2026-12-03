@@ -10231,6 +10231,7 @@ dependencies = [
  "safe_intrinsics",
  "sparse_mmap",
  "thiserror 2.0.16",
+ "tracing",
  "trycopy",
  "virt",
  "vm_topology",

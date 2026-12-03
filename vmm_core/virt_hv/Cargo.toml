@@ -13,6 +13,7 @@ libhv.workspace = true
 parking_lot.workspace = true
 safe_intrinsics.workspace = true
 sparse_mmap.workspace = true
+tracing.workspace = true
 trycopy.workspace = true
 virt.workspace = true
 vm_topology.workspace = true

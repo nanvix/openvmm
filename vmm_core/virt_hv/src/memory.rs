@@ -12,6 +12,11 @@
 //! RAM region from the partitions before its own mappings, and doesn't change those mappings
 //! while the region is mapped. Device regions, whose mappings change while they're mapped, are
 //! refused.
+//!
+//! A range that the guest may not write is a snapshot: hv maps a copy, taken when the range is
+//! mapped. That's coherent only while nothing writes the source, as for ROM, so the source must
+//! stay unchanged while it's mapped. Each copy is logged, with its guest-physical address and
+//! size.
 
 // UNSAFETY: Implementing `PartitionMemoryMap::map_range`, whose caller keeps the memory mapped, and
 // copying read-only ranges, which may fault.
@@ -25,14 +30,19 @@ use crate::HvPartitionInner;
 use hvdef::Vtl;
 use parking_lot::Mutex;
 use sparse_mmap::SparseMapping;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Writable copies of the ranges that the guest only reads, by guest-physical address, which
-/// live while the ranges are mapped. hvdrv pins memory for writing, which a read-only mapping in
-/// the VMM refuses, as OpenVMM's mappings of ROM are; so hv maps a copy, read only for the guest.
+/// Writable copies of the ranges that the guest only reads, which live while the ranges are
+/// mapped. hvdrv pins memory for writing, which a read-only mapping in the VMM refuses, as
+/// OpenVMM's mappings of ROM are; so hv maps a copy, read only for the guest.
 #[derive(Default)]
-pub(crate) struct ReadOnlyCopies(Mutex<BTreeMap<u64, SparseMapping>>);
+pub(crate) struct ReadOnlyCopies(Mutex<Vec<ReadOnlyCopy>>);
+
+/// A copy of a read-only range, mapped at `gpa`.
+struct ReadOnlyCopy {
+    gpa: u64,
+    copy: SparseMapping,
+}
 
 impl virt::PartitionMemoryMapper for HvPartition {
     // Device regions change their mappings while they're mapped, which pinned memory doesn't
@@ -51,10 +61,10 @@ impl virt::PartitionMemoryMap for HvPartitionInner {
     /// Maps the range, or a copy of it if the guest may not write it.
     ///
     /// # Safety
-    /// As the trait says, and as libhv's `map_gpa_range` requires: the VMM's memory stays mapped,
-    /// unchanged, and no Rust reference covers it, until the range is unmapped or the partition
-    /// goes. That includes every change to the VMM's mapping of any part of the range, since
-    /// hvdrv pins the pages behind it.
+    /// The trait's contract, which matches libhv's `map_gpa_range`: the VMM's memory stays
+    /// reserved, is neither unmapped nor remapped (this partition doesn't support device memory),
+    /// and no Rust reference covers it, until the range is unmapped or the partition goes. A
+    /// read-only range's source must also stay unchanged while it's mapped, since hv maps a copy.
     unsafe fn map_range(
         &self,
         data: *mut u8,
@@ -68,8 +78,8 @@ impl virt::PartitionMemoryMap for HvPartitionInner {
             executable: exec,
         };
         if writable {
-            // SAFETY: The caller keeps the memory mapped, unchanged, and unreferenced until it
-            // unmaps the range or drops the partition.
+            // SAFETY: The caller keeps the memory reserved, mapped as it is, and unreferenced
+            // until it unmaps the range or drops the partition.
             unsafe { self.partition.map_gpa_range(data, size, addr, flags)? };
             return Ok(());
         }
@@ -82,15 +92,19 @@ impl virt::PartitionMemoryMap for HvPartitionInner {
         // SAFETY: The copy stays mapped, unchanged, and unreferenced until `unmap_range` unmaps
         // the range and drops it, or until the partition goes, before the copies.
         unsafe { (self.partition).map_gpa_range(copy.as_ptr().cast(), size, addr, flags)? };
-        self.read_only.0.lock().insert(addr, copy);
+        (self.read_only.0.lock()).push(ReadOnlyCopy { gpa: addr, copy });
+        tracing::info!(gpa = addr, size, "mapped a read-only range from a copy");
         Ok(())
     }
 
     fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
         self.partition.unmap_gpa_range(addr, size)?;
-        // The range covers each of its mappings whole, so the copies are in it or outside it.
+        // hvdrv unmaps only whole mappings, so a copy is either in the range, and unmapped, or
+        // outside it. A copy that isn't wholly in it stays, rather than go while hv maps it.
         let end = addr.saturating_add(size);
-        (self.read_only.0.lock()).retain(|&gpa, _| gpa < addr || gpa >= end);
+        (self.read_only.0.lock()).retain(|ReadOnlyCopy { gpa, copy }| {
+            *gpa < addr || gpa.saturating_add(copy.len() as u64) > end
+        });
         Ok(())
     }
 }
