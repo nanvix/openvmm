@@ -5,9 +5,12 @@
 //! (OpenVMM's `--hv`): its CPUID leaves, its synthetic MSRs, and its reference time.
 //!
 //! The interface offers what the VMM emulates so far: the hypercall page, the VP index, the
-//! reference counter, and the invariant-TSC control. With the last, Linux keeps the TSC as its
-//! clock source, rather than the reference counter, which reads through an exit. The synthetic
-//! interrupt controller, its timers, the reference TSC page, and the hypercalls come later.
+//! reference counter, the TSC's and the APIC timer's frequencies, and the invariant-TSC control.
+//! With the frequencies, Linux takes the TSC's and the APIC timer's without calibrating them
+//! against the PIT or the PM timer, whose reads exit; with the invariant-TSC control, it keeps the
+//! TSC as its clock source, rather than the reference counter, which reads through an exit too.
+//! The synthetic interrupt controller, its timers, the reference TSC page, and the hypercalls come
+//! later.
 
 #[cfg(test)]
 mod tests;
@@ -33,14 +36,18 @@ const MAX_CPUS: u32 = 2048;
 /// offers it already, so the MSR only takes the guest's request.
 pub(crate) const MSR_TSC_INVARIANT_CONTROL: u32 = 0x4000_0118;
 
-/// What the interface offers.
-const FEATURES: HvFeatures = HvFeatures::new().with_privileges(
-    HvPartitionPrivilege::new()
-        .with_access_partition_reference_counter(true)
-        .with_access_hypercall_msrs(true)
-        .with_access_vp_index(true)
-        .with_access_tsc_invariant_controls(true),
-);
+/// What the interface offers. hv's leaf 4000_0005h gives the TSC's frequency, and the VMM's APIC
+/// answers its timer's (`HV_X64_MSR_APIC_FREQUENCY`).
+const FEATURES: HvFeatures = HvFeatures::new()
+    .with_privileges(
+        HvPartitionPrivilege::new()
+            .with_access_partition_reference_counter(true)
+            .with_access_hypercall_msrs(true)
+            .with_access_vp_index(true)
+            .with_access_frequency_msrs(true)
+            .with_access_tsc_invariant_controls(true),
+    )
+    .with_frequency_regs_available(true);
 
 /// The interface's CPUID leaves: its vendor and signature, and what it offers.
 pub(crate) fn cpuid_leaves() -> Vec<CpuidLeaf> {

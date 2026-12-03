@@ -16,6 +16,7 @@ mod tests;
 
 use crate::hv1;
 use crate::vp::HvProcessor;
+use hvdef::HV_X64_MSR_APIC_FREQUENCY;
 use libhv::hv_abi::hypercall::Status;
 use libhv::hv_abi::register::RegisterName;
 use virt::io::CpuIo;
@@ -138,6 +139,8 @@ impl HvProcessor<'_> {
                 self.apic_msr_read(dev, msr)?
             }
             X86X_MSR_MTRR_CAP => MTRR_CAP,
+            // With the HV#1 interface, the APIC answers its timer's frequency.
+            HV_X64_MSR_APIC_FREQUENCY if self.apic.hv.is_some() => self.apic_msr_read(dev, msr)?,
             HV1_MSRS_FIRST..=HV1_MSRS_LAST => {
                 let hv = self.apic.hv.as_ref().ok_or(MsrError::Unknown)?;
                 match msr {
@@ -175,6 +178,9 @@ impl HvProcessor<'_> {
         }
         match msr {
             X86X_MSR_APIC_BASE | X2APIC_MSR_BASE..=X2APIC_MSR_END => {
+                self.apic_msr_write(dev, msr, value)?
+            }
+            HV_X64_MSR_APIC_FREQUENCY if self.apic.hv.is_some() => {
                 self.apic_msr_write(dev, msr, value)?
             }
             HV1_MSRS_FIRST..=HV1_MSRS_LAST => {
