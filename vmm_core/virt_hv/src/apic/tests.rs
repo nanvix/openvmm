@@ -27,6 +27,7 @@ use virt::Partition;
 use virt::VpHaltReason;
 use virt::VpIndex;
 use virt::X86Partition;
+use virt::io::CpuIo;
 use virt::irqcon::MsiRequest;
 use virt::x86::MsrError;
 use virt::x86::vp;
