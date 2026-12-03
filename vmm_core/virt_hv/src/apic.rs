@@ -83,7 +83,7 @@ impl virt::X86Partition for HvPartition {
 
     // hv partitions have only VTL0: `new_partition` refuses VTL2.
     fn pulse_lint(&self, vp_index: VpIndex, vtl: Vtl, lint: u8) {
-        debug_assert_eq!(vtl, Vtl::Vtl0);
+        assert_eq!(vtl, Vtl::Vtl0);
         let inner = &self.inner;
         inner.apics.lint(vp_index, lint.into(), |vp| inner.wake(vp));
     }
@@ -135,8 +135,9 @@ impl HvProcessor<'_> {
             control.interrupt_window = 0;
             control.nmi_window = 0;
             control.interrupt_priority = 0;
-            // An event that a cancelled dispatch didn't deliver waits there for the next one.
-            if !control.injection.is_pending() {
+            // An event that a cancelled dispatch didn't deliver waits there for the next one, and a
+            // VP that waits for a SIPI takes none: they wait in the APIC.
+            if !state.startup_suspend && !control.injection.is_pending() {
                 if state.nmi_pending {
                     if can_take_nmi {
                         control.injection = PendingInterruption::new(PendingInterruption::NMI, 2);
