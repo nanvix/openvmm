@@ -254,8 +254,14 @@ impl<D: CpuIo> EmulatorSupport for Emulation<'_, '_, D> {
             .expect("hv takes the emulator's exceptions");
     }
 
-    fn is_gpa_mapped(&self, gpa: u64, _write: bool) -> bool {
-        let ram = self.processor.partition.mem_layout.ram();
+    fn is_gpa_mapped(&self, gpa: u64, write: bool) -> bool {
+        let partition = self.processor.partition;
+        // The guest only reads a read-only range, such as ROM, which hv maps from a copy of guest
+        // memory: its writes go to the devices, as `virt_whp` sends them, and not to the source.
+        if partition.read_only.contains(gpa) {
+            return !write;
+        }
+        let ram = partition.mem_layout.ram();
         ram.iter().any(|ram| ram.range.contains_addr(gpa))
     }
 

@@ -1,6 +1,10 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
+// UNSAFETY: Mapping a read-only range of the test's memory into a partition, which the memory
+// outlives.
+#![expect(unsafe_code)]
+
 use crate::HvPartition;
 use crate::HvProcessorBinder;
 use crate::kick;
@@ -25,6 +29,7 @@ use libhv_fake::message;
 use pal::unix::pthread::Pthread;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use sparse_mmap::SparseMapping;
 use std::cell::RefCell;
 use std::io;
 use std::sync::Arc;
@@ -33,6 +38,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use virt::BindProcessor;
 use virt::Partition;
+use virt::PartitionMemoryMapper;
 use virt::Processor;
 use virt::StopVpSource;
 use virt::VpHaltReason;
@@ -43,6 +49,9 @@ use x86emu::Gp;
 
 /// An MMIO address: outside the tests' 1 MiB of RAM.
 const MMIO: u64 = 0xfed0_0000;
+
+/// A page of ROM, which OpenVMM maps read only over RAM, as for the PCAT BIOS.
+const ROM: u64 = 0xf_0000;
 
 /// A partition with one VP on a fake hv, and the fake's ID for it.
 async fn one_vp(driver: &DefaultDriver) -> (FakeHv, u64, HvPartition, HvProcessorBinder) {
@@ -408,6 +417,46 @@ async fn emulates_mmio(driver: DefaultDriver) {
     assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
     let dword = 0x1234_5678u32.to_le_bytes().to_vec();
     assert_eq!(*dev.mmio.borrow(), [(MMIO, dword)]);
+    assert!(dev.errors.borrow().is_empty());
+}
+
+// Test: Map a read-only page over RAM, as OpenVMM maps ROM, and run a VP in 32-bit protected mode
+//       that writes to it (`mov [ebx], eax`), which hv's mapping denies, and triple faults.
+// Expected: The emulator gives the write to the devices, not to guest memory, and the instruction
+//       completes.
+#[async_test]
+async fn sends_writes_to_read_only_memory_to_the_devices(driver: DefaultDriver) {
+    let rom = SparseMapping::new(0x1000).unwrap();
+    rom.alloc(0, 0x1000).unwrap();
+    let (fake, id, partition, mut binder) = one_vp(&driver).await;
+    // SAFETY: The ROM stays mapped, and unchanged, while the partition maps it.
+    unsafe {
+        let mapper = partition.memory_mapper(Vtl::Vtl0);
+        mapper
+            .map_range(rom.as_ptr().cast(), 0x1000, ROM, false, false)
+            .unwrap();
+    }
+    let mut write = memory(AccessType::WRITE, 0x1000, ROM, &[0x89, 0x03]);
+    write.header.kind = MessageType::GPA_INTERCEPT;
+    fake.on_run(id, 0, move |run| {
+        flat(run.registers, false);
+        run.registers.rip = 0x1000;
+        run.registers.gp[Gp::RAX as usize] = 0x1234_5678;
+        run.registers.gp[Gp::RBX as usize] = ROM;
+        *run.message = write;
+    });
+    fake.on_run(id, 0, |run| {
+        assert_eq!(run.registers.rip, 0x1002);
+        *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
+    });
+    let dev = Devices::default();
+    let reason = run(&mut binder, &dev).await;
+    assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
+    let dword = 0x1234_5678u32.to_le_bytes().to_vec();
+    assert_eq!(*dev.mmio.borrow(), [(ROM, dword)]);
+    let mut memory = [0; 4];
+    partition.inner.gm.read_at(ROM, &mut memory).unwrap();
+    assert_eq!(memory, [0; 4]);
     assert!(dev.errors.borrow().is_empty());
 }
 
