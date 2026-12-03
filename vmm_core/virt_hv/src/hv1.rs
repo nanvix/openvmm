@@ -62,12 +62,12 @@ const FEATURES: HvFeatures = HvFeatures::new()
             .with_access_vp_index(true)
             .with_access_synic_msrs(true)
             .with_access_synthetic_timer_msrs(true)
-            .with_access_frequency_msrs(true)
+            .with_access_frequency_msrs(false)
             .with_access_tsc_invariant_controls(true)
             .with_post_messages(true)
             .with_signal_events(true),
     )
-    .with_frequency_regs_available(true)
+    .with_frequency_regs_available(false)
     .with_direct_synthetic_timers(true);
 
 /// The interface's CPUID leaves: its vendor and signature, and what it offers.

@@ -209,7 +209,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
         // HV#1 interface, the APICs answer their timer's frequency.
         let apics = virt_support_apic::LocalApicSet::builder()
             .x2apic_capable(caps.x2apic)
-            .hyperv_enlightenments(hv1)
+            .hyperv_enlightenments(false)
             .build();
         let mut vps = Vec::new();
         for vp_info in topology.vps_arch() {
