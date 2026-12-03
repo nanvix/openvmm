@@ -6,6 +6,7 @@
 
 use crate::Error;
 use crate::emulate::Intercept;
+use crate::msr::MsrFault;
 use crate::vp::HvProcessor;
 use hvdef::Vtl;
 use libhv::Exit;
@@ -15,6 +16,8 @@ use libhv::hv_abi::message::InterceptHeader;
 use libhv::hv_abi::message::InterruptionDeliverable;
 use libhv::hv_abi::message::IoPortIntercept;
 use libhv::hv_abi::message::MsrIntercept;
+use libhv::hv_abi::register::PendingException;
+use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::run_page::RegisterPage;
 use virt::VpHaltReason;
 use virt::io::CpuIo;
@@ -27,6 +30,10 @@ const IO_STRING: u8 = 1 << 3;
 const IO_REP: u8 = 1 << 4;
 /// RAX, in the register page's general-purpose registers.
 const RAX: usize = 0;
+/// RDX, in the register page's general-purpose registers.
+const RDX: usize = 2;
+/// The general-protection exception's vector.
+const GP: u8 = 13;
 
 impl HvProcessor<'_> {
     /// Handles the exit that ended the last dispatch.
@@ -97,15 +104,52 @@ impl HvProcessor<'_> {
         Ok(())
     }
 
-    // The handlers below fail cleanly until the VMM's APIC, MSRs, and hypercalls fill them in.
+    // Hypercall, HLT, and interruption-deliverable exits fail cleanly until the VMM's APIC and
+    // hypercalls fill them in.
 
-    /// `RDMSR` or `WRMSR` of an MSR outside the partition's policy.
+    /// `RDMSR` or `WRMSR` of an MSR outside the partition's policy, which the VMM answers, or
+    /// fails with #GP.
     async fn handle_msr(
         &mut self,
         dev: &impl CpuIo,
-        _exit: &MsrIntercept,
+        exit: &MsrIntercept,
     ) -> Result<(), VpHaltReason> {
-        Err(unhandled(dev, "MSR"))
+        let result = if exit.header.access_type == AccessType::WRITE {
+            let value = (exit.rax & 0xffff_ffff) | (exit.rdx << 32);
+            self.write_msr(dev, exit.msr, value)
+        } else {
+            self.read_msr(dev, exit.msr).map(|value| {
+                self.set_gp(RAX, value & 0xffff_ffff);
+                self.set_gp(RDX, value >> 32);
+            })
+        };
+        match result {
+            Ok(()) => self.complete_instruction(&exit.header),
+            Err(MsrFault::Gp(error)) => {
+                tracing::debug!(msr = exit.msr, ?error, "the MSR access fails with #GP");
+                self.inject_exception(GP, Some(0))
+                    .map_err(|e| dev.fatal_error(e.into()))?;
+            }
+            Err(MsrFault::Hv(error)) => return Err(dev.fatal_error(Error::Hv(error).into())),
+        }
+        Ok(())
+    }
+
+    /// Has hv deliver exception `vector`, with `error_code` if it has one, at the VP's next entry,
+    /// in place of the instruction that exited, whose RIP stays.
+    pub(crate) fn inject_exception(
+        &mut self,
+        vector: u8,
+        error_code: Option<u32>,
+    ) -> Result<(), Error> {
+        let mut event =
+            PendingException::PENDING | u128::from(vector) << PendingException::VECTOR_SHIFT;
+        if let Some(code) = error_code {
+            event |= PendingException::DELIVER_ERROR_CODE
+                | u128::from(code) << PendingException::ERROR_CODE_SHIFT;
+        }
+        (self.vp).set_registers(&[RegisterName::PENDING_EVENT0], &[event])?;
+        Ok(())
     }
 
     /// A Hyper-V hypercall.

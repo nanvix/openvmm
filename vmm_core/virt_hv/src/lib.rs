@@ -17,6 +17,7 @@ mod emulate;
 mod exit;
 mod kick;
 mod memory;
+mod msr;
 mod state;
 mod vp;
 
