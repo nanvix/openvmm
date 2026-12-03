@@ -28,30 +28,40 @@ mod tests;
 use crate::HvPartition;
 use crate::HvPartitionInner;
 use hvdef::Vtl;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use sparse_mmap::SparseMapping;
 use std::sync::Arc;
 
-/// Writable copies of the ranges that the guest only reads, which live while the ranges are
-/// mapped. hvdrv pins memory for writing, which a read-only mapping in the VMM refuses, as
-/// OpenVMM's mappings of ROM are; so hv maps a copy, read only for the guest.
+/// The ranges that the partition maps, which the instruction emulator accesses in guest memory,
+/// where the others are MMIO. Each range that the guest may not write keeps the copy that hv maps
+/// for it while it's mapped: hvdrv pins memory for writing, which a read-only mapping in the VMM
+/// refuses, as OpenVMM's mappings of ROM are; so hv maps a copy, read only for the guest.
 #[derive(Default)]
-pub(crate) struct ReadOnlyCopies(Mutex<Vec<ReadOnlyCopy>>);
+pub(crate) struct Mappings(RwLock<Vec<Mapping>>);
 
-/// A copy of a read-only range, mapped at `gpa`.
-struct ReadOnlyCopy {
+/// A range of `size` bytes mapped at `gpa`.
+struct Mapping {
     gpa: u64,
-    copy: SparseMapping,
+    size: u64,
+    /// The copy that hv maps if the guest may not write the range.
+    copy: Option<SparseMapping>,
 }
 
-impl ReadOnlyCopies {
-    /// Whether a read-only range covers `gpa`.
-    pub(crate) fn contains(&self, gpa: u64) -> bool {
-        let copies = self.0.lock();
-        copies.iter().any(|ReadOnlyCopy { gpa: start, copy }| {
-            gpa.checked_sub(*start)
-                .is_some_and(|offset| offset < copy.len() as u64)
-        })
+impl Mappings {
+    /// Whether the guest may write `gpa`, if the partition maps it.
+    pub(crate) fn writable(&self, gpa: u64) -> Option<bool> {
+        let mappings = self.0.read();
+        let mut covering = mappings.iter().filter(|mapping| {
+            gpa.checked_sub(mapping.gpa)
+                .is_some_and(|offset| offset < mapping.size)
+        });
+        covering.next().map(|mapping| mapping.copy.is_none())
+    }
+
+    /// Records the range of `size` bytes mapped at `gpa`, from `copy` if the guest may not write it.
+    fn add(&self, gpa: u64, size: usize, copy: Option<SparseMapping>) {
+        let size = size as u64;
+        self.0.write().push(Mapping { gpa, size, copy });
     }
 }
 
@@ -92,6 +102,7 @@ impl virt::PartitionMemoryMap for HvPartitionInner {
             // SAFETY: The caller keeps the memory reserved, mapped as it is, and unreferenced
             // until it unmaps the range or drops the partition.
             unsafe { self.partition.map_gpa_range(data, size, addr, flags)? };
+            self.mappings.add(addr, size, None);
             return Ok(());
         }
         let copy = SparseMapping::new(size)?;
@@ -103,19 +114,19 @@ impl virt::PartitionMemoryMap for HvPartitionInner {
         // SAFETY: The copy stays mapped, unchanged, and unreferenced until `unmap_range` unmaps
         // the range and drops it, or until the partition goes, before the copies.
         unsafe { (self.partition).map_gpa_range(copy.as_ptr().cast(), size, addr, flags)? };
-        (self.read_only.0.lock()).push(ReadOnlyCopy { gpa: addr, copy });
+        self.mappings.add(addr, size, Some(copy));
         tracing::info!(gpa = addr, size, "mapped a read-only range from a copy");
         Ok(())
     }
 
     fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
         self.partition.unmap_gpa_range(addr, size)?;
-        // hvdrv unmaps only whole mappings, so a copy is either in the range, and unmapped, or
-        // outside it. A copy that isn't wholly in it stays, rather than go while hv maps it.
+        // hvdrv unmaps only whole mappings, so a mapping is either in the range, and unmapped, or
+        // outside it. One that isn't wholly in it stays, rather than lose its copy while hv maps
+        // it.
         let end = addr.saturating_add(size);
-        (self.read_only.0.lock()).retain(|ReadOnlyCopy { gpa, copy }| {
-            *gpa < addr || gpa.saturating_add(copy.len() as u64) > end
-        });
+        (self.mappings.0.write())
+            .retain(|Mapping { gpa, size, .. }| *gpa < addr || gpa.saturating_add(*size) > end);
         Ok(())
     }
 }
