@@ -83,7 +83,10 @@ impl virt::X86Partition for HvPartition {
 
     // hv partitions have only VTL0: `new_partition` refuses VTL2.
     fn pulse_lint(&self, vp_index: VpIndex, vtl: Vtl, lint: u8) {
-        assert_eq!(vtl, Vtl::Vtl0);
+        if vtl != Vtl::Vtl0 {
+            tracing::warn!(?vtl, "no VTL but VTL0 to pulse a LINT in");
+            return;
+        }
         let inner = &self.inner;
         inner.apics.lint(vp_index, lint.into(), |vp| inner.wake(vp));
     }
