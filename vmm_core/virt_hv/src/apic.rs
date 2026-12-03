@@ -81,7 +81,9 @@ impl virt::X86Partition for HvPartition {
         self.inner.clone()
     }
 
-    fn pulse_lint(&self, vp_index: VpIndex, _vtl: Vtl, lint: u8) {
+    // hv partitions have only VTL0: `new_partition` refuses VTL2.
+    fn pulse_lint(&self, vp_index: VpIndex, vtl: Vtl, lint: u8) {
+        debug_assert_eq!(vtl, Vtl::Vtl0);
         let inner = &self.inner;
         inner.apics.lint(vp_index, lint.into(), |vp| inner.wake(vp));
     }
@@ -172,7 +174,7 @@ impl HvProcessor<'_> {
                 }
             }
 
-            let waits = state.startup_suspend || state.halted && !control.injection.is_pending();
+            let waits = state.startup_suspend || (state.halted && !control.injection.is_pending());
             // Polling the timer also arms its wake, which kicks a running VP.
             match state.vmtime.poll_timeout(cx) {
                 Poll::Ready(_) => continue,

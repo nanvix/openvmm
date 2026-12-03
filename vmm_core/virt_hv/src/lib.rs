@@ -250,7 +250,9 @@ impl virt::Partition for HvPartition {
         None
     }
 
-    fn request_msi(&self, _vtl: Vtl, request: MsiRequest) {
+    // hv partitions have only VTL0: `new_partition` refuses VTL2.
+    fn request_msi(&self, vtl: Vtl, request: MsiRequest) {
+        debug_assert_eq!(vtl, Vtl::Vtl0);
         self.inner.request_msi(request);
     }
 
