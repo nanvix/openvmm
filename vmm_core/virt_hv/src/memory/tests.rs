@@ -57,6 +57,10 @@ async fn maps_and_unmaps_guest_memory(driver: DefaultDriver) {
         (mapping.gpa, mapping.size, mapping.user_address),
         (0x20_0000, 0x1000, second)
     );
+    // The partition's record of its mappings, which the instruction emulator reads, agrees.
+    let mappings = &partition.inner.mappings;
+    assert_eq!(mappings.writable(0x10_0000), None);
+    assert_eq!(mappings.writable(0x20_0fff), Some(true));
 }
 
 // Test: Map a page that the VMM maps read only, from a memfd, as OpenVMM maps ROM, for the guest
@@ -93,8 +97,9 @@ async fn maps_read_only_memory_from_a_copy(driver: DefaultDriver) {
     // SAFETY: The copy stays mapped, and unchanged, until the unmap below.
     let copy = unsafe { std::slice::from_raw_parts(mapping.user_address as *const u8, 4) };
     assert_eq!(copy, b"rom!");
+    assert_eq!(partition.inner.mappings.writable(0xf_0000), Some(false));
     mapper.unmap_range(0xf_0000, 0x1000).unwrap();
 
     assert!(fake.mappings(id).is_empty());
-    assert!(partition.inner.read_only.0.lock().is_empty());
+    assert!(partition.inner.mappings.0.read().is_empty());
 }

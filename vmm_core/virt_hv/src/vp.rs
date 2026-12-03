@@ -174,6 +174,22 @@ impl HvProcessor<'_> {
     pub(crate) fn vp_index(&self) -> VpIndex {
         VpIndex::new(self.vp.index().0)
     }
+
+    /// The base of the APIC's page while the APIC decodes xAPIC MMIO, whose accesses the
+    /// instruction emulator then hands to [`Self::apic_read`] and [`Self::apic_write`].
+    pub(crate) fn apic_base(&self) -> Option<u64> {
+        None
+    }
+
+    /// Reads the APIC's page at `address`.
+    pub(crate) fn apic_read(&mut self, _dev: &impl CpuIo, _address: u64, _data: &mut [u8]) {
+        unreachable!("the APIC has no page")
+    }
+
+    /// Writes the APIC's page at `address`.
+    pub(crate) fn apic_write(&mut self, _dev: &impl CpuIo, _address: u64, _data: &[u8]) {
+        unreachable!("the APIC has no page")
+    }
 }
 
 /// Records the thread that runs the VP, for kicks, with the kick signal unblocked, until `run_vp`
