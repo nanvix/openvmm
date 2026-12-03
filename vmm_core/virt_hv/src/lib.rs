@@ -15,6 +15,7 @@
 mod cpuid;
 mod exit;
 mod kick;
+mod memory;
 mod state;
 mod vp;
 
@@ -193,6 +194,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             partition: self.partition,
             caps,
             vps: vps.iter().map(|_| Arc::new(HvVpInner::new())).collect(),
+            read_only: Default::default(),
         });
         let binders = vps
             .into_iter()
@@ -218,6 +220,9 @@ struct HvPartitionInner {
     /// The VPs, by index.
     #[inspect(skip)]
     vps: Vec<Arc<HvVpInner>>,
+    /// The copies of the read-only ranges mapped into the partition, which outlive it.
+    #[inspect(skip)]
+    read_only: memory::ReadOnlyCopies,
 }
 
 impl virt::Partition for HvPartition {

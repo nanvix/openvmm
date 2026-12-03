@@ -102,7 +102,14 @@ impl PartitionMapper {
         match self.mapper.process() {
             None => {
                 // SAFETY: Mapper will ensure the VA range is reserved (but not
-                // necessarily mapped) for its lifetime.
+                // necessarily mapped) for its lifetime. A region's VA mappings
+                // change while the region is mapped only for device regions
+                // (`DeviceMemoryMapper`), which `validate_region` refuses for a
+                // partition that doesn't support device memory; other regions
+                // are unmapped from the partitions before their VA mappings go
+                // (`RegionManagerTaskInner::disable_region`). OpenVMM reaches guest
+                // memory only through `GuestMemory`, whose accessors use raw
+                // pointers and atomics, never references to plain bytes.
                 unsafe { partition.map_range(data, size, addr, params.writable, params.executable) }
             }
             Some(process) => {
