@@ -10222,6 +10222,8 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "build_rs_guest_arch",
+ "chipset",
+ "chipset_device",
  "guestmem",
  "hvdef",
  "inspect",

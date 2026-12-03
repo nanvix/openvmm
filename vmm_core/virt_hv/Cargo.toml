@@ -7,6 +7,8 @@ edition.workspace = true
 rust-version.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+chipset.workspace = true
+chipset_device.workspace = true
 guestmem.workspace = true
 hvdef.workspace = true
 inspect = { workspace = true, features = ["std"] }

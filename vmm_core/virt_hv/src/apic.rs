@@ -33,6 +33,15 @@ use x86defs::RFlags;
 
 /// The lowest vector that hv injects as an external interrupt: lower ones are exceptions'.
 const MIN_EXTERNAL_VECTOR: u8 = 16;
+/// The PICs' command ports, which take their EOIs.
+const PRIMARY_PIC_COMMAND: u16 = 0x20;
+const SECONDARY_PIC_COMMAND: u16 = 0xa0;
+/// OCW2's specific EOI, for the line in its low 3 bits.
+const SPECIFIC_EOI: u8 = 0x60;
+/// A PIC's line, in the low bits of its vectors.
+const PIC_LINE_MASK: u8 = 0b111;
+/// The primary PIC's line from the secondary.
+const PIC_CASCADE_LINE: u8 = 2;
 
 /// A VP's APIC, and the VP's activity that goes with it.
 pub(crate) struct ApicState {
@@ -45,6 +54,9 @@ pub(crate) struct ApicState {
     startup_suspend: bool,
     nmi_pending: bool,
     extint_pending: bool,
+    /// The vector of a PIC interrupt that the scan dropped, which the run loop then ends in the
+    /// PIC.
+    dropped_pic_vector: Option<u8>,
 }
 
 impl ApicState {
@@ -56,6 +68,7 @@ impl ApicState {
             startup_suspend: !vp.base.is_bsp(),
             nmi_pending: false,
             extint_pending: false,
+            dropped_pic_vector: None,
         }
     }
 
@@ -110,9 +123,11 @@ impl IoApicRouting for HvPartitionInner {
 
 impl HvProcessor<'_> {
     /// Prepares the VP's next dispatch with an event from its APIC, and says whether to dispatch:
-    /// `Ready(Ok(()))` dispatches the VP; `Pending` waits for a wake, as a halted VP or one that
-    /// waits for a SIPI does, or for the APIC's timer, through `cx`. `scan_requested` says whether
-    /// [`HvVpInner::wake`](crate::vp::HvVpInner::wake) asked for a scan since the last one.
+    /// `Ready(Ok(()))` dispatches the VP, once the run loop has ended the PIC interrupt that the
+    /// scan dropped, if any ([`Self::end_dropped_pic_interrupt`]); `Pending` waits for a wake, as
+    /// a halted VP or one that waits for a SIPI does, or for the APIC's timer, through `cx`.
+    /// `scan_requested` says whether [`HvVpInner::wake`](crate::vp::HvVpInner::wake) asked for a
+    /// scan since the last one.
     pub(crate) fn scan(
         &mut self,
         dev: &impl CpuIo,
@@ -169,12 +184,14 @@ impl HvProcessor<'_> {
                         match dev.acknowledge_pic_interrupt() {
                             // hv injects external interrupts from vector 16 on, so the interrupt
                             // of a PIC whose guest put its vectors below, as a real-mode BIOS
-                            // does, is lost.
+                            // does, is lost. The acknowledge put it in service, though, so the run
+                            // loop ends it in the PIC, as the guest's EOI would.
                             Some(vector) if vector < MIN_EXTERNAL_VECTOR => {
                                 tracelimit::warn_ratelimited!(
                                     vector,
                                     "dropped the PIC's interrupt, whose vector hv can't inject"
                                 );
+                                state.dropped_pic_vector = Some(vector);
                             }
                             Some(vector) => {
                                 let kind = PendingInterruption::EXTERNAL_INTERRUPT;
@@ -204,6 +221,10 @@ impl HvProcessor<'_> {
                 }
             }
 
+            // The run loop ends a dropped PIC interrupt before the VP runs or waits.
+            if state.dropped_pic_vector.is_some() {
+                return Poll::Ready(Ok(()));
+            }
             let waits = state.startup_suspend || (state.halted && !control.injection.is_pending());
             // Polling the timer also arms its wake, which kicks a running VP. A timer that expired
             // since the APIC's scan takes one more scan, which counts every tick that it missed as
@@ -221,5 +242,32 @@ impl HvProcessor<'_> {
                 Poll::Ready(_) => return Poll::Ready(Ok(())),
             }
         }
+    }
+
+    /// Ends the PIC interrupt that the scan dropped, if any, as the guest's EOI would have, so
+    /// that it doesn't hold back the PIC's interrupts of the same or a lower priority, and says
+    /// whether there was one.
+    ///
+    /// A specific EOI clears its line's in-service bit, or nothing if the line isn't in service,
+    /// as after an acknowledge in AEOI mode, so it can't end another interrupt. The vector doesn't
+    /// say which PIC gave it, unless its line is the cascade's, IRQ2, which only the secondary
+    /// gives: so the line gets an EOI in both PICs, and the primary's cascade line gets one too,
+    /// in case the secondary gave it. Without nested interrupts, the PIC that didn't give the
+    /// vector has nothing in service there.
+    pub(crate) async fn end_dropped_pic_interrupt(&mut self, dev: &impl CpuIo) -> bool {
+        let Some(vector) = self.apic.dropped_pic_vector.take() else {
+            return false;
+        };
+        let vp = self.vp_index();
+        let line = vector & PIC_LINE_MASK;
+        if line != PIC_CASCADE_LINE {
+            dev.write_io(vp, PRIMARY_PIC_COMMAND, &[SPECIFIC_EOI | line])
+                .await;
+        }
+        dev.write_io(vp, SECONDARY_PIC_COMMAND, &[SPECIFIC_EOI | line])
+            .await;
+        dev.write_io(vp, PRIMARY_PIC_COMMAND, &[SPECIFIC_EOI | PIC_CASCADE_LINE])
+            .await;
+        true
     }
 }
