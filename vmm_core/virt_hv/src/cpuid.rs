@@ -169,12 +169,11 @@ pub(crate) fn policy(
     vmm: &[CpuidLeaf],
     topology: &ProcessorTopology,
 ) -> Result<CpuidLeafSet, Error> {
-    let mut leaves = supported.base.leaves().to_vec();
-    leaves.extend_from_slice(vmm);
+    let mut overlay = vmm.to_vec();
     virt::x86::topology::topology_cpuid(
         topology,
         &|eax, ecx| supported.base.result(eax, ecx, &[0; 4]),
-        &mut leaves,
+        &mut overlay,
     )
     .map_err(Error::TopologyCpuid)?;
     let mut hidden_features = VersionAndFeaturesEcx::new().with_tsc_deadline_tmr(true);
@@ -182,7 +181,11 @@ pub(crate) fn policy(
         hidden_features.set_x2_apic(true);
     }
     let hidden = CpuidLeaf::new(CpuidFunction::VersionAndFeatures.0, [0; 4]);
-    leaves.push(hidden.masked([0, 0, hidden_features.into(), 0]));
+    overlay.push(hidden.masked([0, 0, hidden_features.into(), 0]));
+    let mut leaves = supported.base.leaves().to_vec();
+    for leaf in overlay {
+        leaves.extend(in_base_form(&supported.base, leaf));
+    }
     let mut leaves = CpuidLeafSet::new(leaves).into_leaves();
     for leaf in &mut leaves {
         let subleaf = leaf.index.unwrap_or(0);
@@ -190,6 +193,39 @@ pub(crate) fn policy(
         restrict(leaf.function, subleaf, &mut leaf.result, supported);
     }
     Ok(CpuidLeafSet::new(leaves))
+}
+
+/// `leaf`, which goes over the base, in the form that the base has its leaf in: hv answers a
+/// subleaf's entry before the leaf's entry for every subleaf, so the two forms mustn't mix. That's
+/// one entry for every subleaf if the base has one, as for leaf 01h, else one per subleaf that the
+/// base has, as for leaf 07h. A leaf that the base doesn't have keeps its form.
+fn in_base_form(base: &CpuidLeafSet, leaf: CpuidLeaf) -> Vec<CpuidLeaf> {
+    let subleaves: Vec<_> = (base.leaves().iter())
+        .filter(|base| base.function == leaf.function)
+        .map(|base| base.index)
+        .collect();
+    if subleaves.contains(&None) {
+        vec![CpuidLeaf {
+            index: None,
+            ..leaf
+        }]
+    } else if leaf.index.is_none() && !subleaves.is_empty() {
+        let each = |index| CpuidLeaf { index, ..leaf };
+        subleaves.into_iter().map(each).collect()
+    } else {
+        vec![leaf]
+    }
+}
+
+/// What hv answers at `leaf` and `subleaf` from a VP's table of `policy`'s leaves, but for the
+/// APIC IDs: the entry for the subleaf, else the leaf's entry for every subleaf, else zeros.
+pub(crate) fn answer(policy: &CpuidLeafSet, leaf: u32, subleaf: u32) -> [u32; 4] {
+    let entry = |index| (policy.leaves().iter()).find(|l| l.function == leaf && l.index == index);
+    let mut result = [0; 4];
+    if let Some(entry) = entry(Some(subleaf)).or_else(|| entry(None)) {
+        entry.apply(&mut result);
+    }
+    result
 }
 
 /// Clears from `result`, of leaf `leaf` and subleaf `subleaf`, what hv doesn't support for
@@ -228,7 +264,9 @@ fn restrict(leaf: u32, subleaf: u32, result: &mut [u32; 4], supported: [u32; 4])
 /// 1Fh.
 pub(crate) fn vp_entries(policy: &CpuidLeafSet, vp: &X86VpInfo) -> Vec<CpuidEntry> {
     let entry = |leaf: &CpuidLeaf| {
-        let [eax, mut ebx, ecx, mut edx] = leaf.result;
+        let mut result = [0; 4];
+        leaf.apply(&mut result);
+        let [eax, mut ebx, ecx, mut edx] = result;
         match CpuidFunction(leaf.function) {
             CpuidFunction::VersionAndFeatures => ebx = ebx & 0x00ff_ffff | vp.apic_id << 24,
             CpuidFunction::ExtendedTopologyEnumeration

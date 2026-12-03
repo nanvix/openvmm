@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 use super::Supported;
+use super::answer;
+use super::in_base_form;
 use super::keys;
 use super::policy;
 use super::restrict;
@@ -9,6 +11,47 @@ use super::root_cpuid;
 use virt::CpuidLeaf;
 use virt::CpuidLeafSet;
 use vm_topology::processor::TopologyBuilder;
+
+// Test: Put three leaves in the base's form: one for leaf 01h's subleaf 0, one for leaf 07h's
+//       every subleaf, and one for a subleaf of a leaf that the base doesn't have.
+// Expected: the first becomes leaf 01h's entry for every subleaf, the second one entry per
+//       subleaf of leaf 07h in the base, and the third stays as it is.
+#[test]
+fn puts_leaves_in_the_bases_form() {
+    let base = CpuidLeafSet::new(vec![
+        CpuidLeaf::new(1, [0; 4]),
+        CpuidLeaf::new(7, [1, 0, 0, 0]).indexed(0),
+        CpuidLeaf::new(7, [0; 4]).indexed(1),
+    ]);
+    let keys = |leaf| {
+        let leaves = in_base_form(&base, leaf).into_iter();
+        leaves.map(|l| (l.function, l.index)).collect::<Vec<_>>()
+    };
+
+    assert_eq!(keys(CpuidLeaf::new(1, [0; 4]).indexed(0)), [(1, None)]);
+    assert_eq!(
+        keys(CpuidLeaf::new(7, [0; 4])),
+        [(7, Some(0)), (7, Some(1))]
+    );
+    let vmm = CpuidLeaf::new(0x4000_0001, [0; 4]).indexed(2);
+    assert_eq!(keys(vmm), [(0x4000_0001, Some(2))]);
+}
+
+// Test: Answer CPUID from a policy with an entry for a leaf's every subleaf and one for its
+//       subleaf 1.
+// Expected: as hv does, subleaf 1 gets its own entry, the other subleaves the leaf's, and other
+//       leaves zeros.
+#[test]
+fn answers_as_hv_does() {
+    let policy = CpuidLeafSet::new(vec![
+        CpuidLeaf::new(0x4000_0001, [1; 4]),
+        CpuidLeaf::new(0x4000_0001, [2; 4]).indexed(1),
+    ]);
+
+    assert_eq!(answer(&policy, 0x4000_0001, 1), [2; 4]);
+    assert_eq!(answer(&policy, 0x4000_0001, 0), [1; 4]);
+    assert_eq!(answer(&policy, 0x4000_0002, 0), [0; 4]);
+}
 
 // Test: Make the CPUID policy from a root and an hv that both report x2APIC and the
 //       TSC-deadline timer, for a topology with x2APIC.

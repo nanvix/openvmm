@@ -158,8 +158,9 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
     ) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
         let topology = self.config.processor_topology;
         let cpuid = cpuid::policy(&self.supported, config.cpuid, topology)?;
+        // The capabilities follow what the VPs see, so they read the policy as hv answers from it.
         let caps = virt::PartitionCapabilities::from_cpuid(topology, &mut |eax, ecx| {
-            cpuid.result(eax, ecx, &[0; 4])
+            cpuid::answer(&cpuid, eax, ecx)
         })
         .map_err(Error::Capabilities)?;
 

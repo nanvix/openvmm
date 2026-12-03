@@ -173,8 +173,10 @@ async fn takes_the_vmms_part_from_the_roots_cpuid(driver: DefaultDriver) {
     assert!(!copied(0xa) && !copied(0x4000_0000));
 }
 
-// Test: Build a partition whose topology has no x2APIC.
-// Expected: its VPs' CPUID hides x2APIC, and so do its capabilities.
+// Test: Build a partition whose topology has no x2APIC, with a VMM leaf for leaf 01h's subleaf 0
+//       that sets x2APIC and the TSC-deadline timer.
+// Expected: its VP's CPUID has one entry for leaf 01h, for every subleaf, without x2APIC or the
+//       TSC-deadline timer, and its capabilities agree.
 #[async_test]
 async fn hides_x2apic_without_it_in_the_topology(driver: DefaultDriver) {
     let fake = fake_hv();
@@ -182,11 +184,24 @@ async fn hides_x2apic_without_it_in_the_topology(driver: DefaultDriver) {
         .x2apic(X2ApicState::Unsupported)
         .build(1)
         .unwrap();
-    let (partition, _vps) = build(&driver, &fake, &topology, &[]).await.unwrap();
+    let features = X2APIC | TSC_DEADLINE;
+    let leaf = CpuidLeaf::new(1, [0, 0, features, 0]).masked([0, 0, features, 0]);
+    let (partition, _vps) = build(&driver, &fake, &topology, &[leaf.indexed(0)])
+        .await
+        .unwrap();
 
-    let id = fake.partitions()[0];
-    assert_eq!(entry(&fake.cpuid(id, 0), 1, 0).result.ecx & X2APIC, 0);
-    assert!(!virt::Partition::caps(&partition).x2apic);
+    let entries = fake.cpuid(fake.partitions()[0], 0);
+    let [leaf] = entries
+        .iter()
+        .filter(|entry| entry.leaf == 1)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("one entry for leaf 01h expected");
+    };
+    assert_eq!(leaf.flags & CpuidEntry::SUBLEAF_SIGNIFICANT, 0);
+    assert_eq!(leaf.result.ecx & features, 0);
+    let caps = virt::Partition::caps(&partition);
+    assert!(!caps.x2apic && !caps.tsc_deadline);
 }
 
 // Test: Ask for more VPs than hv allows a partition.
