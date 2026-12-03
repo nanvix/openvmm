@@ -104,8 +104,7 @@ impl HvProcessor<'_> {
         Ok(())
     }
 
-    // Hypercall, HLT, and interruption-deliverable exits fail cleanly until the VMM's APIC and
-    // hypercalls fill them in.
+    // Hypercall exits fail cleanly until the VMM's hypercalls fill them in.
 
     /// `RDMSR` or `WRMSR` of an MSR outside the partition's policy, which the VMM answers, or
     /// fails with #GP.
@@ -164,19 +163,21 @@ impl HvProcessor<'_> {
     /// `HLT`, which hv completed.
     async fn handle_halt(
         &mut self,
-        dev: &impl CpuIo,
+        _dev: &impl CpuIo,
         _exit: &InterceptHeader,
     ) -> Result<(), VpHaltReason> {
-        Err(unhandled(dev, "HLT"))
+        self.apic.halt();
+        Ok(())
     }
 
     /// The VP can take the kind of event whose window the run page requested.
     async fn handle_interruption_deliverable(
         &mut self,
-        dev: &impl CpuIo,
+        _dev: &impl CpuIo,
         _exit: &InterruptionDeliverable,
     ) -> Result<(), VpHaltReason> {
-        Err(unhandled(dev, "interruption-deliverable"))
+        // The next scan injects the event that waited for the window.
+        Ok(())
     }
 }
 

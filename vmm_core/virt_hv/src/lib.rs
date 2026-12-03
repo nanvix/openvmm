@@ -12,6 +12,7 @@
 
 #![cfg(all(target_os = "linux", guest_arch = "x86_64", guest_is_native))]
 
+mod apic;
 mod cpuid;
 mod emulate;
 mod exit;
@@ -35,7 +36,6 @@ use thiserror::Error;
 use virt::PartitionConfig;
 use virt::ProtoPartitionConfig;
 use virt::VpIndex;
-use virt::irqcon::IoApicRouting;
 use virt::irqcon::MsiRequest;
 use vmcore::reference_time::ReferenceTimeSource;
 use vp::HvVpInner;
@@ -186,11 +186,16 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
         .map_err(Error::Capabilities)?;
 
         // hv checks a VP's registers against its CPUID, so each VP gets its CPUID first.
+        let apics = virt_support_apic::LocalApicSet::builder()
+            .x2apic_capable(caps.x2apic)
+            .build();
         let mut vps = Vec::new();
         for vp_info in topology.vps_arch() {
-            let vp = self.partition.create_vp(vp_info.base.vp_index.index())?;
+            let index = vp_info.base.vp_index.index();
+            let vp = self.partition.create_vp(index)?;
             vp.set_cpuid(&cpuid::vp_entries(&cpuid, &vp_info))?;
-            vps.push(vp);
+            let vmtime = self.config.vmtime.access(format!("vp-{index}"));
+            vps.push((vp, apic::ApicState::new(&apics, &vp_info, vmtime)));
         }
         self.partition.finalize()?;
 
@@ -198,13 +203,17 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             partition: self.partition,
             caps,
             vps: vps.iter().map(|_| Arc::new(HvVpInner::new())).collect(),
+            apics,
+            irq_routes: Default::default(),
             mappings: Default::default(),
             gm: config.guest_memory.clone(),
         });
         let binders = vps
             .into_iter()
             .zip(&inner.vps)
-            .map(|(vp, vp_inner)| HvProcessorBinder::new(inner.clone(), vp_inner.clone(), vp))
+            .map(|((vp, apic), vp_inner)| {
+                HvProcessorBinder::new(inner.clone(), vp_inner.clone(), vp, apic)
+            })
             .collect();
         Ok((HvPartition { inner }, binders))
     }
@@ -225,6 +234,12 @@ struct HvPartitionInner {
     /// The VPs, by index.
     #[inspect(skip)]
     vps: Vec<Arc<HvVpInner>>,
+    /// The VPs' APICs, which the VMM emulates.
+    #[inspect(skip)]
+    apics: virt_support_apic::LocalApicSet,
+    /// The IOAPIC's routes: each IRQ's MSI.
+    #[inspect(skip)]
+    irq_routes: virt::irqcon::IrqRoutes,
     /// The ranges mapped into the partition, with the copies of those that the guest may not
     /// write, which outlive it.
     #[inspect(skip)]
@@ -243,8 +258,15 @@ impl virt::Partition for HvPartition {
         None
     }
 
-    // The partition has no APIC yet, so it takes no interrupts.
-    fn request_msi(&self, _vtl: Vtl, _request: MsiRequest) {}
+    // hv partitions have only VTL0: `new_partition` refuses VTL2.
+    fn request_msi(&self, vtl: Vtl, request: MsiRequest) {
+        if vtl != Vtl::Vtl0 {
+            let (address, data) = (request.address, request.data);
+            tracing::warn!(?vtl, address, data, "only VTL0 takes MSIs");
+            return;
+        }
+        self.inner.request_msi(request);
+    }
 
     fn caps(&self) -> &virt::PartitionCapabilities {
         &self.inner.caps
@@ -258,24 +280,6 @@ impl virt::Partition for HvPartition {
             None => tracing::warn!(vp_index = vp_index.index(), "yield requested for no VP"),
         }
     }
-}
-
-// Until the VMM's APIC comes, the partition takes no interrupts, as `request_msi` says.
-impl virt::X86Partition for HvPartition {
-    fn ioapic_routing(&self) -> Arc<dyn IoApicRouting> {
-        Arc::new(NoApic)
-    }
-
-    fn pulse_lint(&self, _vp_index: VpIndex, _vtl: Vtl, _lint: u8) {}
-}
-
-/// The IOAPIC's routes to the APIC, which the partition doesn't have yet.
-struct NoApic;
-
-impl IoApicRouting for NoApic {
-    fn set_irq_route(&self, _irq: u8, _request: Option<MsiRequest>) {}
-
-    fn assert_irq(&self, _irq: u8) {}
 }
 
 impl virt::PartitionAccessState for HvPartition {

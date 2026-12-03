@@ -312,15 +312,8 @@ async fn request_yield_kicks_the_vps_thread(driver: DefaultDriver) {
 // Expected: Each VP halts with a fatal error that names its exit.
 #[async_test]
 async fn fails_cleanly_at_other_exits(driver: DefaultDriver) {
-    let unhandled = [
-        (MessageType::HYPERCALL_INTERCEPT, "hypercall"),
-        (MessageType::X64_HALT, "HLT"),
-        (
-            MessageType::X64_INTERRUPTION_DELIVERABLE,
-            "interruption-deliverable",
-        ),
-    ]
-    .map(|(kind, exit)| (kind, format!("unhandled {exit} exit")));
+    let unhandled = [(MessageType::HYPERCALL_INTERCEPT, "hypercall")]
+        .map(|(kind, exit)| (kind, format!("unhandled {exit} exit")));
     let others = [
         (
             MessageType::INVALID_VP_REGISTER_VALUE,
