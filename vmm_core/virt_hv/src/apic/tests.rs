@@ -1,0 +1,256 @@
+// Copyright(c) The Maintainers of Nanvix.
+// Licensed under the MIT License.
+
+use crate::HvPartition;
+use crate::HvProcessorBinder;
+use crate::tests::build;
+use crate::tests::fake_hv;
+use crate::vp::HvProcessor;
+use hvdef::Vtl;
+use libhv::hv_abi::register::InterruptState;
+use libhv::hv_abi::register::PendingInterruption;
+use pal_async::DefaultDriver;
+use pal_async::async_test;
+use std::cell::Cell;
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
+use virt::BindProcessor;
+use virt::Partition;
+use virt::VpHaltReason;
+use virt::VpIndex;
+use virt::X86Partition;
+use virt::io::CpuIo;
+use virt::irqcon::MsiRequest;
+use virt_support_apic::ApicClient;
+use vm_topology::processor::TopologyBuilder;
+use vmcore::vmtime::VmTime;
+
+/// RFLAGS with interrupts on, and off.
+const IF_ON: u64 = 0x202;
+const IF_OFF: u64 = 0x2;
+
+/// An MSI for VP 0's APIC with `data`: a fixed interrupt's vector, or 0x400 for an NMI.
+fn msi(data: u32) -> MsiRequest {
+    MsiRequest {
+        address: 0xfee0_0000,
+        data,
+    }
+}
+
+/// An external interrupt for hv to inject.
+fn interrupt(vector: u8) -> PendingInterruption {
+    PendingInterruption::new(PendingInterruption::EXTERNAL_INTERRUPT, vector)
+}
+
+/// A one-VP partition whose guest has enabled its APIC, as it does through the spurious-interrupt
+/// register, and has interrupts on.
+async fn one_vp(driver: &DefaultDriver) -> (HvPartition, HvProcessorBinder) {
+    let fake = fake_hv();
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let (partition, mut binders) = build(driver, &fake, &topology, &[]).await.unwrap();
+    let mut binder = binders.remove(0);
+    {
+        let processor = binder.bind().unwrap();
+        let svr = 0x1ff_u32.to_le_bytes();
+        (processor.apic.apic.access(&mut Client)).mmio_write(0xfee0_00f0, &svr);
+        processor.vp.run_page().registers.rflags = IF_ON;
+    }
+    (partition, binder)
+}
+
+/// Scans the VP's APIC, as the run loop does before a dispatch.
+fn scan(processor: &mut HvProcessor<'_>, dev: &Pic) -> Poll<Result<(), VpHaltReason>> {
+    processor.scan(dev, &mut Context::from_waker(Waker::noop()), true)
+}
+
+// Test: Send an MSI to a VP that can take it, scan, then send another before hv takes the first.
+// Expected: the first scan injects the interrupt through the run page, without a window, and the
+//       second leaves it there, rather than replace it.
+#[async_test]
+async fn injects_an_interrupt_that_the_vp_can_take(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+
+    partition.request_msi(Vtl::Vtl0, msi(0x30));
+    assert!(matches!(
+        scan(&mut processor, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    let control = processor.vp.run_page().control;
+    assert_eq!(control.injection, interrupt(0x30));
+    assert_eq!((control.interrupt_window, control.nmi_window), (0, 0));
+    partition.request_msi(Vtl::Vtl0, msi(0x31));
+    assert!(matches!(
+        scan(&mut processor, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(processor.vp.run_page().control.injection, interrupt(0x30));
+}
+
+// Test: Send an MSI to a VP with interrupts off, then on with CR8 at the vector's class, then
+//       below it, scanning each time.
+// Expected: the first two scans ask hv for an interrupt window with the vector's class, and the
+//       third injects the interrupt.
+#[async_test]
+async fn waits_for_a_window_until_the_vp_can_take_it(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+
+    partition.request_msi(Vtl::Vtl0, msi(0x30));
+    for (rflags, cr8) in [(IF_OFF, 0), (IF_ON, 3)] {
+        let registers = &mut processor.vp.run_page().registers;
+        (registers.rflags, registers.cr8) = (rflags, cr8);
+        assert!(matches!(
+            scan(&mut processor, &Pic::default()),
+            Poll::Ready(Ok(()))
+        ));
+        let control = processor.vp.run_page().control;
+        assert!(!control.injection.is_pending());
+        assert_eq!(
+            (control.interrupt_window, control.interrupt_priority),
+            (1, 3)
+        );
+    }
+    processor.vp.run_page().registers.cr8 = 2;
+    assert!(matches!(
+        scan(&mut processor, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    let control = processor.vp.run_page().control;
+    assert_eq!(
+        (control.injection, control.interrupt_window),
+        (interrupt(0x30), 0)
+    );
+}
+
+// Test: Halt the VP, as its HLT exit does, scan, then send it an MSI and scan again.
+// Expected: the first scan waits, without dispatching the VP, and the second injects the
+//       interrupt and dispatches it.
+#[async_test]
+async fn a_halted_vp_waits_for_an_interrupt(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+
+    processor.apic.halt();
+    assert!(scan(&mut processor, &Pic::default()).is_pending());
+    partition.request_msi(Vtl::Vtl0, msi(0x30));
+    assert!(matches!(
+        scan(&mut processor, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(processor.vp.run_page().control.injection, interrupt(0x30));
+}
+
+// Test: Route IOAPIC IRQ 4 to an MSI, then assert IRQs 5 and 4, scanning after each.
+// Expected: IRQ 5, which has no route, delivers nothing, and IRQ 4 delivers its MSI's interrupt.
+#[async_test]
+async fn routes_ioapic_interrupts_to_the_apic(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+    let routing = partition.ioapic_routing();
+    routing.set_irq_route(4, Some(msi(0x34)));
+
+    routing.assert_irq(5);
+    assert!(matches!(
+        scan(&mut processor, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(!processor.vp.run_page().control.injection.is_pending());
+    routing.assert_irq(4);
+    assert!(matches!(
+        scan(&mut processor, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(processor.vp.run_page().control.injection, interrupt(0x34));
+}
+
+// Test: Send an NMI to a VP that blocks NMIs, scan, then unblock them and scan again.
+// Expected: the first scan asks hv for an NMI window, and the second injects the NMI.
+#[async_test]
+async fn waits_for_an_nmi_window(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+
+    partition.request_msi(Vtl::Vtl0, msi(0x400));
+    processor.vp.run_page().registers.interrupt_state = InterruptState(InterruptState::NMI_MASKED);
+    assert!(matches!(
+        scan(&mut processor, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    let control = processor.vp.run_page().control;
+    assert_eq!(
+        (control.injection.is_pending(), control.nmi_window),
+        (false, 1)
+    );
+    processor.vp.run_page().registers.interrupt_state = InterruptState(0);
+    assert!(matches!(
+        scan(&mut processor, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    let nmi = PendingInterruption::new(PendingInterruption::NMI, 2);
+    assert_eq!(processor.vp.run_page().control.injection, nmi);
+}
+
+/// Devices with a PIC that may hold an interrupt's vector.
+#[derive(Default)]
+struct Pic {
+    vector: Cell<Option<u8>>,
+}
+
+impl CpuIo for Pic {
+    fn is_mmio(&self, _address: u64) -> bool {
+        false
+    }
+
+    fn acknowledge_pic_interrupt(&self) -> Option<u8> {
+        self.vector.take()
+    }
+
+    fn handle_eoi(&self, _irq: u32) {}
+
+    async fn read_mmio(&self, _vp: VpIndex, _address: u64, _data: &mut [u8]) {
+        unreachable!("no MMIO")
+    }
+
+    async fn write_mmio(&self, _vp: VpIndex, _address: u64, _data: &[u8]) {
+        unreachable!("no MMIO")
+    }
+
+    async fn read_io(&self, _vp: VpIndex, _port: u16, _data: &mut [u8]) {
+        unreachable!("no ports")
+    }
+
+    async fn write_io(&self, _vp: VpIndex, _port: u16, _data: &[u8]) {
+        unreachable!("no ports")
+    }
+
+    fn fatal_error(&self, error: Box<dyn std::error::Error + Send + Sync>) -> VpHaltReason {
+        panic!("fatal error: {error}")
+    }
+}
+
+/// The guest's side of its APIC, for register writes.
+struct Client;
+
+impl ApicClient for Client {
+    fn cr8(&mut self) -> u32 {
+        0
+    }
+
+    fn set_cr8(&mut self, _value: u32) {}
+
+    fn set_apic_base(&mut self, _value: u64) {}
+
+    fn wake(&mut self, _vp_index: VpIndex) {}
+
+    fn eoi(&mut self, _vector: u8) {}
+
+    fn now(&mut self) -> VmTime {
+        VmTime::from_100ns(0)
+    }
+
+    fn pull_offload(&mut self) -> ([u32; 8], [u32; 8]) {
+        unreachable!("no offload")
+    }
+}

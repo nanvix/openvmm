@@ -8,6 +8,7 @@ mod tests;
 
 use crate::Error;
 use crate::HvPartitionInner;
+use crate::apic::ApicState;
 use crate::kick;
 use hvdef::Vtl;
 use inspect::InspectMut;
@@ -19,8 +20,6 @@ use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::task::Context;
-use std::task::Poll;
 use std::task::Waker;
 use virt::NeedsYield;
 use virt::StopVp;
@@ -50,7 +49,6 @@ impl HvVpInner {
 
     /// Asks the VP to scan for work before its next dispatch, such as an interrupt that the APIC
     /// holds, and wakes its task, whose `VpWaker` kicks the VP. Any thread may call it.
-    #[expect(dead_code, reason = "the APIC will call it")]
     pub(crate) fn wake(&self) {
         // The task stores its waker before it takes the flag, and the waker's lock orders the two
         // sides: either the task takes the flag, or this finds its waker.
@@ -85,6 +83,7 @@ pub struct HvProcessorBinder {
     vp: libhv::Vp,
     partition: Arc<HvPartitionInner>,
     inner: Arc<HvVpInner>,
+    apic: ApicState,
 }
 
 impl HvProcessorBinder {
@@ -92,11 +91,13 @@ impl HvProcessorBinder {
         partition: Arc<HvPartitionInner>,
         inner: Arc<HvVpInner>,
         vp: libhv::Vp,
+        apic: ApicState,
     ) -> Self {
         Self {
             vp,
             partition,
             inner,
+            apic,
         }
     }
 }
@@ -110,6 +111,7 @@ impl virt::BindProcessor for HvProcessorBinder {
             vp: &mut self.vp,
             partition: &self.partition,
             inner: &self.inner,
+            apic: &mut self.apic,
         })
     }
 }
@@ -123,21 +125,8 @@ pub struct HvProcessor<'a> {
     pub(crate) partition: &'a HvPartitionInner,
     #[inspect(skip)]
     pub(crate) inner: &'a HvVpInner,
-}
-
-impl HvProcessor<'_> {
-    /// Prepares the VP's next dispatch, such as with an event from the APIC, and says whether to
-    /// dispatch: `Ready(Ok(()))` dispatches the VP; `Pending` waits for a wake, as a halted VP
-    /// does, after arranging one, with `cx` for a timer; and an error halts the VP.
-    /// `scan_requested` says whether [`HvVpInner::wake`] asked for a scan since the last one.
-    fn scan(
-        &mut self,
-        _dev: &impl CpuIo,
-        _cx: &mut Context<'_>,
-        _scan_requested: bool,
-    ) -> Poll<Result<(), VpHaltReason>> {
-        Poll::Ready(Ok(()))
-    }
+    #[inspect(skip)]
+    pub(crate) apic: &'a mut ApicState,
 }
 
 /// Records the thread that runs the VP, for kicks, with the kick signal unblocked, until `run_vp`

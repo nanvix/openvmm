@@ -172,11 +172,6 @@ async fn fails_cleanly_at_other_exits(driver: DefaultDriver) {
         (MessageType::UNMAPPED_GPA, "memory"),
         (MessageType::MSR_INTERCEPT, "MSR"),
         (MessageType::HYPERCALL_INTERCEPT, "hypercall"),
-        (MessageType::X64_HALT, "HLT"),
-        (
-            MessageType::X64_INTERRUPTION_DELIVERABLE,
-            "interruption-deliverable",
-        ),
     ]
     .map(|(kind, exit)| (kind, format!("unhandled {exit} exit")));
     let others = [
