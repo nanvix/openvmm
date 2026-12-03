@@ -3,6 +3,8 @@
 
 use crate::HvPartition;
 use crate::HvProcessorBinder;
+use crate::msr::MsrFault;
+use crate::tests::Pic;
 use crate::tests::build;
 use crate::tests::fake_hv;
 use crate::vp::HvProcessor;
@@ -13,7 +15,6 @@ use libhv::hv_abi::register::SegmentRegister;
 use libhv::hv_abi::run_page::RegisterPage;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
-use std::cell::Cell;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -22,7 +23,6 @@ use virt::Partition;
 use virt::VpHaltReason;
 use virt::VpIndex;
 use virt::X86Partition;
-use virt::io::CpuIo;
 use virt::irqcon::MsiRequest;
 use virt::x86::MsrError;
 use virt::x86::vp;
@@ -260,7 +260,7 @@ async fn switches_to_x2apic_through_the_base_msr(driver: DefaultDriver) {
     assert!(matches!(processor.read_msr(&dev, 0x802), Ok(0)));
     assert!(matches!(
         processor.read_msr(&dev, 0x1234),
-        Err(MsrError::Unknown)
+        Err(MsrFault::Gp(MsrError::Unknown))
     ));
 }
 
@@ -293,9 +293,7 @@ async fn injects_the_pics_extint(driver: DefaultDriver) {
     let mut processor = binder.bind().unwrap();
     let lint0 = 0x700_u32.to_le_bytes();
     processor.apic_write(&Pic::default(), 0xfee0_0350, &lint0);
-    let pic = Pic {
-        vector: Cell::new(Some(0x20)),
-    };
+    let pic = Pic::with_vector(0x20);
 
     partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
     processor.vp.run_page().registers.rflags = IF_OFF;
@@ -309,42 +307,4 @@ async fn injects_the_pics_extint(driver: DefaultDriver) {
     processor.vp.run_page().registers.rflags = IF_ON;
     assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
     assert_eq!(processor.vp.run_page().control.injection, interrupt(0x20));
-}
-
-/// Devices with a PIC that may hold an interrupt's vector.
-#[derive(Default)]
-struct Pic {
-    vector: Cell<Option<u8>>,
-}
-
-impl CpuIo for Pic {
-    fn is_mmio(&self, _address: u64) -> bool {
-        false
-    }
-
-    fn acknowledge_pic_interrupt(&self) -> Option<u8> {
-        self.vector.take()
-    }
-
-    fn handle_eoi(&self, _irq: u32) {}
-
-    async fn read_mmio(&self, _vp: VpIndex, _address: u64, _data: &mut [u8]) {
-        unreachable!("no MMIO")
-    }
-
-    async fn write_mmio(&self, _vp: VpIndex, _address: u64, _data: &[u8]) {
-        unreachable!("no MMIO")
-    }
-
-    async fn read_io(&self, _vp: VpIndex, _port: u16, _data: &mut [u8]) {
-        unreachable!("no ports")
-    }
-
-    async fn write_io(&self, _vp: VpIndex, _port: u16, _data: &[u8]) {
-        unreachable!("no ports")
-    }
-
-    fn fatal_error(&self, error: Box<dyn std::error::Error + Send + Sync>) -> VpHaltReason {
-        panic!("fatal error: {error}")
-    }
 }

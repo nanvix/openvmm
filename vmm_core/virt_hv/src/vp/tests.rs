@@ -337,27 +337,29 @@ async fn completes_port_io(driver: DefaultDriver) {
     assert!(dev.errors.borrow().is_empty());
 }
 
-// Test: Run a VP that reads the APIC base MSR, writes an MSR that nothing emulates, and triple
+// Test: Run a VP that reads IA32_MISC_ENABLE, writes an MSR that nothing emulates, and triple
 //       faults.
-// Expected: The read completes with the BSP's APIC base, at reset, in EDX:EAX. The write fails:
-//       hv gets #GP(0) as the VP's pending exception, and RIP stays at the write.
+// Expected: The read completes with the VMM's value in EDX:EAX, and RIP moves past it. The write
+//       fails: hv gets #GP(0) as the VP's pending exception, and RIP stays at the write.
 #[async_test]
 async fn completes_msr_accesses_or_fails_them_with_gp(driver: DefaultDriver) {
     let (fake, id, _partition, mut binder) = one_vp(&driver).await;
-    let read = msr(AccessType::READ, 0x1000, 0x1b, !0, !0);
+    let read = msr(AccessType::READ, 0x1000, 0x1a0, !0, !0);
     fake.on_run(id, 0, move |run| *run.message = read);
     let write = msr(AccessType::WRITE, 0x1002, 0x1234, 1, 0);
     fake.on_run(id, 0, move |run| {
         assert_eq!(run.registers.rip, 0x1002);
-        assert_eq!((run.registers.gp[0], run.registers.gp[2]), (0xfee0_0900, 0));
+        assert_eq!((run.registers.gp[0], run.registers.gp[2]), (0x1801, 0));
         *run.message = write;
     });
     fake.on_run(id, 0, |run| {
         assert_eq!(run.registers.rip, 0x1002);
         *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
     });
-    let reason = run(&mut binder, &Devices::default()).await;
+    let dev = Devices::default();
+    let reason = run(&mut binder, &dev).await;
     assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
+    assert!(dev.errors.borrow().is_empty());
     let gp = PendingException::PENDING
         | PendingException::DELIVER_ERROR_CODE
         | 13 << PendingException::VECTOR_SHIFT;
