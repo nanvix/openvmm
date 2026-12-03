@@ -239,6 +239,9 @@ impl virt::Processor for HvProcessor<'_> {
                 self.scan(dev, cx, scan_requested)
             })
             .await?;
+            if self.end_dropped_pic_interrupt(dev).await {
+                continue;
+            }
             match kick::dispatch(self.vp) {
                 Ok(DispatchOutcome::Exit) => self.handle_exit(dev).await?,
                 Ok(DispatchOutcome::Cancelled) => {}

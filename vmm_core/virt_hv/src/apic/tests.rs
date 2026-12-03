@@ -9,6 +9,11 @@ use crate::tests::build;
 use crate::tests::build_on;
 use crate::tests::fake_hv;
 use crate::vp::HvProcessor;
+use chipset::pic::DualPic;
+use chipset_device::interrupt::AcknowledgePicInterrupt;
+use chipset_device::interrupt::LineInterruptTarget;
+use chipset_device::pio::ExternallyManagedPortIoIntercepts;
+use chipset_device::pio::PortIoIntercept;
 use hvdef::HvRegisterValue;
 use hvdef::HvX64SegmentRegister;
 use hvdef::Vtl;
@@ -17,6 +22,7 @@ use libhv::hv_abi::register::PendingInterruption;
 use libhv::hv_abi::register::RegisterName;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use std::cell::RefCell;
 use std::future::poll_fn;
 use std::task::Context;
 use std::task::Poll;
@@ -32,6 +38,7 @@ use virt::irqcon::MsiRequest;
 use virt::x86::MsrError;
 use virt::x86::vp;
 use vm_topology::processor::TopologyBuilder;
+use vmcore::line_interrupt::LineInterrupt;
 use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeKeeper;
 
@@ -73,7 +80,7 @@ async fn one_vp(driver: &DefaultDriver) -> (HvPartition, HvProcessorBinder) {
 }
 
 /// Scans the VP's APIC, as the run loop does before a dispatch.
-fn scan(processor: &mut HvProcessor<'_>, dev: &Pic) -> Poll<Result<(), VpHaltReason>> {
+fn scan(processor: &mut HvProcessor<'_>, dev: &impl CpuIo) -> Poll<Result<(), VpHaltReason>> {
     processor.scan(dev, &mut Context::from_waker(Waker::noop()), true)
 }
 
@@ -421,24 +428,50 @@ async fn injects_the_pics_extint(driver: DefaultDriver) {
     assert_eq!(processor.vp.run_page().control.injection, interrupt(0x20));
 }
 
-// Test: Have the PIC raise an ExtINT with vector 0, as a PIC does whose guest set its base (ICW2)
-//       to 0, to a VP that can take it, and scan.
-// Expected: the scan takes the PIC's vector, but injects nothing, since hv injects no external
-//       interrupt below vector 16, and asks for no window.
+// Test: With OpenVMM's dual PIC set up as a real-mode BIOS does, with the primary's vectors from 8
+//       and the secondary's from 70h, raise IRQ0 through LINT0, in ExtINT mode, to a VP that can
+//       take it, scan, and end the dropped interrupt, as the run loop does. Then raise IRQ12, of a
+//       lower priority, through the secondary, and end it as the guest does; then raise IRQ0 again
+//       on a new edge, and IRQ3, of a lower priority still.
+// Expected: IRQ0's vector, 8, never reaches the run page, and the PIC then gives IRQ12's, 74h,
+//       which the scan injects. IRQ0 comes again on its next edge, and IRQ3 after it, so neither
+//       dropped interrupt stays in service in the PIC.
 #[async_test]
-async fn injects_no_pic_vector_below_16(driver: DefaultDriver) {
+async fn ends_the_pic_interrupts_that_it_drops(driver: DefaultDriver) {
     let (partition, mut binder) = one_vp(&driver).await;
     let mut processor = binder.bind().unwrap();
     let lint0 = 0x700_u32.to_le_bytes();
     processor.apic_write(&Pic::default(), 0xfee0_0350, &lint0);
-    let pic = Pic::with_vector(0);
+    let dev = PicDevices::new(8);
 
+    assert!(raise(&partition, &mut processor, &dev, 0).await);
+    assert!(!processor.vp.run_page().control.injection.is_pending());
+    assert!(!raise(&partition, &mut processor, &dev, 12).await);
+    assert_eq!(processor.vp.run_page().control.injection, interrupt(0x74));
+    // hv takes the interrupt, and the guest's handler sends each PIC a non-specific EOI.
+    processor.vp.run_page().control.injection = PendingInterruption::default();
+    for port in [0xa0, 0x20] {
+        dev.write_io(VpIndex::BSP, port, &[0x20]).await;
+    }
+    assert!(raise(&partition, &mut processor, &dev, 0).await);
+    assert!(raise(&partition, &mut processor, &dev, 3).await);
+    assert_eq!(*dev.vectors.borrow(), [8, 0x74, 8, 11]);
+}
+
+/// Raises IRQ `irq` of `dev`'s PIC on a new edge, which LINT0 brings to VP 0, scans the VP, and
+/// ends the PIC interrupt that the scan dropped, if any, as the run loop does. Says whether the
+/// scan dropped one.
+async fn raise(
+    partition: &HvPartition,
+    processor: &mut HvProcessor<'_>,
+    dev: &PicDevices,
+    irq: u32,
+) -> bool {
+    dev.set_irq(irq, false);
+    dev.set_irq(irq, true);
     partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
-    assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
-    let control = processor.vp.run_page().control;
-    assert!(!control.injection.is_pending());
-    assert_eq!(control.interrupt_window, 0);
-    assert_eq!(pic.acknowledge_pic_interrupt(), None);
+    assert!(matches!(scan(processor, dev), Poll::Ready(Ok(()))));
+    processor.end_dropped_pic_interrupt(dev).await
 }
 
 // Test: Send an NMI and a fixed interrupt to a VP that can take both, and scan; then let hv take
@@ -542,5 +575,78 @@ async fn a_timer_shorter_than_a_scan_doesnt_hold_it(driver: DefaultDriver) {
     processor.apic.halt();
     for _ in 0..100 {
         assert!(scan(&mut processor, &dev).is_pending());
+    }
+}
+
+/// Devices with OpenVMM's dual PIC on its ports, which record the vectors that the PIC gives.
+struct PicDevices {
+    pic: RefCell<DualPic>,
+    vectors: RefCell<Vec<u8>>,
+}
+
+impl PicDevices {
+    /// A dual PIC that the guest set up, with all its IRQs unmasked, the primary's vectors from
+    /// `base`, and the secondary's from 70h.
+    fn new(base: u8) -> Self {
+        let mut pic = DualPic::new(
+            LineInterrupt::detached(),
+            &mut ExternallyManagedPortIoIntercepts,
+        );
+        let icws = [
+            (0x20, 0x11),
+            (0x21, base),
+            (0x21, 0x04),
+            (0x21, 0x01),
+            (0xa0, 0x11),
+            (0xa1, 0x70),
+            (0xa1, 0x02),
+            (0xa1, 0x01),
+        ];
+        for (port, icw) in icws {
+            pic.io_write(port, &[icw]).unwrap();
+        }
+        Self {
+            pic: RefCell::new(pic),
+            vectors: RefCell::default(),
+        }
+    }
+
+    /// Raises or lowers IRQ `irq`.
+    fn set_irq(&self, irq: u32, high: bool) {
+        LineInterruptTarget::set_irq(&mut *self.pic.borrow_mut(), irq, high);
+    }
+}
+
+impl CpuIo for PicDevices {
+    fn is_mmio(&self, _address: u64) -> bool {
+        false
+    }
+
+    fn acknowledge_pic_interrupt(&self) -> Option<u8> {
+        let vector = self.pic.borrow_mut().acknowledge_interrupt();
+        self.vectors.borrow_mut().extend(vector);
+        vector
+    }
+
+    fn handle_eoi(&self, _irq: u32) {}
+
+    async fn read_mmio(&self, _vp: VpIndex, _address: u64, _data: &mut [u8]) {
+        unreachable!("no MMIO")
+    }
+
+    async fn write_mmio(&self, _vp: VpIndex, _address: u64, _data: &[u8]) {
+        unreachable!("no MMIO")
+    }
+
+    async fn read_io(&self, _vp: VpIndex, port: u16, data: &mut [u8]) {
+        self.pic.borrow_mut().io_read(port, data).unwrap();
+    }
+
+    async fn write_io(&self, _vp: VpIndex, port: u16, data: &[u8]) {
+        self.pic.borrow_mut().io_write(port, data).unwrap();
+    }
+
+    fn fatal_error(&self, error: Box<dyn std::error::Error + Send + Sync>) -> VpHaltReason {
+        panic!("fatal error: {error}")
     }
 }
