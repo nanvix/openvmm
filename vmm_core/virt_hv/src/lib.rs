@@ -177,6 +177,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
         let inner = Arc::new(HvPartitionInner {
             partition: self.partition,
             caps,
+            read_only: Default::default(),
         });
         let binders = vps
             .into_iter()
@@ -198,6 +199,9 @@ struct HvPartitionInner {
     #[inspect(rename = "hv_partition_id", with = "|partition| partition.id().0")]
     partition: libhv::Partition,
     caps: virt::PartitionCapabilities,
+    /// The copies of the read-only ranges mapped into the partition, which outlive it.
+    #[inspect(skip)]
+    read_only: memory::ReadOnlyCopies,
 }
 
 impl virt::Partition for HvPartition {

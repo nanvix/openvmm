@@ -10,7 +10,10 @@ rust-version.workspace = true
 hvdef.workspace = true
 inspect = { workspace = true, features = ["std"] }
 libhv.workspace = true
+parking_lot.workspace = true
 safe_intrinsics.workspace = true
+sparse_mmap.workspace = true
+trycopy.workspace = true
 virt.workspace = true
 vm_topology.workspace = true
 vmcore.workspace = true

@@ -22,7 +22,10 @@ pub trait PartitionMemoryMap: Send + Sync {
     ///
     /// # Safety
     /// The caller must ensure that the VA region (data..data+size) is not
-    /// reused for the lifetime of this mapping.
+    /// reused for the lifetime of this mapping. Unmapping or remapping any part
+    /// of the region counts as reuse: a hypervisor may pin the pages behind the
+    /// region when it maps it, rather than follow later changes to the VA, so
+    /// the caller unmaps the range with `unmap_range` first.
     unsafe fn map_range(
         &self,
         data: *mut u8,
