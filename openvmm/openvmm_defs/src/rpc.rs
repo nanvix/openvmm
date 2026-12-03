@@ -89,6 +89,10 @@ pub struct MemoryExportStats {
     pub base_bytes: u64,
     /// Private pages overlaid on the independent base.
     pub dirty_pages: u64,
+    /// Zero private pages processed by hole punching.
+    pub punched_pages: u64,
+    /// Whether the base was materialized by filesystem cloning.
+    pub reflink: bool,
 }
 
 /// State returned after a successful snapshot quiesce.

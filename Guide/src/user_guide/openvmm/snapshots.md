@@ -583,6 +583,9 @@ allocated extents, then overlays private pages identified without reading
 unchanged guest pages. Beyond a per-page metadata scan, its RAM I/O cost is
 proportional to private pages with a filesystem clone, or allocated source
 data plus private pages otherwise.
+Base materialization inherits the source's allocated extents. All-zero private
+4-KiB pages are reclaimed as holes when supported, with zero writes otherwise;
+unchanged base extents are not rescanned to remove existing zero allocation.
 If that optimization is unavailable, the portable fallback reads all RAM
 in bounded chunks and writes nonzero 4-KiB pages. Both paths sync before
 publication; their cost is on capture, not restore. The successor's

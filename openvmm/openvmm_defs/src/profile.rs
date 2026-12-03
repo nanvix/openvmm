@@ -31,8 +31,14 @@ pub struct ProfileCounters {
     pub populated_bytes: Option<u64>,
     /// Bytes written or copied by a memory export.
     pub written_bytes: Option<u64>,
-    /// Guest pages read and written directly (private overlay pages for M2).
+    /// Guest pages processed (private overlay pages for M2).
     pub written_pages: Option<u64>,
+    /// Base bytes copied rather than cloned by a memory export.
+    pub copied_bytes: Option<u64>,
+    /// Logical base bytes materialized by filesystem cloning.
+    pub cloned_bytes: Option<u64>,
+    /// Zero private pages processed by hole punching.
+    pub punched_pages: Option<u64>,
 }
 
 /// An optional monotonic timer that is inert unless profiling is enabled.
@@ -135,6 +141,15 @@ fn format_record(
     if let Some(value) = counters.written_pages {
         let _ = write!(line, " written_pages={value}");
     }
+    if let Some(value) = counters.copied_bytes {
+        let _ = write!(line, " copied_bytes={value}");
+    }
+    if let Some(value) = counters.cloned_bytes {
+        let _ = write!(line, " cloned_bytes={value}");
+    }
+    if let Some(value) = counters.punched_pages {
+        let _ = write!(line, " punched_pages={value}");
+    }
     line
 }
 
@@ -166,5 +181,28 @@ mod tests {
              exclusive=1 duration_ns=12 process_elapsed_ns=34 pid=56 \
              logical_bytes=78 allocated_bytes=90"
         );
+    }
+
+    #[test]
+    fn memory_export_counters_are_machine_readable() {
+        let record = format_record(
+            "capture",
+            "memory_export_m2",
+            true,
+            Duration::ZERO,
+            Duration::ZERO,
+            1,
+            ProfileCounters {
+                written_bytes: Some(4096),
+                written_pages: Some(2),
+                copied_bytes: Some(0),
+                cloned_bytes: Some(8192),
+                punched_pages: Some(1),
+                ..Default::default()
+            },
+        );
+        assert!(record.ends_with(
+            " written_bytes=4096 written_pages=2 copied_bytes=0 cloned_bytes=8192 punched_pages=1"
+        ));
     }
 }

@@ -241,3 +241,131 @@ fn private_export_reports_pagemap_failure_after_base_copy() {
         assert!(format!("{error:#}").contains("failed to read RAM pagemap"));
     });
 }
+
+#[test]
+fn private_export_survives_link_mode_and_unlink_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    DefaultPool::run_with(|_| async {
+        let directory = tempfile::tempdir().unwrap();
+        let base = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        let length = 2 * PAGE_SIZE;
+        base.as_file().set_len(length).unwrap();
+        base.as_file().write_all_at(&[0xa5; 8192], 0).unwrap();
+        base.as_file().sync_all().unwrap();
+        let ranges = vec![(MemoryRange::new(0..length), 0)];
+        let source = MemoryExportSource::new(base.as_file()).unwrap();
+        let manager = map_base(base.as_file(), &ranges, false).await;
+        let guest = manager.client().guest_memory().await.unwrap();
+        guest.write_at(0, &[0x17; 4096]).unwrap();
+        let link = directory.path().join("another-view");
+        let mut expected = vec![0xa5; length as usize];
+        expected[..4096].fill(0x17);
+        for change in 0..4 {
+            match change {
+                0 => std::fs::hard_link(base.path(), &link).unwrap(),
+                1 => std::fs::remove_file(&link).unwrap(),
+                2 => base
+                    .as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o640))
+                    .unwrap(),
+                3 => std::fs::remove_file(base.path()).unwrap(),
+                _ => unreachable!(),
+            }
+            let output = destination(directory.path(), length);
+            source.export(&guest, &output, &ranges).unwrap();
+            let mut actual = vec![0; length as usize];
+            output.read_exact_at(&mut actual, 0).unwrap();
+            assert_eq!(actual, expected, "metadata change {change}");
+        }
+    });
+}
+
+#[test]
+fn mapping_accepts_mount_device_without_relaxing_inode_or_offset() {
+    let source = FileGeneration {
+        device: libc::makedev(42, 3),
+        inode: 77,
+        length: PAGE_SIZE,
+        modified: (0, 0),
+    };
+    let ranges = [(MemoryRange::new(0..PAGE_SIZE), 0)];
+    let maps = "1000-2000 rw-p 00000000 00:25 77 /base\n";
+    assert!(validate_mapping(maps, 0x1000, &ranges, &source, None).is_err());
+    assert!(validate_mapping(maps, 0x1000, &ranges, &source, Some((0, 37))).is_ok());
+    assert!(validate_mapping(maps, 0x1000, &ranges, &source, Some((0, 38))).is_err());
+    for maps in [
+        "1000-2000 rw-p 00000000 00:25 78 /different-inode\n",
+        "1000-2000 rw-p 00001000 00:25 77 /different-offset\n",
+        "1000-2000 rw-s 00000000 00:25 77 /shared\n",
+    ] {
+        assert!(validate_mapping(maps, 0x1000, &ranges, &source, Some((0, 37))).is_err());
+    }
+}
+
+#[test]
+fn mount_device_is_selected_by_descriptor_mount_id() {
+    let mounts = "101 1 0:23 / /other rw - btrfs /dev/loop0 rw\n\
+                  102 1 0:37 /subvol /path\\040with\\040spaces rw - btrfs /dev/loop0 rw\n";
+    assert_eq!(mount_device_from_info(mounts, 102).unwrap(), (0, 37));
+    assert!(mount_device_from_info(mounts, 103).is_err());
+}
+
+#[test]
+fn zero_private_pages_reclaim_base_extents_and_preserve_base_holes() {
+    DefaultPool::run_with(|_| async {
+        let directory = tempfile::tempdir().unwrap();
+        let length = 2 * 1024 * 1024;
+        let ranges = vec![(MemoryRange::new(0..length), 0)];
+        let base = destination(directory.path(), length);
+        base.write_all_at(&[0xa5; 65536], 0).unwrap();
+        base.sync_all().unwrap();
+        let allocated = base.metadata().unwrap().blocks() * 512;
+        let source = MemoryExportSource::new(&base).unwrap();
+        let manager = map_base(&base, &ranges, false).await;
+        let guest = manager.client().guest_memory().await.unwrap();
+        for gpa in [0, 1024 * 1024] {
+            guest.write_at(gpa, &[0; 32768]).unwrap();
+        }
+
+        let output = destination(directory.path(), length);
+        let stats = source.export(&guest, &output, &ranges).unwrap();
+        assert!(stats.punched_pages >= 16);
+        assert!(output.metadata().unwrap().blocks() * 512 <= allocated - 32768);
+        assert_eq!(output.metadata().unwrap().len(), length);
+        let mut bytes = vec![0; length as usize];
+        output.read_exact_at(&mut bytes, 0).unwrap();
+        let mut expected = vec![0; length as usize];
+        expected[32768..65536].fill(0xa5);
+        assert_eq!(bytes, expected);
+        let mut original = [0; 65536];
+        base.read_exact_at(&mut original, 0).unwrap();
+        assert_eq!(original, [0xa5; 65536]);
+    });
+}
+
+#[test]
+fn private_runs_cross_the_bounded_overlay_buffer_without_losing_offsets() {
+    DefaultPool::run_with(|_| async {
+        let directory = tempfile::tempdir().unwrap();
+        let length = 9 * 1024 * 1024;
+        let ranges = vec![(MemoryRange::new(0..length), 0)];
+        let base = destination(directory.path(), length);
+        let mut expected = vec![0xa5; length as usize];
+        base.write_all_at(&expected, 0).unwrap();
+        base.sync_all().unwrap();
+        let source = MemoryExportSource::new(&base).unwrap();
+        let manager = map_base(&base, &ranges, false).await;
+        let guest = manager.client().guest_memory().await.unwrap();
+        expected[..6 * 1024 * 1024].fill(0x71);
+        expected[COPY_SIZE - 4096..COPY_SIZE + 4096].fill(0);
+        guest.write_at(0, &expected[..6 * 1024 * 1024]).unwrap();
+        let output = destination(directory.path(), length);
+        let stats = source.export(&guest, &output, &ranges).unwrap();
+        assert_eq!(stats.dirty_pages, 6 * 1024 * 1024 / PAGE_SIZE);
+        assert_eq!(stats.punched_pages, 2);
+        let mut actual = vec![0; length as usize];
+        output.read_exact_at(&mut actual, 0).unwrap();
+        assert_eq!(actual, expected);
+    });
+}

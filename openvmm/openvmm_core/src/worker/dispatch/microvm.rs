@@ -514,6 +514,8 @@ impl LoadedVm {
             Ok(openvmm_defs::rpc::MemoryExportStats {
                 base_bytes: stats.base_bytes,
                 dirty_pages: stats.dirty_pages,
+                punched_pages: stats.punched_pages,
+                reflink: stats.reflink,
             })
         }
         #[cfg(not(target_os = "linux"))]

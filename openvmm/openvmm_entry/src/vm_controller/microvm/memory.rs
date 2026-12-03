@@ -24,9 +24,9 @@ pub(super) async fn export_worker_memory(
     vm_rpc: &mesh::Sender<VmRpc>,
     mode: SnapshotMemoryExportCli,
 ) -> anyhow::Result<tempfile::NamedTempFile> {
-    let export = openvmm_defs::profile::ProfileSpan::start();
     #[cfg(target_os = "linux")]
     if mode != SnapshotMemoryExportCli::M1 {
+        let export = openvmm_defs::profile::ProfileSpan::start();
         let (file, ranges) = create_export(parent, memory)?;
         let result: anyhow::Result<_> = async {
             let request = openvmm_defs::rpc::MemoryExportRequest {
@@ -57,9 +57,13 @@ pub(super) async fn export_worker_memory(
                     openvmm_defs::profile::ProfileCounters {
                         logical_bytes: Some(memory),
                         written_bytes: Some(
-                            stats.base_bytes + stats.dirty_pages * ZERO_PAGE_SIZE as u64,
+                            stats.base_bytes
+                                + (stats.dirty_pages - stats.punched_pages) * ZERO_PAGE_SIZE as u64,
                         ),
                         written_pages: Some(stats.dirty_pages),
+                        copied_bytes: Some(stats.base_bytes),
+                        cloned_bytes: Some(if stats.reflink { memory } else { 0 }),
+                        punched_pages: Some(stats.punched_pages),
                         ..Default::default()
                     },
                 );
@@ -89,11 +93,19 @@ pub(super) async fn export_worker_memory(
                 return Ok(file);
             }
             Err(error) => {
+                export.complete(
+                    "capture",
+                    "memory_export_m2_failed",
+                    openvmm_defs::profile::ProfileCounters {
+                        logical_bytes: Some(memory),
+                        ..Default::default()
+                    },
+                );
                 anyhow::ensure!(
                     mode != SnapshotMemoryExportCli::Verify,
                     "M2 verification requires a successful worker-local export: {error:#}"
                 );
-                tracing::info!(
+                tracing::warn!(
                     error = error.as_ref() as &dyn std::error::Error,
                     "worker-local RAM export unavailable; using M1"
                 );
@@ -108,6 +120,7 @@ pub(super) async fn export_worker_memory(
         mode != SnapshotMemoryExportCli::Verify,
         "M2 RAM export verification is unavailable on this host"
     );
+    let export = openvmm_defs::profile::ProfileSpan::start();
     let io = FileExportIo::default();
     let file = export_worker_memory_with_io(parent, memory, vm_rpc, &io).await?;
     export.complete(

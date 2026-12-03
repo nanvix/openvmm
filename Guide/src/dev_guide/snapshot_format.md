@@ -96,6 +96,8 @@ The worker-local optimization clones or sparsely copies the immutable base
 and overlays private pages; its portable fallback scans RAM in bounded
 chunks. These are capture implementations of the same complete artifact,
 not different formats.
+Base cloning/copying inherits allocated extents; zero private pages can punch
+holes in the successor without changing its logical length or byte contents.
 
 User-supplied RAM always uses the independent-copy path, never a hard link.
 Clone support is used when available, with allocated-range or zero-scan copying

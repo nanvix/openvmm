@@ -3,8 +3,8 @@
 
 //! Capture-only export of a quiesced private mapping of an immutable RAM file.
 
-// UNSAFETY: Bounded Linux file syscalls, including kernel reads from the live
-// guest mapping without creating Rust references to guest-writable bytes.
+// UNSAFETY: Descriptor-based Linux filesystem syscalls with bounded offsets
+// and initialized outputs; no syscall retains pointers after returning.
 #![expect(unsafe_code)]
 
 use anyhow::Context;
@@ -24,13 +24,14 @@ const SWAPPED: u64 = 1 << 62;
 const FILE_PAGE: u64 = 1 << 61;
 const GUARD: u64 = 1 << 58;
 
+// As with snapshot artifact generations, link/mode/owner changes do not
+// change the content generation: ctime must not invalidate a private base.
 #[derive(Debug, PartialEq, Eq)]
 struct FileGeneration {
     device: u64,
     inode: u64,
     length: u64,
     modified: (i64, i64),
-    changed: (i64, i64),
 }
 
 impl FileGeneration {
@@ -42,7 +43,6 @@ impl FileGeneration {
             inode: metadata.ino(),
             length: metadata.len(),
             modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
         })
     }
 }
@@ -125,16 +125,27 @@ impl MemoryExportSource {
             .full_mapping()
             .context("RAM export requires the original full guest mapping")?;
         validate_ranges(ranges, mapping_length as u64, self.generation.length)?;
-        validate_mapping(
-            &std::fs::read_to_string("/proc/self/maps").context("RAM mappings are unavailable")?,
-            mapping.addr() as u64,
-            ranges,
-            &self.generation,
-        )?;
+        let maps =
+            std::fs::read_to_string("/proc/self/maps").context("RAM mappings are unavailable")?;
+        if validate_mapping(&maps, mapping.addr() as u64, ranges, &self.generation, None).is_err() {
+            // Some filesystems expose a per-subvolume st_dev while maps uses
+            // the mount's superblock device. Inode and file offsets still match.
+            let device = mount_superblock_device(&self.file)?;
+            validate_mapping(
+                &maps,
+                mapping.addr() as u64,
+                ranges,
+                &self.generation,
+                Some(device),
+            )?;
+        }
 
         let mut stats = MemoryExportStats::default();
         let method = match pal::unix::fs::reflink(&self.file, file) {
-            Ok(()) => "ficlone",
+            Ok(()) => {
+                stats.reflink = true;
+                "ficlone"
+            }
             Err(_) => {
                 // A failed clone need not leave its destination untouched.
                 file.set_len(0)?;
@@ -144,6 +155,7 @@ impl MemoryExportSource {
             }
         };
         let mut entries = vec![0_u8; PAGEMAP_ENTRIES * 8];
+        let mut overlay = vec![0_u8; COPY_SIZE];
         for &(range, file_offset) in ranges {
             let mut relative = 0;
             while relative < range.len() {
@@ -165,24 +177,26 @@ impl MemoryExportSource {
                     if is_private_page(entry) {
                         run.get_or_insert(index);
                     } else if let Some(first) = run.take() {
-                        stats.dirty_pages += write_overlay(
+                        write_overlay(
                             file,
-                            mapping,
+                            guest,
                             range.start() + relative,
                             file_offset + relative,
-                            first,
-                            index,
+                            first..index,
+                            &mut overlay,
+                            &mut stats,
                         )?;
                     }
                 }
                 if let Some(first) = run {
-                    stats.dirty_pages += write_overlay(
+                    write_overlay(
                         file,
-                        mapping,
+                        guest,
                         range.start() + relative,
                         file_offset + relative,
-                        first,
-                        count,
+                        first..count,
+                        &mut overlay,
+                        &mut stats,
                     )?;
                 }
                 relative += count as u64 * PAGE_SIZE;
@@ -200,6 +214,7 @@ impl MemoryExportSource {
             logical_bytes = self.generation.length,
             base_bytes = stats.base_bytes,
             dirty_pages = stats.dirty_pages,
+            punched_pages = stats.punched_pages,
             "exported restored RAM in worker"
         );
         Ok(stats)
@@ -209,10 +224,15 @@ impl MemoryExportSource {
 /// Work performed by a successful private memory export.
 #[derive(Debug, Default)]
 pub struct MemoryExportStats {
-    /// Allocated base bytes copied, or zero when reflink succeeded.
+    /// Allocated base bytes copied, or zero when reflink succeeded. Clean base
+    /// extents retain their allocation; only zero private pages are reclaimed.
     pub base_bytes: u64,
     /// Private 4-KiB pages overlaid on the independent base.
     pub dirty_pages: u64,
+    /// Zero private pages processed by hole punching rather than data writes.
+    pub punched_pages: u64,
+    /// Whether the filesystem cloned the independent base.
+    pub reflink: bool,
 }
 
 fn is_private_page(entry: u64) -> bool {
@@ -253,6 +273,7 @@ fn validate_mapping(
     base: u64,
     ranges: &[(MemoryRange, u64)],
     source: &FileGeneration,
+    mount_device: Option<(u32, u32)>,
 ) -> anyhow::Result<()> {
     for &(range, file_offset) in ranges {
         let start = base
@@ -276,14 +297,18 @@ fn validate_mapping(
             let (major, minor) = fields[3]
                 .split_once(':')
                 .context("invalid mapping device")?;
+            let device = (
+                u32::from_str_radix(major, 16)?,
+                u32::from_str_radix(minor, 16)?,
+            );
             let mapped_offset = u64::from_str_radix(fields[2], 16)?
                 .checked_add(cursor.checked_sub(low).context("RAM mapping has a hole")?)
                 .context("mapping offset overflow")?;
             anyhow::ensure!(
                 low <= cursor
                     && fields[1] == "rw-p"
-                    && u32::from_str_radix(major, 16)? == libc::major(source.device)
-                    && u32::from_str_radix(minor, 16)? == libc::minor(source.device)
+                    && (device == (libc::major(source.device), libc::minor(source.device))
+                        || Some(device) == mount_device)
                     && fields[4].parse::<u64>()? == source.inode
                     && mapped_offset == file_offset + (cursor - start),
                 "RAM mapping is not the original private file generation at GPA {:#x}",
@@ -297,6 +322,56 @@ fn validate_mapping(
         anyhow::ensure!(cursor == end, "RAM mapping has an uncovered range");
     }
     Ok(())
+}
+
+fn mount_superblock_device(file: &File) -> anyhow::Result<(u32, u32)> {
+    let mut metadata = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: AT_EMPTY_PATH selects the live descriptor; metadata is writable
+    // and is inspected only after statx succeeds.
+    let result = unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_MNT_ID,
+            metadata.as_mut_ptr(),
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error()).context("failed to inspect RAM base mount");
+    }
+    // SAFETY: statx initialized metadata on success.
+    let metadata = unsafe { metadata.assume_init() };
+    anyhow::ensure!(
+        metadata.stx_mask & libc::STATX_MNT_ID != 0,
+        "RAM base mount identity is unavailable"
+    );
+    mount_device_from_info(
+        &std::fs::read_to_string("/proc/self/mountinfo")
+            .context("RAM mount information is unavailable")?,
+        metadata.stx_mnt_id,
+    )
+}
+
+fn mount_device_from_info(mounts: &str, mount_id: u64) -> anyhow::Result<(u32, u32)> {
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let id = fields
+            .next()
+            .context("missing mount identity")?
+            .parse::<u64>()?;
+        if id != mount_id {
+            continue;
+        }
+        fields.next().context("missing parent mount identity")?;
+        let (major, minor) = fields
+            .next()
+            .context("missing mount device")?
+            .split_once(':')
+            .context("invalid mount device")?;
+        return Ok((major.parse()?, minor.parse()?));
+    }
+    anyhow::bail!("RAM base mount {mount_id} is not present in mountinfo")
 }
 
 fn copy_sparse_base(source: &File, destination: &File, length: u64) -> anyhow::Result<u64> {
@@ -357,45 +432,87 @@ fn copy_sparse_base(source: &File, destination: &File, length: u64) -> anyhow::R
 
 fn write_overlay(
     file: &File,
-    mapping: *mut u8,
+    guest: &GuestMemory,
     gpa: u64,
     offset: u64,
-    first: usize,
-    end: usize,
-) -> anyhow::Result<u64> {
-    let relative = first as u64 * PAGE_SIZE;
+    pages: std::ops::Range<usize>,
+    buffer: &mut [u8],
+    stats: &mut MemoryExportStats,
+) -> anyhow::Result<()> {
+    let relative = pages.start as u64 * PAGE_SIZE;
     let mut offset = offset + relative;
-    let mut address = mapping.wrapping_add(usize::try_from(gpa + relative)?);
-    let mut remaining = (end - first) * PAGE_SIZE as usize;
+    let mut gpa = gpa + relative;
+    let mut remaining = pages.len() * PAGE_SIZE as usize;
     while remaining != 0 {
-        let count = remaining.min(COPY_SIZE);
-        // SAFETY: validate_mapping proved that this range belongs to the live
-        // GuestMemory's readable mapping. All VM writers are quiesced. Pass the
-        // pointer to the kernel instead of constructing a Rust reference to
-        // guest memory. A zero private page must overwrite nonzero base bytes.
-        let written = unsafe {
-            libc::pwrite(
+        let count = remaining.min(buffer.len());
+        guest
+            .read_at(gpa, &mut buffer[..count])
+            .context("failed to read private RAM pages")?;
+        let pages = buffer[..count].as_chunks::<4096>().0;
+        let mut first = 0;
+        while first < pages.len() {
+            let zero = is_zero_page(&pages[first]);
+            let mut end = first + 1;
+            while end < pages.len() && is_zero_page(&pages[end]) == zero {
+                end += 1;
+            }
+            let start_byte = first * PAGE_SIZE as usize;
+            let end_byte = end * PAGE_SIZE as usize;
+            let position = offset + start_byte as u64;
+            let bytes = &buffer[start_byte..end_byte];
+            if zero && punch_zero_run(file, position, bytes.len())? {
+                stats.punched_pages += (end - first) as u64;
+            } else {
+                file.write_all_at(bytes, position)
+                    .context("failed to write private RAM pages")?;
+                start_writeback(file, position, bytes.len())?;
+            }
+            first = end;
+        }
+        stats.dirty_pages += count as u64 / PAGE_SIZE;
+        remaining -= count;
+        offset += count as u64;
+        gpa += count as u64;
+    }
+    Ok(())
+}
+
+fn is_zero_page(bytes: &[u8; 4096]) -> bool {
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .fold(0_u64, |bits, word| bits | u64::from_ne_bytes(*word))
+        == 0
+}
+
+fn punch_zero_run(file: &File, offset: u64, length: usize) -> io::Result<bool> {
+    loop {
+        // SAFETY: A live descriptor and checked file offsets; fallocate retains
+        // no pointers. KEEP_SIZE preserves the complete RAM artifact length.
+        let result = unsafe {
+            libc::fallocate(
                 file.as_raw_fd(),
-                address.cast(),
-                count,
-                i64::try_from(offset)?,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                offset as i64,
+                length as i64,
             )
         };
-        if written < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error).context("failed to write private RAM pages");
+        if result == 0 {
+            return Ok(true);
         }
-        anyhow::ensure!(written != 0, "short write of private RAM pages");
-        let written = written as usize;
-        start_writeback(file, offset, written)?;
-        remaining -= written;
-        offset += written as u64;
-        address = address.wrapping_add(written);
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+        ) {
+            return Ok(false);
+        }
+        return Err(error);
     }
-    Ok((end - first) as u64)
 }
 
 fn start_writeback(file: &File, offset: u64, length: usize) -> io::Result<()> {
