@@ -17,6 +17,7 @@ use crate::HvPartitionInner;
 use crate::vp::HvProcessor;
 use hvdef::Vtl;
 use libhv::hv_abi::register::InterruptState;
+use libhv::hv_abi::register::PendingException;
 use libhv::hv_abi::register::PendingInterruption;
 use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::register::SegmentRegister;
@@ -43,6 +44,12 @@ use x86defs::RFlags;
 
 /// CS's index in the register page's segments.
 const CS: usize = 1;
+/// The events that hv delivers at the VP's next entry: one whose delivery an exit interrupted,
+/// and an exception that an exit's handler raised.
+const HV_EVENTS: [RegisterName; 2] = [
+    RegisterName::PENDING_INTERRUPTION,
+    RegisterName::PENDING_EVENT0,
+];
 /// The lowest vector that hv injects as an external interrupt: lower ones are exceptions'.
 const MIN_EXTERNAL_VECTOR: u8 = 16;
 /// The PICs' command ports, which take their EOIs.
@@ -184,15 +191,10 @@ impl HvProcessor<'_> {
             state.extint_pending |= work.extint;
             if work.init {
                 // INIT drops a pending NMI or ExtINT, as a reset does, the event that waits in the
-                // run page, and those that hv would deliver at the VP's next entry: an event whose
-                // delivery an exit interrupted, and an exception that an exit's handler raised.
+                // run page, and those that hv would deliver at the VP's next entry.
                 (state.nmi_pending, state.extint_pending) = (false, false);
                 self.vp.run_page().control.injection = PendingInterruption::default();
-                let events = [
-                    RegisterName::PENDING_INTERRUPTION,
-                    RegisterName::PENDING_EVENT0,
-                ];
-                if let Err(error) = self.vp.set_registers(&events, &[0, 0]) {
+                if let Err(error) = self.vp.set_registers(&HV_EVENTS, &[0, 0]) {
                     return Poll::Ready(Err(dev.fatal_error(Error::Hv(error).into())));
                 }
                 // `x86_init` resets the VP's registers and APIC, and makes an AP wait for a SIPI
@@ -423,14 +425,21 @@ impl HvProcessor<'_> {
     }
 
     /// The VP's activity: the VMM keeps its run state and pending NMI with its APIC, and hv its
-    /// interrupt state. hv re-injects an event whose delivery an exit interrupted, as its pending
-    /// interruption; saving one needs hv's VP state, which comes with save and restore.
+    /// interrupt state. Saving an event that waits for its delivery, in the run page's injection
+    /// or in hv ([`HV_EVENTS`]), needs hv's VP state, which comes with save and restore, so the
+    /// activity of a VP that holds one can't be saved yet.
     pub(crate) fn save_activity(&mut self) -> Result<vp::Activity, Error> {
-        let registers = &self.vp.run_page().registers;
-        if registers.pending_interruption.is_pending() {
+        let mut events = [0; 2];
+        self.vp.get_registers(&HV_EVENTS, &mut events)?;
+        let [interruption, exception] = events;
+        let page = self.vp.run_page();
+        if page.control.injection.is_pending()
+            || PendingInterruption(interruption as u64).is_pending()
+            || exception & PendingException::PENDING != 0
+        {
             return Err(Error::NotSupported);
         }
-        let interrupt_state = registers.interrupt_state.0;
+        let interrupt_state = page.registers.interrupt_state.0;
         let state = &*self.apic;
         Ok(vp::Activity {
             mp_state: if state.startup_suspend {
@@ -448,7 +457,9 @@ impl HvProcessor<'_> {
         })
     }
 
-    /// Sets the VP's activity, but pending events, as [`Self::save_activity`] says.
+    /// Sets the VP's activity, which can't hold pending events, as [`Self::save_activity`] says:
+    /// the events that the VP held, in the run page or in hv, are dropped, as the activity
+    /// replaces them.
     pub(crate) fn restore_activity(&mut self, value: &vp::Activity) -> Result<(), Error> {
         if value.pending_event.is_some() || value.pending_interruption.is_some() {
             return Err(Error::NotSupported);
@@ -466,8 +477,11 @@ impl HvProcessor<'_> {
         if value.interrupt_shadow {
             interrupt_state |= InterruptState::INTERRUPT_SHADOW;
         }
-        let names = [RegisterName::INTERRUPT_STATE];
-        self.vp.set_registers(&names, &[interrupt_state.into()])?;
+        let [interruption, exception] = HV_EVENTS;
+        let names = [RegisterName::INTERRUPT_STATE, interruption, exception];
+        let values = [u128::from(interrupt_state), 0, 0];
+        self.vp.set_registers(&names, &values)?;
+        self.vp.run_page().control.injection = PendingInterruption::default();
         let state = &mut *self.apic;
         (state.startup_suspend, state.halted) = (startup_suspend, halted);
         state.nmi_pending = value.nmi_pending;
