@@ -275,7 +275,7 @@ async fn ends_the_pic_interrupts_that_it_drops(driver: DefaultDriver) {
     let mut processor = binder.bind().unwrap();
     let lint0 = 0x700_u32.to_le_bytes();
     (processor.apic.apic.access(&mut Client)).mmio_write(0xfee0_0350, &lint0);
-    let dev = PicDevices::new(8);
+    let dev = PicDevices::new(8, 0x70);
 
     assert!(raise(&partition, &mut processor, &dev, 0).await);
     assert!(!processor.vp.run_page().control.injection.is_pending());
@@ -289,6 +289,40 @@ async fn ends_the_pic_interrupts_that_it_drops(driver: DefaultDriver) {
     assert!(raise(&partition, &mut processor, &dev, 0).await);
     assert!(raise(&partition, &mut processor, &dev, 3).await);
     assert_eq!(*dev.vectors.borrow(), [8, 0x74, 8, 11]);
+}
+
+// Test: With the primary PIC's vectors from 8 and the secondary's from 70h, raise IRQ8, and leave
+//       its interrupt in service, as while its handler runs; raise IRQ0, whose interrupt the scan
+//       drops, then IRQ9; end IRQ8's interrupt as the guest does, and raise IRQ9 again. Then do
+//       the same with the primary's vectors from 20h and the secondary's from 8, and IRQ3, IRQ11
+//       (dropped) and IRQ4.
+// Expected: ending the dropped interrupt ends it on its own PIC only, so the other PIC's
+//       interrupt stays in service, and IRQ9, then IRQ4, wait for the guest's EOI.
+#[async_test]
+async fn leaves_the_other_pics_interrupt_in_service(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+    let lint0 = 0x700_u32.to_le_bytes();
+    (processor.apic.apic.access(&mut Client)).mmio_write(0xfee0_0350, &lint0);
+
+    let cases = [
+        ((8, 0x70), [8, 0, 9], &[0xa0, 0x20][..], [0x70, 8, 0x71]),
+        ((0x20, 8), [3, 11, 4], &[0x20][..], [0x23, 11, 0x24]),
+    ];
+    for ((primary, secondary), [first, dropped, waits], eois, vectors) in cases {
+        let dev = PicDevices::new(primary, secondary);
+        assert!(!raise(&partition, &mut processor, &dev, first).await);
+        processor.vp.run_page().control.injection = PendingInterruption::default();
+        assert!(raise(&partition, &mut processor, &dev, dropped).await);
+        assert!(!raise(&partition, &mut processor, &dev, waits).await);
+        assert!(!processor.vp.run_page().control.injection.is_pending());
+        for &port in eois {
+            dev.write_io(VpIndex::BSP, port, &[0x20]).await;
+        }
+        assert!(!raise(&partition, &mut processor, &dev, waits).await);
+        assert_eq!(*dev.vectors.borrow(), vectors);
+        processor.vp.run_page().control.injection = PendingInterruption::default();
+    }
 }
 
 /// Raises IRQ `irq` of `dev`'s PIC on a new edge, which LINT0 brings to VP 0, scans the VP, and
@@ -458,19 +492,19 @@ struct PicDevices {
 
 impl PicDevices {
     /// A dual PIC that the guest set up, with all its IRQs unmasked, the primary's vectors from
-    /// `base`, and the secondary's from 70h.
-    fn new(base: u8) -> Self {
+    /// `primary`, and the secondary's from `secondary`.
+    fn new(primary: u8, secondary: u8) -> Self {
         let mut pic = DualPic::new(
             LineInterrupt::detached(),
             &mut ExternallyManagedPortIoIntercepts,
         );
         let icws = [
             (0x20, 0x11),
-            (0x21, base),
+            (0x21, primary),
             (0x21, 0x04),
             (0x21, 0x01),
             (0xa0, 0x11),
-            (0xa1, 0x70),
+            (0xa1, secondary),
             (0xa1, 0x02),
             (0xa1, 0x01),
         ];
