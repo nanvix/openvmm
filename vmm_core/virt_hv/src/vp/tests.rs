@@ -14,12 +14,14 @@ use libhv::hv_abi::message::AccessType;
 use libhv::hv_abi::message::ExecutionState;
 use libhv::hv_abi::message::InterceptHeader;
 use libhv::hv_abi::message::IoPortIntercept;
+use libhv::hv_abi::message::MemoryIntercept;
 use libhv::hv_abi::message::Message;
 use libhv::hv_abi::message::MessageType;
 use libhv::hv_abi::message::MsrIntercept;
 use libhv::hv_abi::register::PendingException;
 use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::register::SegmentRegister;
+use libhv::hv_abi::run_page::RegisterPage;
 use libhv_fake::FakeHv;
 use libhv_fake::message;
 use pal::unix::pthread::Pthread;
@@ -39,6 +41,10 @@ use virt::VpHaltReason;
 use virt::VpIndex;
 use virt::io::CpuIo;
 use vm_topology::processor::TopologyBuilder;
+use x86emu::Gp;
+
+/// An MMIO address: outside the tests' 1 MiB of RAM.
+const MMIO: u64 = 0xfed0_0000;
 
 /// A partition with one VP on a fake hv, and the fake's ID for it.
 async fn one_vp(driver: &DefaultDriver) -> (FakeHv, u64, HvPartition, HvProcessorBinder) {
@@ -56,26 +62,39 @@ fn zeros(kind: MessageType) -> Message {
     message(kind, 0u64)
 }
 
-/// Port I/O by a 1-byte instruction at `rip`: an access to `port` that `access_info` describes,
-/// with `rax`.
-fn io(access_type: AccessType, rip: u64, port: u16, access_info: u8, rax: u64) -> Message {
-    let header = InterceptHeader {
+/// The header of an exit at an instruction of `length` bytes at `rip`.
+fn header(access_type: AccessType, rip: u64, length: u8) -> InterceptHeader {
+    InterceptHeader {
         vp: libhv::hv_abi::vp::VpIndex(0),
-        instruction_length_and_cr8: 1,
+        instruction_length_and_cr8: length,
         access_type,
         execution_state: ExecutionState::default(),
         cs: SegmentRegister::default(),
         rip,
         rflags: 2,
-    };
+    }
+}
+
+/// Port I/O by a 1-byte instruction at `rip`: an access to `port` that `access_info` describes,
+/// with `rax`, and the instruction's `bytes` if it's a string instruction.
+fn io(
+    access_type: AccessType,
+    rip: u64,
+    port: u16,
+    access_info: u8,
+    rax: u64,
+    bytes: &[u8],
+) -> Message {
+    let mut instruction_bytes = [0; 16];
+    instruction_bytes[..bytes.len()].copy_from_slice(bytes);
     let io = IoPortIntercept {
-        header,
+        header: header(access_type, rip, 1),
         port,
         access_info,
-        instruction_byte_count: 0,
+        instruction_byte_count: bytes.len() as u8,
         reserved: 0,
         rax,
-        instruction_bytes: [0; 16],
+        instruction_bytes,
         ds: SegmentRegister::default(),
         es: SegmentRegister::default(),
         rcx: 0,
@@ -87,17 +106,8 @@ fn io(access_type: AccessType, rip: u64, port: u16, access_info: u8, rax: u64) -
 
 /// An MSR access to `msr` by a 2-byte instruction at `rip`, with `rax` and `rdx`.
 fn msr(access_type: AccessType, rip: u64, msr: u32, rax: u64, rdx: u64) -> Message {
-    let header = InterceptHeader {
-        vp: libhv::hv_abi::vp::VpIndex(0),
-        instruction_length_and_cr8: 2,
-        access_type,
-        execution_state: ExecutionState::default(),
-        cs: SegmentRegister::default(),
-        rip,
-        rflags: 2,
-    };
     let msr = MsrIntercept {
-        header,
+        header: header(access_type, rip, 2),
         msr,
         reserved: 0,
         rdx,
@@ -106,16 +116,59 @@ fn msr(access_type: AccessType, rip: u64, msr: u32, rax: u64, rdx: u64) -> Messa
     message(MessageType::MSR_INTERCEPT, msr)
 }
 
+/// An access to `gva`, unmapped MMIO, by the instruction `bytes` at `rip`. hv found the GVA's
+/// translation, and the address is the same.
+fn memory(access_type: AccessType, rip: u64, gva: u64, bytes: &[u8]) -> Message {
+    let mut instruction_bytes = [0; 16];
+    instruction_bytes[..bytes.len()].copy_from_slice(bytes);
+    let memory = MemoryIntercept {
+        header: header(access_type, rip, 0),
+        cache_type: 0,
+        instruction_byte_count: bytes.len() as u8,
+        access_info: 0b11,
+        tpr_priority: 0,
+        reserved: 0,
+        gva,
+        gpa: gva,
+        instruction_bytes,
+    };
+    message(MessageType::UNMAPPED_GPA, memory)
+}
+
+/// Puts the register page in flat 32-bit protected mode without paging, or in 64-bit mode if
+/// `long`, as hv leaves it at an exit.
+fn flat(registers: &mut RegisterPage, long: bool) {
+    // Present, read/write or execute/read, accessed, with 4-KiB granularity, and 32-bit, or 64-bit
+    // code.
+    let (code, cr0, cr4, efer) = if long {
+        (0xa09b, 0x8000_0011, 0x20, 0x500)
+    } else {
+        (0xc09b, 0x11, 0, 0)
+    };
+    let segment = |selector, attributes| SegmentRegister {
+        base: 0,
+        limit: 0xffff_ffff,
+        selector,
+        attributes,
+    };
+    let data = segment(0x10, 0xc093);
+    registers.segments = [data, segment(8, code), data, data, data, data];
+    (registers.cr0, registers.cr4, registers.efer) = (cr0, cr4, efer);
+    registers.rflags = 2;
+}
+
 /// Sends the calling thread a kick.
 fn kick_self() {
     Pthread::current().signal(libc::SIGRTMIN()).unwrap();
 }
 
-/// Devices whose ports read as `input`, and which record port writes and fatal errors.
+/// Devices whose ports and MMIO read as `input`, and which record port and MMIO writes and fatal
+/// errors.
 #[derive(Default)]
 struct Devices {
     input: u64,
     writes: RefCell<Vec<(u16, Vec<u8>)>>,
+    mmio: RefCell<Vec<(u64, Vec<u8>)>>,
     errors: RefCell<Vec<String>>,
 }
 
@@ -130,12 +183,12 @@ impl CpuIo for Devices {
 
     fn handle_eoi(&self, _irq: u32) {}
 
-    async fn read_mmio(&self, _vp: VpIndex, _address: u64, _data: &mut [u8]) {
-        unreachable!("no MMIO")
+    async fn read_mmio(&self, _vp: VpIndex, _address: u64, data: &mut [u8]) {
+        data.copy_from_slice(&self.input.to_le_bytes()[..data.len()]);
     }
 
-    async fn write_mmio(&self, _vp: VpIndex, _address: u64, _data: &[u8]) {
-        unreachable!("no MMIO")
+    async fn write_mmio(&self, _vp: VpIndex, address: u64, data: &[u8]) {
+        self.mmio.borrow_mut().push((address, data.to_vec()));
     }
 
     async fn read_io(&self, _vp: VpIndex, _port: u16, data: &mut [u8]) {
@@ -232,29 +285,21 @@ async fn request_yield_kicks_the_vps_thread(driver: DefaultDriver) {
 // Expected: Each VP halts with a fatal error that names its exit.
 #[async_test]
 async fn fails_cleanly_at_other_exits(driver: DefaultDriver) {
-    let unhandled = [
-        // A string IN of a byte.
-        (
-            io(AccessType::READ, 0, 0x60, 0b1001, 0),
-            "string or REP port I/O",
-        ),
-        (zeros(MessageType::UNMAPPED_GPA), "memory"),
-        (zeros(MessageType::HYPERCALL_INTERCEPT), "hypercall"),
-    ]
-    .map(|(exit, kind)| (exit, format!("unhandled {kind} exit")));
+    let unhandled = [(MessageType::HYPERCALL_INTERCEPT, "hypercall")]
+        .map(|(kind, exit)| (kind, format!("unhandled {exit} exit")));
     let others = [
         (
-            zeros(MessageType::INVALID_VP_REGISTER_VALUE),
+            MessageType::INVALID_VP_REGISTER_VALUE,
             "VP 0 has an invalid register value".to_owned(),
         ),
         (
-            zeros(MessageType(0x8000_0002)),
+            MessageType(0x8000_0002),
             "unknown exit message type 0x80000002".to_owned(),
         ),
     ];
-    for (exit, error) in unhandled.into_iter().chain(others) {
+    for (kind, error) in unhandled.into_iter().chain(others) {
         let (fake, id, _partition, mut binder) = one_vp(&driver).await;
-        fake.on_run(id, 0, move |run| *run.message = exit);
+        fake.on_run(id, 0, move |run| *run.message = zeros(kind));
         let dev = Devices::default();
         assert!(matches!(run(&mut binder, &dev).await, VpHaltReason::Cancel));
         assert_eq!(*dev.errors.borrow(), [error]);
@@ -315,9 +360,9 @@ fn fails_fast_when_a_kick_cant_be_sent() {
 async fn completes_port_io(driver: DefaultDriver) {
     let (fake, id, _partition, mut binder) = one_vp(&driver).await;
     let rax = 0x1111_2222_3333_4441;
-    let out = io(AccessType::WRITE, 0x1000, 0x80, 1, rax);
+    let out = io(AccessType::WRITE, 0x1000, 0x80, 1, rax, &[]);
     fake.on_run(id, 0, move |run| *run.message = out);
-    let input = io(AccessType::READ, 0x1001, 0x60, 2, rax);
+    let input = io(AccessType::READ, 0x1001, 0x60, 2, rax, &[]);
     fake.on_run(id, 0, move |run| {
         assert_eq!(run.registers.rip, 0x1001);
         *run.message = input;
@@ -362,4 +407,99 @@ async fn completes_msr_accesses_or_fails_them_with_gp(driver: DefaultDriver) {
         | PendingException::DELIVER_ERROR_CODE
         | 13 << PendingException::VECTOR_SHIFT;
     assert_eq!(fake.register(id, 0, RegisterName::PENDING_EVENT0.0), gp);
+}
+
+// Test: Run a VP in 32-bit protected mode that reads a dword from MMIO into EAX
+//       (`mov eax, [ebx]`), writes it back (`mov [ebx], eax`), and triple faults.
+// Expected: The emulator reads the devices' dword into EAX and writes it back to the same
+//       address. Each instruction completes, so the next dispatch takes RIP past it.
+#[async_test]
+async fn emulates_mmio(driver: DefaultDriver) {
+    let (fake, id, _partition, mut binder) = one_vp(&driver).await;
+    let read = memory(AccessType::READ, 0x1000, MMIO, &[0x8b, 0x03]);
+    fake.on_run(id, 0, move |run| {
+        flat(run.registers, false);
+        run.registers.rip = 0x1000;
+        run.registers.gp[Gp::RBX as usize] = MMIO;
+        *run.message = read;
+    });
+    let write = memory(AccessType::WRITE, 0x1002, MMIO, &[0x89, 0x03]);
+    fake.on_run(id, 0, move |run| {
+        assert_eq!(run.registers.rip, 0x1002);
+        assert_eq!(run.registers.gp[Gp::RAX as usize], 0x1234_5678);
+        *run.message = write;
+    });
+    fake.on_run(id, 0, |run| {
+        assert_eq!(run.registers.rip, 0x1004);
+        *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
+    });
+    let dev = Devices {
+        input: 0x1234_5678,
+        ..Default::default()
+    };
+    let reason = run(&mut binder, &dev).await;
+    assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
+    let dword = 0x1234_5678u32.to_le_bytes().to_vec();
+    assert_eq!(*dev.mmio.borrow(), [(MMIO, dword)]);
+    assert!(dev.errors.borrow().is_empty());
+}
+
+// Test: Run a VP in 32-bit protected mode that writes a byte of its memory to a port (`outsb`),
+//       and triple faults.
+// Expected: The emulator writes the byte at DS:ESI to port DX, and moves ESI and RIP past it.
+#[async_test]
+async fn emulates_string_port_io(driver: DefaultDriver) {
+    let (fake, id, partition, mut binder) = one_vp(&driver).await;
+    partition.inner.gm.write_at(0x500, &[0x5a]).unwrap();
+    let outsb = io(AccessType::WRITE, 0x1000, 0x80, 0b1001, 0, &[0x6e]);
+    fake.on_run(id, 0, move |run| {
+        flat(run.registers, false);
+        run.registers.rip = 0x1000;
+        run.registers.gp[Gp::RDX as usize] = 0x80;
+        run.registers.gp[Gp::RSI as usize] = 0x500;
+        *run.message = outsb;
+    });
+    fake.on_run(id, 0, |run| {
+        assert_eq!(run.registers.rip, 0x1001);
+        assert_eq!(run.registers.gp[Gp::RSI as usize], 0x501);
+        *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
+    });
+    let dev = Devices::default();
+    let reason = run(&mut binder, &dev).await;
+    assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
+    assert_eq!(*dev.writes.borrow(), [(0x80, vec![0x5a])]);
+    assert!(dev.errors.borrow().is_empty());
+}
+
+// Test: Run a VP in 64-bit mode whose MMIO read (`mov eax, [rbx]`) has a non-canonical address,
+//       and which then triple faults.
+// Expected: The emulator raises #GP(0), which goes to hv's PENDING_EVENT0 register, and touches
+//       neither the devices nor RIP.
+#[async_test]
+async fn raises_the_emulators_exceptions(driver: DefaultDriver) {
+    let (fake, id, _partition, mut binder) = one_vp(&driver).await;
+    let non_canonical = 1 << 63;
+    let read = memory(AccessType::READ, 0x1000, non_canonical, &[0x8b, 0x03]);
+    fake.on_run(id, 0, move |run| {
+        flat(run.registers, true);
+        run.registers.rip = 0x1000;
+        run.registers.gp[Gp::RBX as usize] = non_canonical;
+        *run.message = read;
+    });
+    fake.on_run(id, 0, |run| {
+        assert_eq!(run.registers.rip, 0x1000);
+        *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
+    });
+    let dev = Devices::default();
+    let reason = run(&mut binder, &dev).await;
+    assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
+    let gp = hvdef::HvX64PendingExceptionEvent::new()
+        .with_event_pending(true)
+        .with_event_type(hvdef::HV_X64_PENDING_EVENT_EXCEPTION)
+        .with_deliver_error_code(true)
+        .with_vector(x86defs::Exception::GENERAL_PROTECTION_FAULT.0.into());
+    let event = fake.register(id, 0, RegisterName::PENDING_EVENT0.0);
+    assert_eq!(event, u128::from(gp));
+    assert!(dev.mmio.borrow().is_empty());
+    assert!(dev.errors.borrow().is_empty());
 }

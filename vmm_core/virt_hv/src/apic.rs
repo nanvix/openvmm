@@ -248,19 +248,11 @@ impl HvProcessor<'_> {
 
     /// The APIC page's base, while the APIC is enabled in xAPIC mode: the instruction emulator
     /// sends the VP's accesses to it to the APIC.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the instruction emulator calls it")
-    )]
     pub(crate) fn apic_base(&self) -> Option<u64> {
         self.apic.apic.base_address()
     }
 
     /// Reads the APIC page at `address`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the instruction emulator calls it")
-    )]
     pub(crate) fn apic_read(&mut self, dev: &impl CpuIo, address: u64, data: &mut [u8]) {
         let ApicState { apic, vmtime, .. } = &mut *self.apic;
         let mut client = HvApicClient::new(self.partition, self.vp, vmtime, dev);
@@ -268,10 +260,6 @@ impl HvProcessor<'_> {
     }
 
     /// Writes the APIC page at `address`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the instruction emulator calls it")
-    )]
     pub(crate) fn apic_write(&mut self, dev: &impl CpuIo, address: u64, data: &[u8]) {
         let ApicState { apic, vmtime, .. } = &mut *self.apic;
         let mut client = HvApicClient::new(self.partition, self.vp, vmtime, dev);

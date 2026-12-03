@@ -1,0 +1,294 @@
+// Copyright(c) The Maintainers of Nanvix.
+// Licensed under the MIT License.
+
+//! The instruction emulator, for the exits whose message doesn't describe the access in full:
+//! string and REP port I/O, and memory intercepts such as MMIO (hv's
+//! `docs/openvmm-integration.md`, §8 and §10). It runs on the run page's registers, walks the
+//! guest's page tables in its memory, and raises its faults through hv's `PENDING_EVENT0` register.
+
+use crate::vp::HvProcessor;
+use guestmem::GuestMemory;
+use libhv::hv_abi::message::AccessType;
+use libhv::hv_abi::message::ExecutionState;
+use libhv::hv_abi::message::InterceptHeader;
+use libhv::hv_abi::message::IoPortIntercept;
+use libhv::hv_abi::message::MemoryIntercept;
+use libhv::hv_abi::register::RegisterName;
+use libhv::hv_abi::run_page::RegisterPage;
+use virt::VpHaltReason;
+use virt::VpIndex;
+use virt::io::CpuIo;
+use virt_support_x86emu::emulate::EmuCheckVtlAccessError;
+use virt_support_x86emu::emulate::EmuTranslateError;
+use virt_support_x86emu::emulate::EmuTranslateResult;
+use virt_support_x86emu::emulate::EmulatorMemoryAccess;
+use virt_support_x86emu::emulate::EmulatorSupport;
+use virt_support_x86emu::emulate::InitialTranslation;
+use virt_support_x86emu::emulate::TranslateGvaSupport;
+use virt_support_x86emu::emulate::TranslateMode;
+use virt_support_x86emu::emulate::emulate_translate_gva;
+use virt_support_x86emu::translate::EncryptionMode;
+use virt_support_x86emu::translate::TranslationRegisters;
+use x86defs::RFlags;
+use x86defs::SegmentRegister;
+use x86defs::cpuid::Vendor;
+use x86emu::Gp;
+use x86emu::Segment;
+
+/// In `MemoryIntercept::access_info`: the GVA translates to the GPA, so the emulator needn't walk.
+const GVA_TRANSLATES: u8 = 1 << 1;
+
+/// An exit that the emulator runs.
+#[derive(Clone, Copy)]
+pub(crate) enum Intercept<'a> {
+    /// String or REP port I/O.
+    Io(&'a IoPortIntercept),
+    /// An access to an unmapped guest page, such as MMIO, or one that the page's rights deny.
+    Memory(&'a MemoryIntercept),
+}
+
+impl Intercept<'_> {
+    fn header(&self) -> &InterceptHeader {
+        match self {
+            Self::Io(io) => &io.header,
+            Self::Memory(memory) => &memory.header,
+        }
+    }
+}
+
+impl HvProcessor<'_> {
+    /// Runs the instruction that `intercept` exited at in the emulator, which completes it in the
+    /// run page, or makes hv inject the fault that it raises.
+    pub(crate) async fn emulate(
+        &mut self,
+        dev: &impl CpuIo,
+        intercept: Intercept<'_>,
+    ) -> Result<(), VpHaltReason> {
+        let partition = self.partition;
+        let memory = EmulatorMemoryAccess {
+            gm: &partition.gm,
+            kx_gm: &partition.gm,
+            ux_gm: &partition.gm,
+        };
+        let mut emulation = Emulation {
+            vp_index: self.vp_index(),
+            processor: self,
+            dev,
+            intercept,
+        };
+        virt_support_x86emu::emulate::emulate(&mut emulation, &memory, dev).await
+    }
+}
+
+/// The emulator's view of a VP, over its run page.
+struct Emulation<'a, 'b, D> {
+    vp_index: VpIndex,
+    processor: &'a mut HvProcessor<'b>,
+    dev: &'a D,
+    intercept: Intercept<'a>,
+}
+
+impl<D> Emulation<'_, '_, D> {
+    fn page(&mut self) -> &mut RegisterPage {
+        &mut self.processor.vp.run_page().registers
+    }
+}
+
+/// A segment register of the register page, as the emulator takes it.
+fn segment(segment: libhv::hv_abi::register::SegmentRegister) -> SegmentRegister {
+    SegmentRegister {
+        base: segment.base,
+        limit: segment.limit,
+        selector: segment.selector,
+        attributes: segment.attributes.into(),
+    }
+}
+
+/// The name of XMM register `index`, which hv holds as a register, as it does XMM6 to XMM15, which
+/// the register page doesn't.
+fn xmm(index: usize) -> RegisterName {
+    RegisterName(RegisterName::XMM0.0 + index as u32)
+}
+
+impl<D: CpuIo> EmulatorSupport for Emulation<'_, '_, D> {
+    fn vp_index(&self) -> VpIndex {
+        self.vp_index
+    }
+
+    fn vendor(&self) -> Vendor {
+        self.processor.partition.caps.vendor
+    }
+
+    fn gp(&mut self, index: Gp) -> u64 {
+        self.page().gp[index as usize]
+    }
+
+    fn set_gp(&mut self, index: Gp, value: u64) {
+        self.processor.set_gp(index as usize, value);
+    }
+
+    fn rip(&mut self) -> u64 {
+        self.page().rip
+    }
+
+    fn set_rip(&mut self, value: u64) {
+        let page = self.page();
+        page.rip = value;
+        page.dirty |= RegisterPage::DIRTY_INSTRUCTION_POINTER;
+    }
+
+    fn segment(&mut self, index: Segment) -> SegmentRegister {
+        segment(self.page().segments[index as usize])
+    }
+
+    fn efer(&mut self) -> u64 {
+        self.page().efer
+    }
+
+    fn cr0(&mut self) -> u64 {
+        self.page().cr0
+    }
+
+    fn cr4(&mut self) -> u64 {
+        self.page().cr4
+    }
+
+    fn rflags(&mut self) -> RFlags {
+        self.page().rflags.into()
+    }
+
+    fn set_rflags(&mut self, value: RFlags) {
+        let page = self.page();
+        page.rflags = value.into();
+        page.dirty |= RegisterPage::DIRTY_FLAGS;
+    }
+
+    fn xmm(&mut self, index: usize) -> u128 {
+        if let Some(&value) = self.page().xmm.get(index) {
+            return value;
+        }
+        let mut value = [0];
+        self.processor
+            .vp
+            .get_registers(&[xmm(index)], &mut value)
+            .expect("hv reads XMM6 to XMM15");
+        value[0]
+    }
+
+    fn set_xmm(&mut self, index: usize, value: u128) {
+        let page = self.page();
+        if let Some(xmm) = page.xmm.get_mut(index) {
+            *xmm = value;
+            page.dirty |= RegisterPage::DIRTY_XMM;
+        } else {
+            self.processor
+                .vp
+                .set_registers(&[xmm(index)], &[value])
+                .expect("hv writes XMM6 to XMM15");
+        }
+    }
+
+    fn flush(&mut self) {}
+
+    fn instruction_bytes(&self) -> &[u8] {
+        let (bytes, count) = match self.intercept {
+            Intercept::Io(io) => (&io.instruction_bytes, io.instruction_byte_count),
+            Intercept::Memory(memory) => (&memory.instruction_bytes, memory.instruction_byte_count),
+        };
+        &bytes[..usize::from(count).min(bytes.len())]
+    }
+
+    fn physical_address(&self) -> Option<u64> {
+        match self.intercept {
+            Intercept::Io(_) => None,
+            Intercept::Memory(memory) => Some(memory.gpa),
+        }
+    }
+
+    fn initial_gva_translation(&mut self) -> Option<InitialTranslation> {
+        let Intercept::Memory(memory) = self.intercept else {
+            return None;
+        };
+        if memory.access_info & GVA_TRANSLATES == 0 {
+            return None;
+        }
+        let translate_mode = match memory.header.access_type {
+            AccessType::READ => TranslateMode::Read,
+            AccessType::WRITE => TranslateMode::Write,
+            AccessType::EXECUTE => TranslateMode::Execute,
+            _ => return None,
+        };
+        Some(InitialTranslation {
+            gva: memory.gva,
+            gpa: memory.gpa,
+            translate_mode,
+        })
+    }
+
+    fn interruption_pending(&self) -> bool {
+        self.intercept.header().execution_state.0 & ExecutionState::INTERRUPTION_PENDING != 0
+    }
+
+    fn check_vtl_access(
+        &mut self,
+        _gpa: u64,
+        _mode: TranslateMode,
+    ) -> Result<(), EmuCheckVtlAccessError> {
+        Ok(())
+    }
+
+    fn translate_gva(
+        &mut self,
+        gva: u64,
+        mode: TranslateMode,
+    ) -> Result<EmuTranslateResult, EmuTranslateError> {
+        emulate_translate_gva(self, gva, mode)
+    }
+
+    fn inject_pending_event(&mut self, event: hvdef::HvX64PendingEvent) {
+        let names = [RegisterName::PENDING_EVENT0, RegisterName::PENDING_EVENT1];
+        let values = [u128::from(event.reg_0), u128::from(event.reg_1)];
+        self.processor
+            .vp
+            .set_registers(&names, &values)
+            .expect("hv takes the emulator's exceptions");
+    }
+
+    fn is_gpa_mapped(&self, gpa: u64, _write: bool) -> bool {
+        let ram = self.processor.partition.mem_layout.ram();
+        ram.iter().any(|ram| ram.range.contains_addr(gpa))
+    }
+
+    fn lapic_base_address(&self) -> Option<u64> {
+        self.processor.apic_base()
+    }
+
+    fn lapic_read(&mut self, address: u64, data: &mut [u8]) {
+        self.processor.apic_read(self.dev, address, data);
+    }
+
+    fn lapic_write(&mut self, address: u64, data: &[u8]) {
+        self.processor.apic_write(self.dev, address, data);
+    }
+}
+
+impl<D> TranslateGvaSupport for Emulation<'_, '_, D> {
+    fn guest_memory(&self) -> &GuestMemory {
+        &self.processor.partition.gm
+    }
+
+    fn acquire_tlb_lock(&mut self) {}
+
+    fn registers(&mut self) -> TranslationRegisters {
+        let page = self.page();
+        TranslationRegisters {
+            cr0: page.cr0,
+            cr4: page.cr4,
+            efer: page.efer,
+            cr3: page.cr3,
+            rflags: page.rflags,
+            ss: segment(page.segments[Segment::SS as usize]),
+            encryption_mode: EncryptionMode::None,
+        }
+    }
+}
