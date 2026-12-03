@@ -15,6 +15,7 @@ use chipset_device::interrupt::LineInterruptTarget;
 use chipset_device::pio::ExternallyManagedPortIoIntercepts;
 use chipset_device::pio::PortIoIntercept;
 use hvdef::Vtl;
+use libhv::hv_abi::hypercall::Status;
 use libhv::hv_abi::register::InterruptState;
 use libhv::hv_abi::register::PendingInterruption;
 use libhv::hv_abi::register::RegisterName;
@@ -22,8 +23,10 @@ use libhv::hv_abi::register::SegmentRegister;
 use libhv::hv_abi::run_page::RegisterPage;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use pal_async::timer::PolledTimer;
 use std::cell::RefCell;
 use std::future::poll_fn;
+use std::io;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -38,9 +41,12 @@ use virt::irqcon::MsiRequest;
 use virt::x86::MsrError;
 use virt::x86::vp;
 use vm_topology::processor::TopologyBuilder;
+use vm_topology::processor::x86::X2ApicState;
 use vmcore::line_interrupt::LineInterrupt;
 use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeKeeper;
+use x86defs::apic::DeliveryMode;
+use x86defs::apic::Icr;
 
 /// RFLAGS with interrupts on, and off.
 const IF_ON: u64 = 0x202;
@@ -82,6 +88,22 @@ async fn one_vp(driver: &DefaultDriver) -> (HvPartition, HvProcessorBinder) {
 /// Scans the VP's APIC, as the run loop does before a dispatch.
 fn scan(processor: &mut HvProcessor<'_>, dev: &impl CpuIo) -> Poll<Result<(), VpHaltReason>> {
     processor.scan(dev, &mut Context::from_waker(Waker::noop()), true)
+}
+
+/// Has `from` send the APIC whose ID is `apic_id` an IPI with delivery mode `mode` and `vector`,
+/// asserted, as a guest sends INIT and SIPI: it writes the ICR's high half, which names the
+/// destination, then its low half, which sends the IPI.
+fn send_ipi(from: &mut HvProcessor<'_>, apic_id: u32, mode: DeliveryMode, vector: u8) {
+    let icr = Icr::new()
+        .with_vector(vector)
+        .with_delivery_mode(mode.0)
+        .with_level_assert(true)
+        .with_xapic_mda(apic_id as u8);
+    let icr = u64::from(icr);
+    for (offset, value) in [(0x310, icr >> 32), (0x300, icr & 0xffff_ffff)] {
+        let value = (value as u32).to_le_bytes();
+        from.apic_write(&Pic::default(), 0xfee0_0000 + offset, &value);
+    }
 }
 
 // Test: Send an NMI to an AP, which waits for a SIPI from reset, and scan it; then let it run, as
@@ -266,22 +288,14 @@ async fn starts_an_ap_with_init_and_sipi(driver: DefaultDriver) {
     assert!(scan(&mut ap, &Pic::default()).is_pending());
     assert!(!ap.vp.run_page().control.injection.is_pending());
 
-    for (offset, value) in [(0x310, apic_id << 24), (0x300, 0x4500)] {
-        bsp.apic_write(&Pic::default(), 0xfee0_0000 + offset, &value.to_le_bytes());
-    }
+    send_ipi(&mut bsp, apic_id, DeliveryMode::INIT, 0);
     assert!(scan(&mut ap, &Pic::default()).is_pending());
-    bsp.apic_write(&Pic::default(), 0xfee0_0300, &0x469a_u32.to_le_bytes());
+    send_ipi(&mut bsp, apic_id, DeliveryMode::SIPI, 0x9a);
     assert!(matches!(
         scan(&mut ap, &Pic::default()),
         Poll::Ready(Ok(()))
     ));
     let page = ap.vp.run_page();
-    let segment = |base, limit, selector, attributes| SegmentRegister {
-        base,
-        limit,
-        selector,
-        attributes,
-    };
     let [es, cs, ss, ds, fs, gs] = page.registers.segments;
     assert_eq!(cs, segment(0x9a000, 0xffff, 0x9a00, 0x9b));
     assert_eq!([es, ss, ds, fs, gs], [segment(0, 0xffff, 0, 0x93); 5]);
@@ -289,6 +303,65 @@ async fn starts_an_ap_with_init_and_sipi(driver: DefaultDriver) {
     let dirty = RegisterPage::DIRTY_SEGMENTS | RegisterPage::DIRTY_INSTRUCTION_POINTER;
     assert_eq!(page.registers.dirty, dirty);
     assert!(!page.control.injection.is_pending());
+}
+
+/// A segment register.
+fn segment(base: u64, limit: u32, selector: u16, attributes: u16) -> SegmentRegister {
+    SegmentRegister {
+        base,
+        limit,
+        selector,
+        attributes,
+    }
+}
+
+// Test: Start VP 1 with INIT and SIPI, and let it run until it halts at an exit that leaves hv an
+//       interrupt to deliver again, and the exception that an exit's handler raised (hv holds only
+//       one of them at a time; the test checks that INIT drops each). Then have VP 0 send it INIT
+//       and a SIPI for page 10h, and scan VP 1 after each.
+// Expected: INIT makes the running VP 1 wait for a SIPI again, and drops the events that hv held;
+//       the SIPI starts it at 1000:0000.
+#[async_test]
+async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
+    let (_partition, mut binders) = vps(&driver, 2).await;
+    let [bsp, ap] = &mut binders[..] else {
+        panic!("two VPs expected");
+    };
+    let (mut bsp, mut ap) = (bsp.bind().unwrap(), ap.bind().unwrap());
+    let apic_id = ap.apic.vp_info.apic_id;
+    send_ipi(&mut bsp, apic_id, DeliveryMode::INIT, 0);
+    send_ipi(&mut bsp, apic_id, DeliveryMode::SIPI, 0x9a);
+    assert!(matches!(
+        scan(&mut ap, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    let events = [
+        RegisterName::PENDING_INTERRUPTION,
+        RegisterName::PENDING_EVENT0,
+    ];
+    let interrupted = interrupt(0x30).0.into();
+    ap.vp.set_registers(&events[..1], &[interrupted]).unwrap();
+    ap.inject_exception(13, Some(0)).unwrap();
+    ap.apic.halt();
+
+    send_ipi(&mut bsp, apic_id, DeliveryMode::INIT, 0);
+    assert!(scan(&mut ap, &Pic::default()).is_pending());
+    assert_eq!(
+        ap.save_activity().unwrap().mp_state,
+        vp::MpState::WaitForSipi
+    );
+    let mut held = [1; 2];
+    ap.vp.get_registers(&events, &mut held).unwrap();
+    assert_eq!(held, [0; 2]);
+    send_ipi(&mut bsp, apic_id, DeliveryMode::SIPI, 0x10);
+    assert!(matches!(
+        scan(&mut ap, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    let registers = &ap.vp.run_page().registers;
+    let [_, cs, ..] = registers.segments;
+    assert_eq!(cs, segment(0x10000, 0xffff, 0x1000, 0x9b));
+    assert_eq!(registers.rip, 0);
 }
 
 // Test: Read VP 0's spurious-interrupt register and APIC base MSR, switch the APIC to x2APIC mode
@@ -316,6 +389,39 @@ async fn switches_to_x2apic_through_the_base_msr(driver: DefaultDriver) {
     ));
 }
 
+// Test: Build a two-VP partition whose topology enables x2APIC, as `--x2apic on` does, and read
+//       each VP's APIC base MSR and x2APIC ID register; then write VP 0's TPR and EOI registers
+//       through their x2APIC MSRs.
+// Expected: each APIC starts in x2APIC mode, without a page, with its VP's base (the BSP flag on
+//       VP 0 only) and APIC ID. The TPR write sets hv's CR8, and the EOI write succeeds.
+#[async_test]
+async fn starts_in_x2apic_mode_when_the_topology_enables_it(driver: DefaultDriver) {
+    let fake = fake_hv();
+    let topology = TopologyBuilder::new_x86()
+        .x2apic(X2ApicState::Enabled)
+        .build(2)
+        .unwrap();
+    let (_partition, mut binders) = build(&driver, &fake, &topology, &[]).await.unwrap();
+    let dev = Pic::default();
+
+    for (index, binder) in binders.iter_mut().enumerate() {
+        let mut processor = binder.bind().unwrap();
+        let base = if index == 0 { 0xfee0_0d00 } else { 0xfee0_0c00 };
+        assert!(matches!(processor.read_msr(&dev, 0x1b), Ok(value) if value == base));
+        assert_eq!(processor.apic_base(), None);
+        assert!(matches!(processor.read_msr(&dev, 0x802), Ok(id) if id == index as u64));
+    }
+    let mut processor = binders[0].bind().unwrap();
+    assert!(processor.write_msr(&dev, 0x808, 0x30).is_ok());
+    let mut cr8 = [0];
+    processor
+        .vp
+        .get_registers(&[RegisterName::CR8], &mut cr8)
+        .unwrap();
+    assert_eq!(cr8[0], 3);
+    assert!(processor.write_msr(&dev, 0x80b, 0).is_ok());
+}
+
 // Test: Write VP 0's TPR through the APIC page; then change the register page's CR8, as hv does at
 //       an exit after the guest's MOV to CR8, and read the TPR.
 // Expected: the write sets hv's CR8 to the TPR's class, which the register page then shows, and
@@ -338,6 +444,67 @@ async fn aliases_the_tpr_to_cr8(driver: DefaultDriver) {
     let mut tpr = [0; 4];
     processor.apic_read(&dev, 0xfee0_0080, &mut tpr);
     assert_eq!(u32::from_le_bytes(tpr), 0x90);
+}
+
+// Test: Have hv fail its next request, write VP 0's TPR through the APIC page, whose CR8 hv then
+//       doesn't take, and scan the VP.
+// Expected: the scan halts the VP with a fatal error, rather than run it with a CR8 that its TPR
+//       doesn't match.
+#[async_test]
+async fn halts_a_vp_whose_cr8_hv_doesnt_take(driver: DefaultDriver) {
+    let fake = fake_hv();
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let (_partition, mut binders) = build(&driver, &fake, &topology, &[]).await.unwrap();
+    let mut processor = binders[0].bind().unwrap();
+    let dev = Errors::default();
+
+    fake.fail_next(io::ErrorKind::InvalidInput, Status::INVALID_PARAMETER);
+    processor.apic_write(&dev, 0xfee0_0080, &0x50_u32.to_le_bytes());
+    assert!(matches!(
+        scan(&mut processor, &dev),
+        Poll::Ready(Err(VpHaltReason::Cancel))
+    ));
+    assert_eq!(
+        *dev.0.borrow(),
+        ["failed to set CR8 to the APIC's task priority"]
+    );
+}
+
+/// Devices without interrupts, which record fatal errors.
+#[derive(Default)]
+struct Errors(RefCell<Vec<String>>);
+
+impl CpuIo for Errors {
+    fn is_mmio(&self, _address: u64) -> bool {
+        false
+    }
+
+    fn acknowledge_pic_interrupt(&self) -> Option<u8> {
+        None
+    }
+
+    fn handle_eoi(&self, _irq: u32) {}
+
+    async fn read_mmio(&self, _vp: VpIndex, _address: u64, _data: &mut [u8]) {
+        unreachable!("no MMIO")
+    }
+
+    async fn write_mmio(&self, _vp: VpIndex, _address: u64, _data: &[u8]) {
+        unreachable!("no MMIO")
+    }
+
+    async fn read_io(&self, _vp: VpIndex, _port: u16, _data: &mut [u8]) {
+        unreachable!("no ports")
+    }
+
+    async fn write_io(&self, _vp: VpIndex, _port: u16, _data: &[u8]) {
+        unreachable!("no ports")
+    }
+
+    fn fatal_error(&self, error: Box<dyn std::error::Error + Send + Sync>) -> VpHaltReason {
+        self.0.borrow_mut().push(error.to_string());
+        VpHaltReason::Cancel
+    }
 }
 
 // Test: With the time running, program a halted VP 0's APIC timer to fire once in 20 ms, and scan
@@ -593,7 +760,9 @@ async fn a_timer_shorter_than_a_scan_doesnt_hold_it(driver: DefaultDriver) {
     ] {
         processor.apic_write(&dev, 0xfee0_0000 + offset, &value.to_le_bytes());
     }
-    std::thread::sleep(Duration::from_millis(1));
+    PolledTimer::new(&driver)
+        .sleep(Duration::from_millis(1))
+        .await;
     processor.vp.run_page().registers.rflags = IF_ON;
 
     for _ in 0..100 {
