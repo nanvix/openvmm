@@ -54,7 +54,7 @@ fn host(leaf: u32, subleaf: u32) -> [u32; 4] {
 /// A fake hv that reports, as hv does, only what it supports for children: x2APIC, XSAVE, and
 /// AVX, leaf 0Dh's XSAVE layout for x87, SSE, and AVX, and 39-bit physical addresses. The rest,
 /// such as the vendor and the highest leaves, is zeros, for the VMM to set.
-fn fake_hv() -> FakeHv {
+pub(crate) fn fake_hv() -> FakeHv {
     let fake = FakeHv::new();
     fake.set_supported_cpuid(1, 0, [0, 0, X2APIC | XSAVE | AVX, 0]);
     fake.set_supported_cpuid(0xd, 0, [0b111, 0, 0x340, 0]);
@@ -64,7 +64,7 @@ fn fake_hv() -> FakeHv {
 }
 
 /// Builds a partition with `topology` and the VMM's CPUID `leaves` on `fake`, for `host`'s root.
-async fn build(
+pub(crate) async fn build(
     driver: &DefaultDriver,
     fake: &FakeHv,
     topology: &ProcessorTopology,

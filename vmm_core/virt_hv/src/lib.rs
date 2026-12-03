@@ -13,6 +13,7 @@
 #![cfg(all(target_os = "linux", guest_arch = "x86_64", guest_is_native))]
 
 mod cpuid;
+mod memory;
 mod state;
 mod vp;
 
