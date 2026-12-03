@@ -10,7 +10,7 @@ rust-version.workspace = true
 hvdef.workspace = true
 inspect = { workspace = true, features = ["std"] }
 libhv.workspace = true
-parking_lot.workspace = true
+pal.workspace = true
 safe_intrinsics.workspace = true
 sparse_mmap.workspace = true
 tracing.workspace = true
@@ -21,6 +21,9 @@ vmcore.workspace = true
 x86defs.workspace = true
 
 anyhow.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+signal-hook.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

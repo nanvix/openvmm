@@ -13,6 +13,8 @@
 #![cfg(all(target_os = "linux", guest_arch = "x86_64", guest_is_native))]
 
 mod cpuid;
+mod exit;
+mod kick;
 mod memory;
 mod state;
 mod vp;
@@ -33,6 +35,7 @@ use virt::VpIndex;
 use virt::irqcon::IoApicRouting;
 use virt::irqcon::MsiRequest;
 use vmcore::reference_time::ReferenceTimeSource;
+use vp::HvVpInner;
 
 /// An error of the hv backend.
 #[derive(Debug, Error)]
@@ -55,6 +58,18 @@ pub enum Error {
     /// The CPUID policy contradicts the processor topology.
     #[error("the CPUID policy does not match the processor topology")]
     Capabilities(#[source] virt::PartitionCapabilitiesError),
+    /// The kick signal's handler couldn't be set up.
+    #[error("failed to set up the kick signal")]
+    KickSignal(#[source] Arc<std::io::Error>),
+    /// hv found an invalid register value when it dispatched the VP.
+    #[error("VP {0} has an invalid register value")]
+    InvalidVpRegisterValue(u32),
+    /// hv ended a dispatch with a message of a type that hv-abi v0 doesn't define.
+    #[error("unknown exit message type {0:#x}")]
+    UnknownExit(u32),
+    /// The backend doesn't handle the exit yet.
+    #[error("unhandled {0} exit")]
+    UnhandledExit(&'static str),
     /// The backend doesn't support the operation.
     #[error("operation not supported by the hv backend")]
     NotSupported,
@@ -123,6 +138,7 @@ impl virt::Hypervisor for Hv {
             return Err(Error::TooManyVps(vp_count, info.max_vps));
         }
         let supported = cpuid::Supported::query(&self.hv, self.cpuid)?;
+        kick::init()?;
         let partition = self.hv.create_partition()?;
         Ok(HvProtoPartition {
             config,
@@ -178,11 +194,13 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
         let inner = Arc::new(HvPartitionInner {
             partition: self.partition,
             caps,
+            vps: vps.iter().map(|_| Arc::new(HvVpInner::new())).collect(),
             read_only: Default::default(),
         });
         let binders = vps
             .into_iter()
-            .map(|vp| HvProcessorBinder::new(inner.clone(), vp))
+            .zip(&inner.vps)
+            .map(|(vp, vp_inner)| HvProcessorBinder::new(inner.clone(), vp_inner.clone(), vp))
             .collect();
         Ok((HvPartition { inner }, binders))
     }
@@ -200,6 +218,9 @@ struct HvPartitionInner {
     #[inspect(rename = "hv_partition_id", with = "|partition| partition.id().0")]
     partition: libhv::Partition,
     caps: virt::PartitionCapabilities,
+    /// The VPs, by index.
+    #[inspect(skip)]
+    vps: Vec<Arc<HvVpInner>>,
     /// The copies of the read-only ranges mapped into the partition, which outlive it.
     #[inspect(skip)]
     read_only: memory::ReadOnlyCopies,
@@ -214,14 +235,21 @@ impl virt::Partition for HvPartition {
         None
     }
 
-    // The partition's VPs don't run, so it takes no interrupts, and it has no runs to end.
+    // The partition has no APIC yet, so it takes no interrupts.
     fn request_msi(&self, _vtl: Vtl, _request: MsiRequest) {}
 
     fn caps(&self) -> &virt::PartitionCapabilities {
         &self.inner.caps
     }
 
-    fn request_yield(&self, _vp_index: VpIndex) {}
+    fn request_yield(&self, vp_index: VpIndex) {
+        let vp = self.inner.vps.get(vp_index.index() as usize);
+        debug_assert!(vp.is_some(), "no VP {}", vp_index.index());
+        match vp {
+            Some(vp) => vp.request_yield(),
+            None => tracing::warn!(vp_index = vp_index.index(), "yield requested for no VP"),
+        }
+    }
 }
 
 // Until the VMM's APIC comes, the partition takes no interrupts, as `request_msi` says.
