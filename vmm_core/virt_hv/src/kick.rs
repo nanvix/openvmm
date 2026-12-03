@@ -11,6 +11,7 @@
 
 use crate::Error;
 use libhv::DispatchOutcome;
+use pal::unix::pthread::Pthread;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicPtr;
@@ -42,6 +43,11 @@ pub(crate) fn init() -> Result<(), Error> {
         registered.map(drop).map_err(Arc::new)
     });
     init.clone().map_err(Error::KickSignal)
+}
+
+/// Sends the kick signal to `thread`.
+pub(crate) fn send(thread: Pthread) -> std::io::Result<()> {
+    thread.signal(libc::SIGRTMIN())
 }
 
 /// Unblocks the kick signal on the calling thread, which may have inherited a mask that blocks

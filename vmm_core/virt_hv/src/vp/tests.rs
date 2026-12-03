@@ -6,6 +6,8 @@ use crate::HvProcessorBinder;
 use crate::kick;
 use crate::tests::build;
 use crate::tests::fake_hv;
+use crate::vp::HvVpInner;
+use crate::vp::KICK_ATTEMPTS;
 use hvdef::Vtl;
 use libhv::DispatchOutcome;
 use libhv::hv_abi::message::Message;
@@ -16,7 +18,10 @@ use pal::unix::pthread::Pthread;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 use std::cell::RefCell;
+use std::io;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use virt::BindProcessor;
 use virt::Partition;
@@ -191,4 +196,51 @@ async fn fails_cleanly_at_other_exits(driver: DefaultDriver) {
         assert!(matches!(run(&mut binder, &dev).await, VpHaltReason::Cancel));
         assert_eq!(*dev.errors.borrow(), [error]);
     }
+}
+
+/// A VP's kick state, as if another thread ran the VP, whose kicks go through `send`.
+fn running_elsewhere(send: fn(Pthread) -> io::Result<()>) -> HvVpInner {
+    let inner = HvVpInner::with_send(send);
+    *inner.thread.write() = Some(std::thread::spawn(Pthread::current).join().unwrap());
+    inner
+}
+
+// Test: Ask a VP that another thread runs to yield twice while the kernel can't queue the kick
+//       signal (EAGAIN), and then twice more once it can.
+// Expected: The first request tries the signal a bounded number of times. The second tries again,
+//       although the first latched the request, since no kick reached the thread. The third
+//       delivers the kick, and the fourth sends none, since the request stays latched.
+#[test]
+fn retries_a_kick_that_the_kernel_couldnt_queue() {
+    static SENT: AtomicUsize = AtomicUsize::new(0);
+    static QUEUE_FULL: AtomicBool = AtomicBool::new(true);
+    fn send(_thread: Pthread) -> io::Result<()> {
+        SENT.fetch_add(1, Ordering::Relaxed);
+        if QUEUE_FULL.load(Ordering::Relaxed) {
+            Err(io::Error::from_raw_os_error(libc::EAGAIN))
+        } else {
+            Ok(())
+        }
+    }
+    let inner = running_elsewhere(send);
+    inner.request_yield();
+    assert_eq!(SENT.load(Ordering::Relaxed), KICK_ATTEMPTS);
+    inner.request_yield();
+    assert_eq!(SENT.load(Ordering::Relaxed), 2 * KICK_ATTEMPTS);
+    QUEUE_FULL.store(false, Ordering::Relaxed);
+    inner.request_yield();
+    inner.request_yield();
+    assert_eq!(SENT.load(Ordering::Relaxed), 2 * KICK_ATTEMPTS + 1);
+}
+
+// Test: Ask a VP that another thread runs to yield when the kick signal fails with an error other
+//       than EAGAIN.
+// Expected: The request panics, rather than leave the VP running until its next exit.
+#[test]
+#[should_panic(expected = "failed to kick the VP's thread")]
+fn fails_fast_when_a_kick_cant_be_sent() {
+    fn send(_thread: Pthread) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::EPERM))
+    }
+    running_elsewhere(send).request_yield();
 }
