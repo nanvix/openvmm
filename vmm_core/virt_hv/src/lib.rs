@@ -30,7 +30,6 @@ pub use vp::HvProcessor;
 pub use vp::HvProcessorBinder;
 
 use guestmem::GuestMemory;
-use hv1_emulator::hv::GlobalHv;
 use hvdef::Vtl;
 use inspect::Inspect;
 use parking_lot::Mutex;
@@ -199,7 +198,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
         .map_err(Error::Capabilities)?;
         let hv = hv1.then(|| {
             let tsc_frequency = self.info.tsc_frequency;
-            hv1::new_global(
+            hv1::PartitionHv1::new(
                 topology.vp_count(),
                 caps.vendor,
                 tsc_frequency,
@@ -219,7 +218,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             let vmtime = self.config.vmtime.access(format!("vp-{index}"));
             let vp_hv = hv
                 .as_ref()
-                .map(|hv| hv.add_vp(vp_info.base.vp_index, Vtl::Vtl0));
+                .map(|hv| hv.global.add_vp(vp_info.base.vp_index, Vtl::Vtl0));
             let apic = apic::ApicState::new(&apics, &vp_info, vmtime, &caps, vp_hv)?;
             vps.push((vp, apic));
         }
@@ -235,6 +234,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             gm: config.guest_memory.clone(),
             mem_layout: config.mem_layout.clone(),
             hv,
+            synic_ports: Default::default(),
         });
         let binders = vps
             .into_iter()
@@ -243,7 +243,8 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
                 HvProcessorBinder::new(inner.clone(), vp_inner.clone(), vp, apic)
             })
             .collect();
-        Ok((HvPartition { inner }, binders))
+        let synic_ports = Arc::new(virt::synic::SynicPorts::new(inner.clone()));
+        Ok((HvPartition { inner, synic_ports }, binders))
     }
 }
 
@@ -252,6 +253,9 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
 pub struct HvPartition {
     #[inspect(flatten)]
     inner: Arc<HvPartitionInner>,
+    /// The SynIC's ports, which the VMM's devices reach through `Hv1::synic`.
+    #[inspect(skip)]
+    synic_ports: Arc<virt::synic::SynicPorts<HvPartitionInner>>,
 }
 
 #[derive(Inspect)]
@@ -278,7 +282,10 @@ struct HvPartitionInner {
     mem_layout: MemoryLayout,
     /// The HV#1 interface's partition-wide state, if the partition has the interface.
     #[inspect(skip)]
-    hv: Option<GlobalHv<1>>,
+    hv: Option<hv1::PartitionHv1>,
+    /// The SynIC's ports, for the HV#1 interface's hypercalls.
+    #[inspect(skip)]
+    synic_ports: virt::synic::SynicPortMap,
 }
 
 impl virt::Partition for HvPartition {
@@ -364,7 +371,7 @@ impl virt::Hv1 for HvPartition {
 
     fn reference_time_source(&self) -> Option<ReferenceTimeSource> {
         let hv = self.inner.hv.as_ref()?;
-        Some(hv.ref_time_source().clone())
+        Some(hv.global.ref_time_source().clone())
     }
 
     fn new_virtual_device(
@@ -374,6 +381,10 @@ impl virt::Hv1 for HvPartition {
     }
 
     fn synic(&self) -> anyhow::Result<Arc<dyn vmcore::synic::SynicPortAccess>> {
-        anyhow::bail!("the hv backend has no synic")
+        anyhow::ensure!(
+            self.inner.hv.is_some(),
+            "the partition has no HV#1 interface, so no SynIC"
+        );
+        Ok(self.synic_ports.clone())
     }
 }

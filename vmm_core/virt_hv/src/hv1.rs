@@ -2,26 +2,42 @@
 // Licensed under the MIT License.
 
 //! The HV#1 interface, which the VMM emulates with `hv1_emulator` for a partition that has it
-//! (OpenVMM's `--hv`): its CPUID leaves, its synthetic MSRs, and its reference time.
+//! (OpenVMM's `--hv`): its CPUID leaves, its synthetic MSRs, its reference time, and its
+//! synthetic interrupt controller (SynIC), with its message and event flag pages and its timers.
 //!
 //! The interface offers what the VMM emulates so far: the hypercall page, the VP index, the
-//! reference counter, and the invariant-TSC control. With the last, Linux keeps the TSC as its
-//! clock source, rather than the reference counter, which reads through an exit. The synthetic
-//! interrupt controller, its timers, the reference TSC page, and the hypercalls come later.
+//! reference counter, the SynIC and its timers in direct mode, and the invariant-TSC control.
+//! With the last, Linux keeps the TSC as its clock source, rather than the reference counter,
+//! which reads through an exit. The reference TSC page and the hypercalls come later.
+//!
+//! The VMM posts a message to a VP's queue, and the VP's thread moves it to the message page when
+//! the slot is free, before a dispatch; it signals an event from any thread. Either way, the SINT's
+//! interrupt goes to the VP's APIC.
 
 #[cfg(test)]
 mod tests;
 
+use crate::HvPartitionInner;
 use guestmem::GuestMemory;
 use hv1_emulator::hv::GlobalHv;
 use hv1_emulator::hv::GlobalHvParams;
+use hv1_emulator::message_queues::MessageQueues;
 use hvdef::HvEnlightenmentInformation;
 use hvdef::HvFeatures;
+use hvdef::HvMessage;
+use hvdef::HvMessageType;
 use hvdef::HvPartitionPrivilege;
+use hvdef::Vtl;
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::sync::Weak;
 use virt::CpuidLeaf;
+use virt::VpIndex;
+use vmcore::interrupt::Interrupt;
 use vmcore::reference_time::GetReferenceTime;
 use vmcore::reference_time::ReferenceTimeResult;
 use vmcore::reference_time::ReferenceTimeSource;
+use vmcore::synic::GuestEventPort;
 use vmcore::vmtime::VmTimeAccess;
 use vmcore::vmtime::VmTimeSource;
 use x86defs::cpuid::Vendor;
@@ -34,17 +50,24 @@ const MAX_CPUS: u32 = 2048;
 pub(crate) const MSR_TSC_INVARIANT_CONTROL: u32 = 0x4000_0118;
 
 /// What the interface offers.
-const FEATURES: HvFeatures = HvFeatures::new().with_privileges(
-    HvPartitionPrivilege::new()
-        .with_access_partition_reference_counter(true)
-        .with_access_hypercall_msrs(true)
-        .with_access_vp_index(true)
-        .with_access_tsc_invariant_controls(true),
-);
+const FEATURES: HvFeatures = HvFeatures::new()
+    .with_privileges(
+        HvPartitionPrivilege::new()
+            .with_access_partition_reference_counter(true)
+            .with_access_hypercall_msrs(true)
+            .with_access_vp_index(true)
+            .with_access_synic_msrs(true)
+            .with_access_synthetic_timer_msrs(true)
+            .with_access_tsc_invariant_controls(true),
+    )
+    .with_direct_synthetic_timers(true);
 
 /// The interface's CPUID leaves: its vendor and signature, and what it offers.
 pub(crate) fn cpuid_leaves() -> Vec<CpuidLeaf> {
-    let enlightenments = HvEnlightenmentInformation::new().with_use_relaxed_timing(true);
+    // The VMM's APIC takes SINTs without auto-EOI, which the interface deprecates.
+    let enlightenments = HvEnlightenmentInformation::new()
+        .with_use_relaxed_timing(true)
+        .with_deprecate_auto_eoi(true);
     let mut leaves: Vec<_> =
         hv1_emulator::cpuid::make_hv_cpuid_leaves(FEATURES, enlightenments, MAX_CPUS)
             .into_iter()
@@ -57,24 +80,124 @@ pub(crate) fn cpuid_leaves() -> Vec<CpuidLeaf> {
     leaves
 }
 
-/// The interface's partition-wide state, for `vp_count` VPs of `vendor`'s, whose TSC counts at
-/// `tsc_frequency`. Its reference time is the VM's time, from `vmtime`.
-pub(crate) fn new_global(
-    vp_count: u32,
-    vendor: Vendor,
-    tsc_frequency: u64,
-    vmtime: &VmTimeSource,
-) -> GlobalHv<1> {
-    let ref_time = VmTimeReferenceTime {
-        vmtime: vmtime.access("reftime"),
-    };
-    GlobalHv::new(GlobalHvParams {
-        max_vp_count: vp_count,
-        vendor,
-        tsc_frequency,
-        ref_time: ReferenceTimeSource::new(ref_time),
-        is_ref_time_backed_by_tsc: false,
-    })
+/// The interface's partition-wide state.
+pub(crate) struct PartitionHv1 {
+    pub(crate) global: GlobalHv<1>,
+    /// Each VP's messages that wait for their SINT's message slot.
+    queues: Vec<MessageQueues>,
+}
+
+impl PartitionHv1 {
+    /// The interface for `vp_count` VPs of `vendor`'s, whose TSC counts at `tsc_frequency`. Its
+    /// reference time is the VM's time, from `vmtime`.
+    pub(crate) fn new(
+        vp_count: u32,
+        vendor: Vendor,
+        tsc_frequency: u64,
+        vmtime: &VmTimeSource,
+    ) -> Self {
+        let ref_time = VmTimeReferenceTime {
+            vmtime: vmtime.access("reftime"),
+        };
+        let global = GlobalHv::new(GlobalHvParams {
+            max_vp_count: vp_count,
+            vendor,
+            tsc_frequency,
+            ref_time: ReferenceTimeSource::new(ref_time),
+            is_ref_time_backed_by_tsc: false,
+        });
+        let queues = (0..vp_count).map(|_| MessageQueues::new()).collect();
+        Self { global, queues }
+    }
+}
+
+impl HvPartitionInner {
+    /// VP `vp`'s queue of messages, if the partition has the HV#1 interface.
+    pub(crate) fn hv1_queues(&self, vp: VpIndex) -> Option<&MessageQueues> {
+        self.hv.as_ref()?.queues.get(vp.index() as usize)
+    }
+}
+
+impl virt::synic::Synic for HvPartitionInner {
+    fn port_map(&self) -> &virt::synic::SynicPortMap {
+        &self.synic_ports
+    }
+
+    fn post_message(&self, vtl: Vtl, vp: VpIndex, sint: u8, typ: u32, payload: &[u8]) {
+        assert_eq!(vtl, Vtl::Vtl0);
+        let Some(queues) = self.hv1_queues(vp) else {
+            tracing::warn!(vp = vp.index(), sint, "no SynIC to post a message to");
+            return;
+        };
+        let message = HvMessage::new(HvMessageType(typ), 0, payload);
+        // The VP moves a SINT's first message to its slot.
+        if queues.enqueue_message(sint, &message) {
+            self.wake(vp);
+        }
+    }
+
+    fn new_guest_event_port(
+        self: Arc<Self>,
+        vtl: Vtl,
+        vp: u32,
+        sint: u8,
+        flag: u16,
+    ) -> Box<dyn GuestEventPort> {
+        assert_eq!(vtl, Vtl::Vtl0);
+        let target = EventTarget {
+            vp: VpIndex::new(vp),
+            sint,
+            flag,
+        };
+        Box::new(EventPort {
+            partition: Arc::downgrade(&self),
+            target: Arc::new(Mutex::new(target)),
+        })
+    }
+
+    fn prefer_os_events(&self) -> bool {
+        false
+    }
+}
+
+/// Where an event port signals: a flag of a VP's SINT.
+#[derive(Clone, Copy)]
+struct EventTarget {
+    vp: VpIndex,
+    sint: u8,
+    flag: u16,
+}
+
+/// A port that signals an event to the guest, by setting its flag in the event flags page and
+/// requesting its SINT's interrupt.
+#[derive(Clone)]
+struct EventPort {
+    partition: Weak<HvPartitionInner>,
+    target: Arc<Mutex<EventTarget>>,
+}
+
+impl GuestEventPort for EventPort {
+    fn interrupt(&self) -> Interrupt {
+        let port = self.clone();
+        Interrupt::from_fn(move || {
+            let EventTarget { vp, sint, flag } = *port.target.lock();
+            let Some(partition) = port.partition.upgrade() else {
+                return;
+            };
+            let Some(hv) = &partition.hv else {
+                return;
+            };
+            let mut interrupt =
+                |vector: u32, auto_eoi: bool| partition.synic_interrupt(vp, vector, auto_eoi);
+            // A proxied SINT, which only VTL2 sets up, can't happen.
+            let _ = hv.global.synic[Vtl::Vtl0].signal_event(vp, sint, flag, &mut interrupt);
+        })
+    }
+
+    fn set_target_vp(&mut self, vp: u32) -> Result<(), vmcore::synic::HypervisorError> {
+        self.target.lock().vp = VpIndex::new(vp);
+        Ok(())
+    }
 }
 
 /// The reference time: the VM's time, in 100 ns units.
