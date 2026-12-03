@@ -10237,6 +10237,7 @@ dependencies = [
  "tracing",
  "trycopy",
  "virt",
+ "virt_support_x86emu",
  "vm_topology",
  "vmcore",
  "x86defs",
