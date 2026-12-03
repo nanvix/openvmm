@@ -207,9 +207,11 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             )
         });
 
-        // hv checks a VP's registers against its CPUID, so each VP gets its CPUID first.
+        // hv checks a VP's registers against its CPUID, so each VP gets its CPUID first. With the
+        // HV#1 interface, the APICs answer their timer's frequency.
         let apics = virt_support_apic::LocalApicSet::builder()
             .x2apic_capable(caps.x2apic)
+            .hyperv_enlightenments(hv1)
             .build();
         let mut vps = Vec::new();
         for vp_info in topology.vps_arch() {
