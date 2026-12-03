@@ -129,11 +129,13 @@ async fn a_kick_during_a_dispatch_spares_the_next(driver: DefaultDriver) {
     assert_eq!(kick::dispatch(processor.vp).unwrap(), DispatchOutcome::Exit);
 }
 
-// Test: Kick the VP's thread before run_vp, and then, while the VP runs, ask it to yield from
-//       another thread. The VP triple faults.
-// Expected: run_vp dispatches the VP again after the cancelled dispatch. The yield request kicks
-//       the VP's thread during the dispatch, which sets immediate_exit, and the triple fault halts
-//       the VP.
+// Test: Block the kick signal on the VP's thread, as the thread may inherit a mask that does, and
+//       kick the thread. Run the VP, and while it runs, ask it to yield from another thread. The
+//       VP triple faults.
+// Expected: run_vp unblocks the signal: the pending kick cancels the first dispatch, and run_vp
+//       dispatches the VP again. The yield request kicks the VP's thread during that dispatch,
+//       which sets immediate_exit, and the triple fault halts the VP. The thread blocks the signal
+//       again once run_vp returns.
 #[async_test]
 async fn request_yield_kicks_the_vps_thread(driver: DefaultDriver) {
     let (fake, id, partition, mut binder) = one_vp(&driver).await;
@@ -145,9 +147,11 @@ async fn request_yield_kicks_the_vps_thread(driver: DefaultDriver) {
         std::thread::spawn(yield_vp).join().unwrap();
         *run.message = triple_fault;
     });
+    kick::block();
     kick_self();
     let dev = Devices::default();
     let reason = run(&mut binder, &dev).await;
+    assert!(kick::unblock());
     assert!(matches!(
         reason,
         VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }

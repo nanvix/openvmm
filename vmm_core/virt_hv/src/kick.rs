@@ -6,7 +6,7 @@
 //! dispatch, and kicks"). This is `virt_kvm`'s protocol, over the run page's `immediate_exit`.
 
 // UNSAFETY: Registering the kick signal's handler, which sets an `immediate_exit` that a dispatch
-// publishes.
+// publishes, and changing the thread's mask for the signal.
 #![expect(unsafe_code)]
 
 use crate::Error;
@@ -38,6 +38,33 @@ pub(crate) fn init() -> Result<(), Error> {
         registered.map(drop).map_err(|error| error.kind())
     });
     init.map_err(|kind| Error::KickSignal(kind.into()))
+}
+
+/// Unblocks the kick signal on the calling thread, which may have inherited a mask that blocks
+/// it, so that a kick would stay pending and never end a dispatch. Returns whether the signal was
+/// blocked, for [`block`].
+pub(crate) fn unblock() -> bool {
+    mask(libc::SIG_UNBLOCK)
+}
+
+/// Blocks the kick signal on the calling thread.
+pub(crate) fn block() {
+    mask(libc::SIG_BLOCK);
+}
+
+/// Changes the calling thread's mask for the kick signal as `how` says, and returns whether the
+/// signal was blocked before.
+fn mask(how: libc::c_int) -> bool {
+    // SAFETY: Zeros are an empty `sigset_t`, and the calls only access the sets that they're
+    // given.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGRTMIN());
+        let changed = libc::pthread_sigmask(how, &set, &mut old) == 0;
+        changed && libc::sigismember(&old, libc::SIGRTMIN()) == 1
+    }
 }
 
 /// The kick signal's handler, on the signaled thread.

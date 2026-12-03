@@ -137,22 +137,31 @@ impl HvProcessor<'_> {
     }
 }
 
-/// Records the thread that runs the VP, for kicks, until `run_vp` ends.
-struct Running<'a>(&'a HvVpInner);
+/// Records the thread that runs the VP, for kicks, with the kick signal unblocked, until `run_vp`
+/// ends.
+struct Running<'a> {
+    inner: &'a HvVpInner,
+    /// Whether the thread blocked the kick signal before, as it does again after.
+    blocked: bool,
+}
 
 impl<'a> Running<'a> {
     fn new(inner: &'a HvVpInner) -> Self {
+        let blocked = kick::unblock();
         *inner.thread.write() = Some(Pthread::current());
-        Self(inner)
+        Self { inner, blocked }
     }
 }
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        *self.0.thread.write() = None;
+        *self.inner.thread.write() = None;
         // The waker, vmm_core's `VpWaker`, holds the partition, which holds the waker here: drop
         // it, so that they don't keep each other alive.
-        *self.0.waker.write() = None;
+        *self.inner.waker.write() = None;
+        if self.blocked {
+            kick::block();
+        }
     }
 }
 
