@@ -16,6 +16,9 @@ use libhv::hv_abi::message::InterceptHeader;
 use libhv::hv_abi::message::IoPortIntercept;
 use libhv::hv_abi::message::Message;
 use libhv::hv_abi::message::MessageType;
+use libhv::hv_abi::message::MsrIntercept;
+use libhv::hv_abi::register::PendingException;
+use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::register::SegmentRegister;
 use libhv_fake::FakeHv;
 use libhv_fake::message;
@@ -80,6 +83,27 @@ fn io(access_type: AccessType, rip: u64, port: u16, access_info: u8, rax: u64) -
         rdi: 0,
     };
     message(MessageType::X64_IO_PORT_INTERCEPT, io)
+}
+
+/// An MSR access to `msr` by a 2-byte instruction at `rip`, with `rax` and `rdx`.
+fn msr(access_type: AccessType, rip: u64, msr: u32, rax: u64, rdx: u64) -> Message {
+    let header = InterceptHeader {
+        vp: libhv::hv_abi::vp::VpIndex(0),
+        instruction_length_and_cr8: 2,
+        access_type,
+        execution_state: ExecutionState::default(),
+        cs: SegmentRegister::default(),
+        rip,
+        rflags: 2,
+    };
+    let msr = MsrIntercept {
+        header,
+        msr,
+        reserved: 0,
+        rdx,
+        rax,
+    };
+    message(MessageType::MSR_INTERCEPT, msr)
 }
 
 /// Sends the calling thread a kick.
@@ -215,7 +239,6 @@ async fn fails_cleanly_at_other_exits(driver: DefaultDriver) {
             "string or REP port I/O",
         ),
         (zeros(MessageType::UNMAPPED_GPA), "memory"),
-        (zeros(MessageType::MSR_INTERCEPT), "MSR"),
         (zeros(MessageType::HYPERCALL_INTERCEPT), "hypercall"),
         (zeros(MessageType::X64_HALT), "HLT"),
         (
@@ -317,4 +340,33 @@ async fn completes_port_io(driver: DefaultDriver) {
     assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
     assert_eq!(*dev.writes.borrow(), [(0x80, vec![0x41])]);
     assert!(dev.errors.borrow().is_empty());
+}
+
+// Test: Run a VP that reads IA32_MISC_ENABLE, writes an MSR that nothing emulates, and triple
+//       faults.
+// Expected: The read completes with the VMM's value in EDX:EAX, and RIP moves past it. The write
+//       fails: hv gets #GP(0) as the VP's pending exception, and RIP stays at the write.
+#[async_test]
+async fn completes_msr_accesses_or_fails_them_with_gp(driver: DefaultDriver) {
+    let (fake, id, _partition, mut binder) = one_vp(&driver).await;
+    let read = msr(AccessType::READ, 0x1000, 0x1a0, !0, !0);
+    fake.on_run(id, 0, move |run| *run.message = read);
+    let write = msr(AccessType::WRITE, 0x1002, 0x1234, 1, 0);
+    fake.on_run(id, 0, move |run| {
+        assert_eq!(run.registers.rip, 0x1002);
+        assert_eq!((run.registers.gp[0], run.registers.gp[2]), (0x1801, 0));
+        *run.message = write;
+    });
+    fake.on_run(id, 0, |run| {
+        assert_eq!(run.registers.rip, 0x1002);
+        *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
+    });
+    let dev = Devices::default();
+    let reason = run(&mut binder, &dev).await;
+    assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
+    assert!(dev.errors.borrow().is_empty());
+    let gp = PendingException::PENDING
+        | PendingException::DELIVER_ERROR_CODE
+        | 13 << PendingException::VECTOR_SHIFT;
+    assert_eq!(fake.register(id, 0, RegisterName::PENDING_EVENT0.0), gp);
 }
