@@ -85,8 +85,7 @@ impl vp::AccessVpState for &mut HvProcessor<'_> {
         Ok(())
     }
 
-    // A `Tsc` write sets the partition's TSC offset, which its VPs share. The CET registers read
-    // as zero and take only zero: hv hides CET from children.
+    // The CET registers read as zero and take only zero: hv hides CET from children.
     register_state! {
         registers, set_registers, vp::Registers;
         xcr, set_xcr, vp::Xcr0;
@@ -95,10 +94,20 @@ impl vp::AccessVpState for &mut HvProcessor<'_> {
         pat, set_pat, vp::Pat;
         virtual_msrs, set_virtual_msrs, vp::VirtualMsrs;
         debug_regs, set_debug_regs, vp::DebugRegisters;
-        tsc, set_tsc, vp::Tsc;
         cet, set_cet, vp::Cet;
         cet_ss, set_cet_ss, vp::CetSs;
         tsc_aux, set_tsc_aux, vp::TscAux;
+    }
+
+    fn tsc(&mut self) -> Result<vp::Tsc, Error> {
+        self.get_register_state()
+    }
+
+    // A `Tsc` write sets the partition's TSC offset, which its VPs share, and which the HV#1
+    // interface's reference time follows.
+    fn set_tsc(&mut self, value: &vp::Tsc) -> Result<(), Error> {
+        self.set_register_state(value)?;
+        Ok(self.partition.reload_tsc_offset()?)
     }
 
     // The VMM's APIC has no TSC-deadline mode (the CPUID policy hides it); the HV#1 interface

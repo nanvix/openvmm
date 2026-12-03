@@ -6,12 +6,16 @@
 //! synthetic interrupt controller (SynIC), with its message and event flag pages and its timers.
 //!
 //! The interface offers what the VMM emulates so far: the hypercall page, with `HvPostMessage`
-//! and `HvSignalEvent`, the VP index, the reference counter, the TSC's and the APIC timer's
-//! frequencies, the SynIC and its timers in direct mode, and the invariant-TSC control. With the
-//! frequencies, Linux takes the TSC's and the APIC timer's without calibrating them against the
-//! PIT or the PM timer, whose reads exit; with the invariant-TSC control, it keeps the TSC as its
-//! clock source, rather than the reference counter, which reads through an exit too. The
-//! reference TSC page comes later.
+//! and `HvSignalEvent`, the VP index, the reference counter and the reference TSC page, the TSC's
+//! and the APIC timer's frequencies, the SynIC and its timers in direct mode, and the
+//! invariant-TSC control. With the frequencies, Linux takes the TSC's and the APIC timer's without
+//! calibrating them against the PIT or the PM timer, whose reads exit; with the invariant-TSC
+//! control, it keeps the TSC as its clock source.
+//!
+//! The reference time is the guest's TSC, the root's plus the partition's TSC offset (hv's
+//! `docs/abi.md`), in 100 ns units, as the reference TSC page has the guest compute it: so the
+//! guest reads it from the page without an exit, and the reference counter, which reads through
+//! an exit, and the synthetic timers agree with the page.
 //!
 //! The VMM posts a message to a VP's queue, and the VP's thread moves it to the message page when
 //! the slot is free, before a dispatch; it signals an event from any thread. Either way, the SINT's
@@ -31,9 +35,12 @@ use hvdef::HvMessage;
 use hvdef::HvMessageType;
 use hvdef::HvPartitionPrivilege;
 use hvdef::Vtl;
+use libhv::hv_abi::partition::Property;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use virt::CpuidLeaf;
 use virt::VpIndex;
 use vmcore::interrupt::Interrupt;
@@ -41,8 +48,6 @@ use vmcore::reference_time::GetReferenceTime;
 use vmcore::reference_time::ReferenceTimeResult;
 use vmcore::reference_time::ReferenceTimeSource;
 use vmcore::synic::GuestEventPort;
-use vmcore::vmtime::VmTimeAccess;
-use vmcore::vmtime::VmTimeSource;
 use x86defs::cpuid::Vendor;
 
 /// The most VPs that the interface reports, as OpenVMM's other backends report it.
@@ -58,6 +63,7 @@ const FEATURES: HvFeatures = HvFeatures::new()
     .with_privileges(
         HvPartitionPrivilege::new()
             .with_access_partition_reference_counter(true)
+            .with_access_partition_reference_tsc(true)
             .with_access_hypercall_msrs(true)
             .with_access_vp_index(true)
             .with_access_synic_msrs(true)
@@ -93,29 +99,40 @@ pub(crate) struct PartitionHv1 {
     pub(crate) global: GlobalHv<1>,
     /// Each VP's messages that wait for their SINT's message slot.
     queues: Vec<MessageQueues>,
+    /// The partition's TSC offset, which the reference time adds to the root's TSC. A write of a
+    /// VP's TSC sets it, so the backend reads it from hv again then.
+    pub(crate) tsc_offset: Arc<AtomicU64>,
 }
 
 impl PartitionHv1 {
-    /// The interface for `vp_count` VPs of `vendor`'s, whose TSC counts at `tsc_frequency`. Its
-    /// reference time is the VM's time, from `vmtime`.
+    /// The interface for `vp_count` VPs of `vendor`'s, whose TSC counts at `tsc_frequency`, with
+    /// the guest's TSC at the root's, from `rdtsc`, plus `tsc_offset`.
     pub(crate) fn new(
         vp_count: u32,
         vendor: Vendor,
         tsc_frequency: u64,
-        vmtime: &VmTimeSource,
+        tsc_offset: u64,
+        rdtsc: fn() -> u64,
     ) -> Self {
-        let ref_time = VmTimeReferenceTime {
-            vmtime: vmtime.access("reftime"),
+        let tsc_offset = Arc::new(AtomicU64::new(tsc_offset));
+        let ref_time = TscReferenceTime {
+            tsc_offset: tsc_offset.clone(),
+            scale: tsc_scale(tsc_frequency),
+            rdtsc,
         };
         let global = GlobalHv::new(GlobalHvParams {
             max_vp_count: vp_count,
             vendor,
             tsc_frequency,
             ref_time: ReferenceTimeSource::new(ref_time),
-            is_ref_time_backed_by_tsc: false,
+            is_ref_time_backed_by_tsc: true,
         });
         let queues = (0..vp_count).map(|_| MessageQueues::new()).collect();
-        Self { global, queues }
+        Self {
+            global,
+            queues,
+            tsc_offset,
+        }
     }
 }
 
@@ -123,6 +140,16 @@ impl HvPartitionInner {
     /// VP `vp`'s queue of messages, if the partition has the HV#1 interface.
     pub(crate) fn hv1_queues(&self, vp: VpIndex) -> Option<&MessageQueues> {
         self.hv.as_ref()?.queues.get(vp.index() as usize)
+    }
+
+    /// Reads the partition's TSC offset from hv again, for the HV#1 interface's reference time,
+    /// as after a write of a VP's TSC, which sets it.
+    pub(crate) fn reload_tsc_offset(&self) -> Result<(), libhv::Error> {
+        if let Some(hv) = &self.hv {
+            let tsc_offset = self.partition.property(Property::TSC_OFFSET)?;
+            hv.tsc_offset.store(tsc_offset, Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 
@@ -208,18 +235,30 @@ impl GuestEventPort for EventPort {
     }
 }
 
-/// The reference time: the VM's time, in 100 ns units.
-struct VmTimeReferenceTime {
-    vmtime: VmTimeAccess,
+/// The reference time: the guest's TSC, which is the root's plus the partition's TSC offset (hv
+/// offsets no root TSC), scaled to 100 ns units as the reference TSC page has the guest scale it.
+struct TscReferenceTime {
+    tsc_offset: Arc<AtomicU64>,
+    /// The reference TSC page's scale: 100 ns units per TSC tick, as a 64.64 fixed-point number.
+    scale: u64,
+    /// Reads the root's TSC: `safe_intrinsics::rdtsc`, or a test's.
+    rdtsc: fn() -> u64,
 }
 
-impl GetReferenceTime for VmTimeReferenceTime {
+impl GetReferenceTime for TscReferenceTime {
     fn now(&self) -> ReferenceTimeResult {
+        let tsc = (self.rdtsc)().wrapping_add(self.tsc_offset.load(Ordering::Relaxed));
         ReferenceTimeResult {
-            ref_time: self.vmtime.now().as_100ns(),
+            ref_time: ((u128::from(tsc) * u128::from(self.scale)) >> 64) as u64,
             system_time: None,
         }
     }
+}
+
+/// The reference TSC page's scale for a TSC that counts at `tsc_frequency`, as `hv1_emulator`
+/// writes it to the page.
+fn tsc_scale(tsc_frequency: u64) -> u64 {
+    ((10_000_000_u128 << 64) / u128::from(tsc_frequency)) as u64
 }
 
 /// The guest's RAM, where the interface puts its overlay pages, such as the hypercall page. A

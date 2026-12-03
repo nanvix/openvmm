@@ -5,6 +5,7 @@ use crate::HvPartition;
 use crate::HvProcessorBinder;
 use crate::msr::MsrFault;
 use crate::tests::Pic;
+use crate::tests::ROOT_TSC;
 use crate::tests::build_with;
 use crate::tests::fake_hv;
 use crate::vp::HvProcessor;
@@ -19,15 +20,19 @@ use std::task::Poll;
 use std::task::Waker;
 use virt::BindProcessor;
 use virt::HvConfig;
+use virt::Processor;
 use virt::VpIndex;
 use virt::synic::Synic;
 use virt::x86::MsrError;
+use virt::x86::vp;
+use virt::x86::vp::AccessVpState;
 use vm_topology::processor::TopologyBuilder;
 
 const GUEST_OS_ID: u32 = 0x4000_0000;
 const HYPERCALL: u32 = 0x4000_0001;
 const VP_INDEX: u32 = 0x4000_0002;
 const TIME_REF_COUNT: u32 = 0x4000_0020;
+const REFERENCE_TSC: u32 = 0x4000_0021;
 const TSC_FREQUENCY: u32 = 0x4000_0022;
 const APIC_FREQUENCY: u32 = 0x4000_0023;
 const SCONTROL: u32 = 0x4000_0080;
@@ -67,9 +72,9 @@ fn leaf(fake: &FakeHv, id: u64, leaf: u32) -> Option<[u32; 4]> {
 // Test: Build a partition with the HV#1 interface, and one without.
 // Expected: The first's VP has the interface's leaves: Microsoft's vendor leaf, the Hv#1
 //       signature, and among the privileges, the hypercall MSRs, the VP index, the reference
-//       counter, the frequency MSRs, which the features say are there, the SynIC and its timers,
-//       and the invariant-TSC control, but not the reference TSC page. The second's VP has none of
-//       the interface's leaves.
+//       counter and the reference TSC page, the frequency MSRs, which the features say are there,
+//       the SynIC and its timers, and the invariant-TSC control. The second's VP has none of the
+//       interface's leaves.
 #[async_test]
 async fn offers_the_interface_with_hv1(driver: DefaultDriver) {
     let (fake, id, _partition, _binder) = one_vp(&driver, true).await;
@@ -91,7 +96,7 @@ async fn offers_the_interface_with_hv1(driver: DefaultDriver) {
     assert!(privileges.access_synic_msrs());
     assert!(privileges.access_synthetic_timer_msrs());
     assert!(privileges.access_tsc_invariant_controls());
-    assert!(!privileges.access_partition_reference_tsc());
+    assert!(privileges.access_partition_reference_tsc());
 
     let (fake, id, _partition, _binder) = one_vp(&driver, false).await;
     assert_eq!(leaf(&fake, id, 0x4000_0000), None);
@@ -222,4 +227,37 @@ async fn answers_the_interfaces_msrs(driver: DefaultDriver) {
             Err(MsrFault::Gp(MsrError::Unknown))
         ));
     }
+}
+
+// Test: With the HV#1 interface, enable the reference TSC page at page 30h through its MSR, and
+//       read the reference counter; then write VP 0's TSC, as a restore does, and read the counter
+//       again.
+// Expected: The page holds a valid sequence, the scale for hv's TSC (the fake's 1 GHz), as a
+//       64.64 fixed-point number of 100 ns units per tick, and no offset. The reference counter is
+//       the guest's TSC, the root's (which stands still in the tests) plus the partition's TSC
+//       offset, scaled as the page has the guest scale it, so it follows the TSC write, which sets
+//       the offset.
+#[async_test]
+async fn publishes_the_reference_tsc_page(driver: DefaultDriver) {
+    let (_fake, _id, partition, mut binder) = one_vp(&driver, true).await;
+    let mut processor = binder.bind().unwrap();
+    let dev = Pic::default();
+
+    processor.write_msr(&dev, REFERENCE_TSC, 0x30_001).unwrap();
+    let mut page = [0; 24];
+    partition.inner.gm.read_at(0x30_000, &mut page).unwrap();
+    let sequence = u32::from_le_bytes(page[..4].try_into().unwrap());
+    assert!(sequence != 0 && sequence != u32::MAX);
+    let scale = u64::from_le_bytes(page[8..16].try_into().unwrap());
+    assert_eq!(scale, u64::MAX / 100);
+    assert_eq!(page[16..], [0; 8]);
+    let reference = |tsc: u64| ((u128::from(tsc) * u128::from(scale)) >> 64) as u64;
+    let counter = processor.read_msr(&dev, TIME_REF_COUNT);
+    assert!(matches!(counter, Ok(time) if time == reference(ROOT_TSC)));
+
+    let tsc = ROOT_TSC << 1;
+    let mut access = processor.access_state(Vtl::Vtl0);
+    access.set_tsc(&vp::Tsc { value: tsc }).unwrap();
+    let counter = processor.read_msr(&dev, TIME_REF_COUNT);
+    assert!(matches!(counter, Ok(time) if time == reference(tsc)));
 }
