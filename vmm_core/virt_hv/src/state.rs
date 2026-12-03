@@ -1,11 +1,63 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-//! VP state, which hv keeps.
+//! A VP's state. hv keeps its registers, by their TLFS names, which `virt`'s state elements
+//! convert, and its XSAVE state, in the compacted format (hv's `docs/abi.md`, "VP state"). The
+//! VMM keeps the APIC and the halted and wait-for-SIPI states.
+
+#[cfg(test)]
+mod tests;
 
 use crate::Error;
 use crate::vp::HvProcessor;
+use hvdef::HvRegisterValue;
+use hvdef::HvX64RegisterName;
+use libhv::hv_abi::register::RegisterName;
+use libhv::hv_abi::vp::StateType;
+use virt::state::HvRegisterState;
 use virt::x86::vp;
+
+impl HvProcessor<'_> {
+    /// State element `T`, from hv's registers.
+    fn get_register_state<T, const N: usize>(&self) -> Result<T, Error>
+    where
+        T: HvRegisterState<HvX64RegisterName, N>,
+    {
+        let mut state = T::default();
+        let names = state.names().map(|name| RegisterName(name.0));
+        let mut values = [0; N];
+        self.vp.get_registers(&names, &mut values)?;
+        state.set_values(values.into_iter().map(HvRegisterValue::from));
+        Ok(state)
+    }
+
+    /// Writes state element `state` to hv's registers.
+    fn set_register_state<T, const N: usize>(&self, state: &T) -> Result<(), Error>
+    where
+        T: HvRegisterState<HvX64RegisterName, N>,
+    {
+        let names = state.names().map(|name| RegisterName(name.0));
+        let mut values = [HvRegisterValue::from(0u128); N];
+        state.get_values(values.iter_mut());
+        let values = values.map(|value| value.as_u128());
+        Ok(self.vp.set_registers(&names, &values)?)
+    }
+}
+
+/// Accessors for state that hv keeps in registers.
+macro_rules! register_state {
+    ($($get:ident, $set:ident, $ty:ty;)*) => {
+        $(
+            fn $get(&mut self) -> Result<$ty, Error> {
+                self.get_register_state()
+            }
+
+            fn $set(&mut self, value: &$ty) -> Result<(), Error> {
+                self.set_register_state(value)
+            }
+        )*
+    };
+}
 
 /// Accessors for state that the backend doesn't reach.
 macro_rules! unsupported_state {
@@ -33,11 +85,10 @@ impl vp::AccessVpState for &mut HvProcessor<'_> {
         Ok(())
     }
 
-    unsupported_state! {
+    // A `Tsc` write sets the partition's TSC offset, which its VPs share. The CET registers read
+    // as zero and take only zero: hv hides CET from children.
+    register_state! {
         registers, set_registers, vp::Registers;
-        activity, set_activity, vp::Activity;
-        xsave, set_xsave, vp::Xsave;
-        apic, set_apic, vp::Apic;
         xcr, set_xcr, vp::Xcr0;
         xss, set_xss, vp::Xss;
         mtrrs, set_mtrrs, vp::Mtrrs;
@@ -48,6 +99,14 @@ impl vp::AccessVpState for &mut HvProcessor<'_> {
         cet, set_cet, vp::Cet;
         cet_ss, set_cet_ss, vp::CetSs;
         tsc_aux, set_tsc_aux, vp::TscAux;
+    }
+
+    // The activity and the APIC come with the VMM's APIC, which has no TSC-deadline mode (the
+    // CPUID policy hides it); the HV#1 interface comes later; hv offers no nested
+    // virtualization.
+    unsupported_state! {
+        activity, set_activity, vp::Activity;
+        apic, set_apic, vp::Apic;
         tsc_deadline, set_tsc_deadline, vp::TscDeadline;
         synic_msrs, set_synic_msrs, vp::SyntheticMsrs;
         synic_message_page, set_synic_message_page, vp::SynicMessagePage;
@@ -55,5 +114,16 @@ impl vp::AccessVpState for &mut HvProcessor<'_> {
         synic_message_queues, set_synic_message_queues, vp::SynicMessageQueues;
         synic_timers, set_synic_timers, vp::SynicTimers;
         nested_state, set_nested_state, vp::NestedState;
+    }
+
+    fn xsave(&mut self) -> Result<vp::Xsave, Error> {
+        let mut data = vec![0; self.vp.state_size(StateType::XSAVE)?];
+        let size = self.vp.get_state(StateType::XSAVE, &mut data)?;
+        data.truncate(size);
+        Ok(vp::Xsave::from_compact(&data, &self.partition.caps))
+    }
+
+    fn set_xsave(&mut self, value: &vp::Xsave) -> Result<(), Error> {
+        Ok(self.vp.set_state(StateType::XSAVE, value.compact())?)
     }
 }
