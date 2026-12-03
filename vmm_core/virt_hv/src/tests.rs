@@ -103,6 +103,15 @@ pub(crate) struct Pic {
     vector: Cell<Option<u8>>,
 }
 
+impl Pic {
+    /// Devices whose PIC holds an interrupt with `vector`.
+    pub(crate) fn with_vector(vector: u8) -> Self {
+        Self {
+            vector: Cell::new(Some(vector)),
+        }
+    }
+}
+
 impl CpuIo for Pic {
     fn is_mmio(&self, _address: u64) -> bool {
         false

@@ -107,7 +107,9 @@ impl virt::X86Partition for HvPartition {
         self.inner.clone()
     }
 
-    fn pulse_lint(&self, vp_index: VpIndex, _vtl: Vtl, lint: u8) {
+    // hv partitions have only VTL0: `new_partition` refuses VTL2.
+    fn pulse_lint(&self, vp_index: VpIndex, vtl: Vtl, lint: u8) {
+        debug_assert_eq!(vtl, Vtl::Vtl0);
         let inner = &self.inner;
         inner.apics.lint(vp_index, lint.into(), |vp| inner.wake(vp));
     }
@@ -116,21 +118,12 @@ impl virt::X86Partition for HvPartition {
 /// The IOAPIC's routes: each IRQ's MSI.
 impl IoApicRouting for HvPartitionInner {
     fn set_irq_route(&self, irq: u8, request: Option<MsiRequest>) {
-        if let Some(route) = self.irq_routes.lock().get_mut(usize::from(irq)) {
-            *route = request;
-        }
+        self.irq_routes.set_irq_route(irq, request);
     }
 
     fn assert_irq(&self, irq: u8) {
-        let request = self
-            .irq_routes
-            .lock()
-            .get(usize::from(irq))
-            .copied()
-            .flatten();
-        if let Some(request) = request {
-            self.request_msi(request);
-        }
+        self.irq_routes
+            .assert_irq(irq, |request| self.request_msi(request));
     }
 }
 
@@ -192,7 +185,8 @@ impl HvProcessor<'_> {
                     }
                 } else if state.extint_pending {
                     // The TPR doesn't mask ExtINT, whose vector the PIC gives once the VP can take
-                    // it.
+                    // it. A PIC with nothing left to deliver gives none, and raises LINT0 again
+                    // for its next interrupt, as `virt_whp` expects too.
                     if can_interrupt && interrupts_on {
                         state.extint_pending = false;
                         if let Some(vector) = dev.acknowledge_pic_interrupt() {
@@ -206,6 +200,7 @@ impl HvProcessor<'_> {
                 } else if let Some(vector) = work.interrupt {
                     let class = vector >> 4;
                     if can_interrupt && interrupts_on && cr8 < u64::from(class) {
+                        // A fixed interrupt is an external interrupt, in VMX's event types.
                         let kind = PendingInterruption::EXTERNAL_INTERRUPT;
                         control.injection = PendingInterruption::new(kind, vector);
                         state.apic.acknowledge_interrupt(vector);
@@ -217,7 +212,7 @@ impl HvProcessor<'_> {
                 }
             }
 
-            let waits = state.startup_suspend || state.halted && !control.injection.is_pending();
+            let waits = state.startup_suspend || (state.halted && !control.injection.is_pending());
             // Polling the timer also arms its wake, which kicks a running VP.
             match state.vmtime.poll_timeout(cx) {
                 Poll::Ready(_) => continue,
