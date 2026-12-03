@@ -36,7 +36,6 @@ use virt::ProtoPartitionConfig;
 use virt::VpIndex;
 use virt::irqcon::IoApicRouting;
 use virt::irqcon::MsiRequest;
-use vm_topology::memory::MemoryLayout;
 use vmcore::reference_time::ReferenceTimeSource;
 use vp::HvVpInner;
 
@@ -198,9 +197,8 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             partition: self.partition,
             caps,
             vps: vps.iter().map(|_| Arc::new(HvVpInner::new())).collect(),
-            read_only: Default::default(),
+            mappings: Default::default(),
             gm: config.guest_memory.clone(),
-            mem_layout: config.mem_layout.clone(),
         });
         let binders = vps
             .into_iter()
@@ -226,15 +224,13 @@ struct HvPartitionInner {
     /// The VPs, by index.
     #[inspect(skip)]
     vps: Vec<Arc<HvVpInner>>,
-    /// The copies of the read-only ranges mapped into the partition, which outlive it.
+    /// The ranges mapped into the partition, with the copies of those that the guest may not
+    /// write, which outlive it.
     #[inspect(skip)]
-    read_only: memory::ReadOnlyCopies,
+    mappings: memory::Mappings,
     /// The guest's RAM, as the VMM maps it, for the instruction emulator.
     #[inspect(skip)]
     gm: GuestMemory,
-    /// Where the guest's RAM is, which the instruction emulator accesses in `gm`.
-    #[inspect(skip)]
-    mem_layout: MemoryLayout,
 }
 
 impl virt::Partition for HvPartition {

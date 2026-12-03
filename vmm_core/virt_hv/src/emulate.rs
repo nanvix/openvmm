@@ -8,11 +8,13 @@
 
 use crate::vp::HvProcessor;
 use guestmem::GuestMemory;
+use hvdef::HV_PAGE_SIZE;
 use libhv::hv_abi::message::AccessType;
 use libhv::hv_abi::message::ExecutionState;
 use libhv::hv_abi::message::InterceptHeader;
 use libhv::hv_abi::message::IoPortIntercept;
 use libhv::hv_abi::message::MemoryIntercept;
+use libhv::hv_abi::message::MessageType;
 use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::run_page::RegisterPage;
 use virt::VpHaltReason;
@@ -43,15 +45,16 @@ const GVA_TRANSLATES: u8 = 1 << 1;
 pub(crate) enum Intercept<'a> {
     /// String or REP port I/O.
     Io(&'a IoPortIntercept),
-    /// An access to an unmapped guest page, such as MMIO, or one that the page's rights deny.
-    Memory(&'a MemoryIntercept),
+    /// An access to an unmapped guest page, such as MMIO, or one that the page's rights deny, as
+    /// the message's type says.
+    Memory(MessageType, &'a MemoryIntercept),
 }
 
 impl Intercept<'_> {
     fn header(&self) -> &InterceptHeader {
         match self {
             Self::Io(io) => &io.header,
-            Self::Memory(memory) => &memory.header,
+            Self::Memory(_, memory) => &memory.header,
         }
     }
 }
@@ -193,7 +196,9 @@ impl<D: CpuIo> EmulatorSupport for Emulation<'_, '_, D> {
     fn instruction_bytes(&self) -> &[u8] {
         let (bytes, count) = match self.intercept {
             Intercept::Io(io) => (&io.instruction_bytes, io.instruction_byte_count),
-            Intercept::Memory(memory) => (&memory.instruction_bytes, memory.instruction_byte_count),
+            Intercept::Memory(_, memory) => {
+                (&memory.instruction_bytes, memory.instruction_byte_count)
+            }
         };
         &bytes[..usize::from(count).min(bytes.len())]
     }
@@ -201,12 +206,12 @@ impl<D: CpuIo> EmulatorSupport for Emulation<'_, '_, D> {
     fn physical_address(&self) -> Option<u64> {
         match self.intercept {
             Intercept::Io(_) => None,
-            Intercept::Memory(memory) => Some(memory.gpa),
+            Intercept::Memory(_, memory) => Some(memory.gpa),
         }
     }
 
     fn initial_gva_translation(&mut self) -> Option<InitialTranslation> {
-        let Intercept::Memory(memory) = self.intercept else {
+        let Intercept::Memory(_, memory) = self.intercept else {
             return None;
         };
         if memory.access_info & GVA_TRANSLATES == 0 {
@@ -256,14 +261,19 @@ impl<D: CpuIo> EmulatorSupport for Emulation<'_, '_, D> {
     }
 
     fn is_gpa_mapped(&self, gpa: u64, write: bool) -> bool {
-        let partition = self.processor.partition;
-        // The guest only reads a read-only range, such as ROM, which hv maps from a copy of guest
-        // memory: its writes go to the devices, as `virt_whp` sends them, and not to the source.
-        if partition.read_only.contains(gpa) {
-            return !write;
+        // hv's exit is authoritative for the page that it found unmapped, whatever the mappings
+        // say now.
+        if let Intercept::Memory(kind, memory) = self.intercept
+            && kind == MessageType::UNMAPPED_GPA
+            && gpa / HV_PAGE_SIZE == memory.gpa / HV_PAGE_SIZE
+        {
+            return false;
         }
-        let ram = partition.mem_layout.ram();
-        ram.iter().any(|ram| ram.range.contains_addr(gpa))
+        // An unmapped range is MMIO, even where the memory layout has RAM, as when OpenVMM hides a
+        // range from the guest. The guest only reads a read-only range, such as ROM, which hv maps
+        // from a copy of guest memory: its writes go to the devices, as `virt_whp` sends them.
+        let writable = self.processor.partition.mappings.writable(gpa);
+        writable.is_some_and(|writable| writable || !write)
     }
 
     fn lapic_base_address(&self) -> Option<u64> {

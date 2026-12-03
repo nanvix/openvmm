@@ -53,6 +53,9 @@ const MMIO: u64 = 0xfed0_0000;
 /// A page of ROM, which OpenVMM maps read only over RAM, as for the PCAT BIOS.
 const ROM: u64 = 0xf_0000;
 
+/// The VGA window, RAM that OpenVMM's chipset may hide from the guest, which then reaches its MMIO.
+const VGA: std::ops::Range<u64> = 0xa_0000..0xc_0000;
+
 /// A partition with one VP on a fake hv, and the fake's ID for it.
 async fn one_vp(driver: &DefaultDriver) -> (FakeHv, u64, HvPartition, HvProcessorBinder) {
     let fake = fake_hv();
@@ -62,6 +65,21 @@ async fn one_vp(driver: &DefaultDriver) -> (FakeHv, u64, HvPartition, HvProcesso
         panic!("one partition expected");
     };
     (fake, id, partition, binders.remove(0))
+}
+
+/// Maps the tests' RAM in `range` into the partition from its guest memory, as OpenVMM's memory
+/// manager does.
+fn map_ram(partition: &HvPartition, range: std::ops::Range<u64>) {
+    let (base, _) = partition.inner.gm.full_mapping().unwrap();
+    let size = (range.end - range.start) as usize;
+    // SAFETY: The partition's guest memory outlives its mappings.
+    unsafe {
+        let data = base.wrapping_add(range.start as usize);
+        let mapper = partition.memory_mapper(Vtl::Vtl0);
+        mapper
+            .map_range(data, size, range.start, true, true)
+            .unwrap();
+    }
 }
 
 /// A message of `kind` whose payload is zeros.
@@ -466,6 +484,7 @@ async fn sends_writes_to_read_only_memory_to_the_devices(driver: DefaultDriver) 
 #[async_test]
 async fn emulates_string_port_io(driver: DefaultDriver) {
     let (fake, id, partition, mut binder) = one_vp(&driver).await;
+    map_ram(&partition, 0..1 << 20);
     partition.inner.gm.write_at(0x500, &[0x5a]).unwrap();
     let outsb = io(AccessType::WRITE, 0x1000, 0x80, 0b1001, 0, &[0x6e]);
     fake.on_run(id, 0, move |run| {
@@ -484,6 +503,48 @@ async fn emulates_string_port_io(driver: DefaultDriver) {
     let reason = run(&mut binder, &dev).await;
     assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
     assert_eq!(*dev.writes.borrow(), [(0x80, vec![0x5a])]);
+    assert!(dev.errors.borrow().is_empty());
+}
+
+// Test: Map the tests' RAM, then unmap the VGA window from it, as OpenVMM's chipset hides it. Run a
+//       VP in 32-bit protected mode that writes a byte from the window to a port (`outsb`), then
+//       reads a dword (`mov eax, [ebx]`) in mapped RAM that hv's exit says is unmapped, and
+//       triple faults.
+// Expected: The emulator reads both from the devices, not from guest memory, whose bytes differ.
+#[async_test]
+async fn sends_accesses_to_unmapped_ram_to_the_devices(driver: DefaultDriver) {
+    let (fake, id, partition, mut binder) = one_vp(&driver).await;
+    map_ram(&partition, 0..VGA.start);
+    map_ram(&partition, VGA);
+    let mapper = partition.memory_mapper(Vtl::Vtl0);
+    mapper.unmap_range(VGA.start, VGA.end - VGA.start).unwrap();
+    partition.inner.gm.write_at(VGA.start, &[0x5a]).unwrap();
+    partition.inner.gm.write_at(0x2000, &[0x11; 4]).unwrap();
+    let outsb = io(AccessType::WRITE, 0x1000, 0x80, 0b1001, 0, &[0x6e]);
+    fake.on_run(id, 0, move |run| {
+        flat(run.registers, false);
+        run.registers.rip = 0x1000;
+        run.registers.gp[Gp::RDX as usize] = 0x80;
+        run.registers.gp[Gp::RSI as usize] = VGA.start;
+        *run.message = outsb;
+    });
+    let read = memory(AccessType::READ, 0x1001, 0x2000, &[0x8b, 0x03]);
+    fake.on_run(id, 0, move |run| {
+        run.registers.gp[Gp::RBX as usize] = 0x2000;
+        *run.message = read;
+    });
+    fake.on_run(id, 0, |run| {
+        assert_eq!(run.registers.rip, 0x1003);
+        assert_eq!(run.registers.gp[Gp::RAX as usize], 0x1234_5678);
+        *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
+    });
+    let dev = Devices {
+        input: 0x1234_5678,
+        ..Default::default()
+    };
+    let reason = run(&mut binder, &dev).await;
+    assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
+    assert_eq!(*dev.writes.borrow(), [(0x80, vec![0x78])]);
     assert!(dev.errors.borrow().is_empty());
 }
 

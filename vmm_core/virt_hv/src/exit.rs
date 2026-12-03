@@ -38,7 +38,7 @@ impl HvProcessor<'_> {
                 self.handle_io_port(dev, exit).await
             }
             Exit::IoPort(exit) => self.emulate(dev, Intercept::Io(exit)).await,
-            Exit::Memory(_, exit) => self.emulate(dev, Intercept::Memory(exit)).await,
+            Exit::Memory(kind, exit) => self.emulate(dev, Intercept::Memory(kind, exit)).await,
             Exit::Msr(exit) => self.handle_msr(dev, exit).await,
             Exit::Hypercall(exit) => self.handle_hypercall(dev, exit).await,
             Exit::Halt(exit) => self.handle_halt(dev, exit).await,
