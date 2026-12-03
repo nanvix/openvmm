@@ -81,11 +81,20 @@ pub struct HvProcessorBinder {
     /// The VP, which lives as long as its binder, and goes before its partition.
     vp: libhv::Vp,
     partition: Arc<HvPartitionInner>,
+    inner: Arc<HvVpInner>,
 }
 
 impl HvProcessorBinder {
-    pub(crate) fn new(partition: Arc<HvPartitionInner>, vp: libhv::Vp) -> Self {
-        Self { vp, partition }
+    pub(crate) fn new(
+        partition: Arc<HvPartitionInner>,
+        inner: Arc<HvVpInner>,
+        vp: libhv::Vp,
+    ) -> Self {
+        Self {
+            vp,
+            partition,
+            inner,
+        }
     }
 }
 
@@ -94,11 +103,10 @@ impl virt::BindProcessor for HvProcessorBinder {
     type Error = Error;
 
     fn bind(&mut self) -> Result<HvProcessor<'_>, Error> {
-        let inner = &self.partition.vps[self.vp.index().0 as usize];
         Ok(HvProcessor {
             vp: &mut self.vp,
             partition: &self.partition,
-            inner,
+            inner: &self.inner,
         })
     }
 }

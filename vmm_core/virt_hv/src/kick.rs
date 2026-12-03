@@ -9,8 +9,9 @@
 // publishes.
 #![expect(unsafe_code)]
 
+use crate::Error;
 use libhv::DispatchOutcome;
-use std::sync::Once;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -27,15 +28,16 @@ thread_local! {
 }
 
 /// Sets up the kick signal's handler, once per process.
-pub(crate) fn init() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+pub(crate) fn init() -> Result<(), Error> {
+    static INIT: OnceLock<Result<(), std::io::ErrorKind>> = OnceLock::new();
+    let init = INIT.get_or_init(|| {
         // SAFETY: The handler only accesses atomics: the thread's state, which needs no lazy
         // initialization that it could interrupt, and the `immediate_exit` that `dispatch`
         // publishes in it.
-        unsafe { signal_hook::low_level::register(libc::SIGRTMIN(), kick) }
-            .expect("failed to register the kick signal's handler");
+        let registered = unsafe { signal_hook::low_level::register(libc::SIGRTMIN(), kick) };
+        registered.map(drop).map_err(|error| error.kind())
     });
+    init.map_err(|kind| Error::KickSignal(kind.into()))
 }
 
 /// The kick signal's handler, on the signaled thread.

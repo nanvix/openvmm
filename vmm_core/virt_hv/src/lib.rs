@@ -56,6 +56,9 @@ pub enum Error {
     /// The CPUID policy contradicts the processor topology.
     #[error("the CPUID policy does not match the processor topology")]
     Capabilities(#[source] virt::PartitionCapabilitiesError),
+    /// The kick signal's handler couldn't be set up.
+    #[error("failed to set up the kick signal")]
+    KickSignal(#[source] std::io::Error),
     /// hv found an invalid register value when it dispatched the VP.
     #[error("VP {0} has an invalid register value")]
     InvalidVpRegisterValue(u32),
@@ -133,7 +136,7 @@ impl virt::Hypervisor for Hv {
             return Err(Error::TooManyVps(vp_count, info.max_vps));
         }
         let supported = cpuid::Supported::query(&self.hv, self.cpuid)?;
-        kick::init();
+        kick::init()?;
         let partition = self.hv.create_partition()?;
         Ok(HvProtoPartition {
             config,
@@ -189,11 +192,12 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
         let inner = Arc::new(HvPartitionInner {
             partition: self.partition,
             caps,
-            vps: vps.iter().map(|_| HvVpInner::new()).collect(),
+            vps: vps.iter().map(|_| Arc::new(HvVpInner::new())).collect(),
         });
         let binders = vps
             .into_iter()
-            .map(|vp| HvProcessorBinder::new(inner.clone(), vp))
+            .zip(&inner.vps)
+            .map(|(vp, vp_inner)| HvProcessorBinder::new(inner.clone(), vp_inner.clone(), vp))
             .collect();
         Ok((HvPartition { inner }, binders))
     }
@@ -213,7 +217,7 @@ struct HvPartitionInner {
     caps: virt::PartitionCapabilities,
     /// The VPs, by index.
     #[inspect(skip)]
-    vps: Vec<HvVpInner>,
+    vps: Vec<Arc<HvVpInner>>,
 }
 
 impl virt::Partition for HvPartition {
@@ -233,7 +237,9 @@ impl virt::Partition for HvPartition {
     }
 
     fn request_yield(&self, vp_index: VpIndex) {
-        if let Some(vp) = self.inner.vps.get(vp_index.index() as usize) {
+        let vp = self.inner.vps.get(vp_index.index() as usize);
+        debug_assert!(vp.is_some(), "no VP {}", vp_index.index());
+        if let Some(vp) = vp {
             vp.request_yield();
         }
     }
