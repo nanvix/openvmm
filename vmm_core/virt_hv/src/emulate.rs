@@ -254,6 +254,14 @@ impl<D: CpuIo> EmulatorSupport for Emulation<'_, '_, D> {
         // The emulator raises only exceptions, whose event fits in pending event 0, as hv requires:
         // its pending event 1 takes only zero.
         debug_assert_eq!(u128::from(event.reg_1), 0, "not an exception");
+        let exception = hvdef::HvX64PendingExceptionEvent::from(u128::from(event.reg_0));
+        tracing::debug!(
+            vector = exception.vector(),
+            error_code = exception.error_code(),
+            parameter = exception.exception_parameter(),
+            rip = self.page().rip,
+            "the emulator raises an exception"
+        );
         self.processor
             .vp
             .set_registers(&[RegisterName::PENDING_EVENT0], &[u128::from(event.reg_0)])
