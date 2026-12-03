@@ -135,6 +135,9 @@ mesh_worker::register_workers! {
 
 // Hypervisor backend resolvers.
 vm_resource::register_static_resolvers! {
+    #[cfg(all(target_os = "linux", feature = "virt_hv", guest_arch = "x86_64", guest_is_native))]
+    hypervisor_resolvers::hv::HvResolver,
+
     #[cfg(all(target_os = "linux", feature = "virt_mshv", guest_is_native))]
     hypervisor_resolvers::mshv::MshvResolver,
 

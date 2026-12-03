@@ -25,6 +25,9 @@ virt_whp = ["openvmm_core/virt_whp", "dep:virt_whp"]
 # Enable building with macOS hypervisor framework support.
 virt_hvf = ["dep:virt_hvf"]
 
+# Enable building with nanvix/hv support, through /dev/hv.
+virt_hv = ["dep:virt_hv"]
+
 [dependencies]
 hypervisor_resources.workspace = true
 mesh_worker.workspace = true
@@ -122,6 +125,7 @@ virt_hvf = { workspace = true, optional = true }
 net_tap = { workspace = true, optional = true }
 vhost_user_frontend.workspace = true
 disk_blockdevice.workspace = true
+virt_hv = { workspace = true, optional = true }
 virt_kvm = { workspace = true, optional = true }
 virt_mshv = { workspace = true, optional = true }
 

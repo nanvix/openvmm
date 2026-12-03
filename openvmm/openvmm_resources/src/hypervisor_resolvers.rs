@@ -7,6 +7,7 @@
 //! (from [`hypervisor_resources`]) into a [`ResolvedHypervisorBackend`]
 //! (from [`openvmm_core`]).
 
+pub mod hv;
 pub mod hvf;
 pub mod kvm;
 pub mod mshv;
