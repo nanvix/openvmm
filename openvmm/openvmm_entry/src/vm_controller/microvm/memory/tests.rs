@@ -116,7 +116,13 @@ fn worker_export_includes_cow_writes_and_unchanged_base() {
         let (vm_rpc, requests) = mesh::channel();
         let (export, reads) = futures::join!(
             async {
-                let result = export_worker_memory(directory.path(), size, &vm_rpc).await;
+                let result = export_worker_memory(
+                    directory.path(),
+                    size,
+                    &vm_rpc,
+                    SnapshotMemoryExportCli::M1,
+                )
+                .await;
                 drop(vm_rpc);
                 result
             },
@@ -181,7 +187,9 @@ fn worker_export_keeps_reserved_low_ram_and_packed_high_offsets() {
         let (vm_rpc, requests) = mesh::channel();
         let (result, reads) = futures::join!(
             async {
-                let result = export_ranges(export.as_file(), &ranges, &vm_rpc, &FileExportIo).await;
+                let result =
+                    export_ranges(export.as_file(), &ranges, &vm_rpc, &FileExportIo::default())
+                        .await;
                 drop(vm_rpc);
                 result
             },
@@ -241,7 +249,7 @@ impl ExportIo for TestIo {
         if self.fault == ExportFault::Write {
             return Err(io::Error::other("injected export write failure"));
         }
-        FileExportIo.write_all_at(file, data, offset)
+        FileExportIo::default().write_all_at(file, data, offset)
     }
 
     fn sync_all(&self, file: &File) -> io::Result<()> {
@@ -249,7 +257,7 @@ impl ExportIo for TestIo {
         if self.fault == ExportFault::Sync {
             return Err(io::Error::other("injected export sync failure"));
         }
-        FileExportIo.sync_all(file)
+        FileExportIo::default().sync_all(file)
     }
 }
 
@@ -415,6 +423,108 @@ fn worker_export_failure_removes_owned_file() {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_m2_failure_cannot_leave_bytes_in_m1_zero_holes() {
+    DefaultPool::run_with(|_| async {
+        let directory = tempfile::tempdir().unwrap();
+        let length = 4 * PAGE;
+        let (send, mut receive) = mesh::channel();
+        let (export, ()) = futures::join!(
+            async {
+                let result = export_worker_memory(
+                    directory.path(),
+                    length,
+                    &send,
+                    SnapshotMemoryExportCli::Auto,
+                )
+                .await;
+                drop(send);
+                result
+            },
+            async {
+                let VmRpc::ExportMemory(rpc) = receive.next().await.unwrap() else {
+                    panic!("expected worker-local export first");
+                };
+                let (request, response) = rpc.split();
+                FileExportIo::default()
+                    .write_all_at(&request.file, &[0xa5; 16384], 0)
+                    .unwrap();
+                drop(request);
+                response.complete(Err(mesh::error::RemoteError::new(anyhow::anyhow!(
+                    "pagemap became unavailable after the base copy"
+                ))));
+                while let Some(message) = receive.next().await {
+                    let VmRpc::ReadMemory(rpc) = message else {
+                        panic!("expected portable fallback");
+                    };
+                    let (_, count) = *rpc.input();
+                    let mut bytes = vec![0; count];
+                    bytes[count - 1] = 0x5b;
+                    rpc.complete(Ok(bytes));
+                }
+            },
+        );
+        let export = export.unwrap();
+        let mut expected = vec![0; length as usize];
+        expected[length as usize - 1] = 0x5b;
+        assert_eq!(read_bytes(export.as_file(), 0, expected.len()), expected);
+        assert_eq!(fs_err::read_dir(directory.path()).unwrap().count(), 1);
+        drop(export);
+        assert_eq!(fs_err::read_dir(directory.path()).unwrap().count(), 0);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verification_compares_m2_with_m1_and_refuses_a_mismatch() {
+    DefaultPool::run_with(|_| async {
+        for mismatch in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let (send, mut receive) = mesh::channel();
+            let (result, ()) = futures::join!(
+                async {
+                    let result = export_worker_memory(
+                        directory.path(),
+                        PAGE,
+                        &send,
+                        SnapshotMemoryExportCli::Verify,
+                    )
+                    .await;
+                    drop(send);
+                    result
+                },
+                async {
+                    let VmRpc::ExportMemory(rpc) = receive.next().await.unwrap() else {
+                        panic!("expected M2");
+                    };
+                    let (request, response) = rpc.split();
+                    if mismatch {
+                        FileExportIo::default()
+                            .write_all_at(&request.file, &[1], 0)
+                            .unwrap();
+                    }
+                    request.file.sync_all().unwrap();
+                    response.complete(Ok(openvmm_defs::rpc::MemoryExportStats::default()));
+                    while let Some(message) = receive.next().await {
+                        let VmRpc::ReadMemory(rpc) = message else {
+                            panic!("expected M1 verification");
+                        };
+                        let (_, count) = *rpc.input();
+                        rpc.complete(Ok(vec![0; count]));
+                    }
+                },
+            );
+            if mismatch {
+                assert!(format!("{:#}", result.unwrap_err()).contains("differs from M1"));
+            } else {
+                drop(result.unwrap());
+            }
+            assert_eq!(fs_err::read_dir(directory.path()).unwrap().count(), 0);
+        }
+    });
+}
+
 #[test]
 fn worker_export_rejects_unaligned_and_overflowing_layouts() {
     DefaultPool::run_with(|_| async {
@@ -423,7 +533,7 @@ fn worker_export_rejects_unaligned_and_overflowing_layouts() {
         drop(requests);
         for size in [0, 1, PAGE + 1, u64::MAX] {
             assert!(
-                export_worker_memory(directory.path(), size, &vm_rpc)
+                export_worker_memory(directory.path(), size, &vm_rpc, SnapshotMemoryExportCli::M1)
                     .await
                     .is_err()
             );
@@ -455,7 +565,7 @@ fn worker_export_rejects_unaligned_and_overflowing_layouts() {
         ] {
             let error = format!(
                 "{:#}",
-                export_ranges(&file, &[range], &vm_rpc, &FileExportIo)
+                export_ranges(&file, &[range], &vm_rpc, &FileExportIo::default())
                     .await
                     .unwrap_err()
             );
@@ -504,9 +614,14 @@ fn worker_export_cost_spike() {
                         }))
                     });
                     let start = std::time::Instant::now();
-                    let export = export_worker_memory(directory.path(), size, &vm_rpc)
-                        .await
-                        .unwrap();
+                    let export = export_worker_memory(
+                        directory.path(),
+                        size,
+                        &vm_rpc,
+                        SnapshotMemoryExportCli::M1,
+                    )
+                    .await
+                    .unwrap();
                     let duration = start.elapsed();
                     drop(vm_rpc);
                     let reads = worker.join().unwrap();

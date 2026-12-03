@@ -4391,6 +4391,9 @@ impl LoadedVm {
                                 .map(|_| bytes)
                         });
                     }
+                    VmRpc::ExportMemory(rpc) => {
+                        rpc.handle_failable_sync(|request| self.export_memory(request));
+                    }
                     VmRpc::WriteMemory(rpc) => rpc.handle_failable_sync(|(gpa, bytes)| {
                         self.inner.gm.write_at(gpa, bytes.as_slice())
                     }),

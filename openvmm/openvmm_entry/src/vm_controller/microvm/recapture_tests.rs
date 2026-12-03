@@ -209,6 +209,13 @@ async fn capture(
                             rpc.complete(Ok(response.take().unwrap()));
                         }
                     }
+                    VmRpc::ExportMemory(rpc) => {
+                        assert!(
+                            stopped,
+                            "RAM must be exported only after successful quiesce"
+                        );
+                        rpc.fail(anyhow::anyhow!("test responder uses the portable exporter"));
+                    }
                     VmRpc::ReadMemory(rpc) => {
                         assert!(stopped, "RAM must be read only after successful quiesce");
                         assert!(

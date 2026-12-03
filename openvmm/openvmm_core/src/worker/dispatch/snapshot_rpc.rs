@@ -35,7 +35,8 @@ pub(super) fn filter(message: VmRpc, boundary_active: bool) -> Option<VmRpc> {
         message @ (VmRpc::QuiesceForSnapshot(_)
         | VmRpc::ResumeAfterFailedSnapshot(_)
         | VmRpc::ReleaseSnapshotBoundary(_)
-        | VmRpc::ReadMemory(_)) => return Some(message),
+        | VmRpc::ReadMemory(_)
+        | VmRpc::ExportMemory(_)) => return Some(message),
         VmRpc::Save(rpc) => rpc.fail(SnapshotBoundaryActive),
         VmRpc::Resume(rpc) => rpc.fail(SnapshotBoundaryActive),
         VmRpc::Reset(rpc) => rpc.fail(SnapshotBoundaryActive),
@@ -180,6 +181,10 @@ mod tests {
             VmRpc::ResumeAfterFailedSnapshot(Rpc::detached(())),
             VmRpc::ReleaseSnapshotBoundary(Rpc::detached(())),
             VmRpc::ReadMemory(Rpc::detached((0, 1))),
+            VmRpc::ExportMemory(Rpc::detached(openvmm_defs::rpc::MemoryExportRequest {
+                file: tempfile::tempfile().unwrap(),
+                ranges: Vec::new(),
+            })),
         ] {
             assert!(filter(message, true).is_some());
         }

@@ -1,0 +1,243 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+use super::*;
+use crate::FileMappingMode;
+use crate::GuestMemoryBuilder;
+use crate::GuestMemoryManager;
+use crate::RamBackingRequest;
+use pal_async::DefaultPool;
+use test_with_tracing::test;
+
+async fn map_base(file: &File, ranges: &[(MemoryRange, u64)], thp: bool) -> GuestMemoryManager {
+    let mappable = sparse_mmap::new_mappable_from_file_copy_on_write(file).unwrap();
+    GuestMemoryBuilder::new()
+        .add_backing(
+            RamBackingRequest::new(ranges.iter().map(|(range, _)| *range).collect())
+                .existing_mappable(mappable.into())
+                .file_mapping_mode(FileMappingMode::CopyOnWrite)
+                .transparent_hugepages(thp),
+        )
+        .build(ranges.last().unwrap().0.end())
+        .await
+        .unwrap()
+}
+
+fn destination(directory: &std::path::Path, length: u64) -> File {
+    let file = tempfile::tempfile_in(directory).unwrap();
+    file.set_len(length).unwrap();
+    file
+}
+
+fn pagemap_entry(guest: &GuestMemory, gpa: u64) -> u64 {
+    let (base, _) = guest.full_mapping().unwrap();
+    let mut entry = [0; 8];
+    File::open("/proc/self/pagemap")
+        .unwrap()
+        .read_exact_at(&mut entry, (base.addr() as u64 + gpa) / PAGE_SIZE * 8)
+        .unwrap();
+    u64::from_ne_bytes(entry)
+}
+
+fn assert_sparse_equal(actual: &File, expected: &File) {
+    assert_eq!(
+        actual.metadata().unwrap().len(),
+        expected.metadata().unwrap().len()
+    );
+    let mut left = vec![0; COPY_SIZE];
+    let mut right = vec![0; COPY_SIZE];
+    // Outside the union of both files' data extents, both must read as zero.
+    for file in [actual, expected] {
+        let mut cursor = 0;
+        while let Some(data) = pal::unix::fs::seek_data(file, cursor).unwrap() {
+            let end = pal::unix::fs::seek_hole(file, data).unwrap().unwrap();
+            cursor = data;
+            while cursor < end {
+                let count = (end - cursor).min(COPY_SIZE as u64) as usize;
+                actual.read_exact_at(&mut left[..count], cursor).unwrap();
+                expected.read_exact_at(&mut right[..count], cursor).unwrap();
+                assert_eq!(left[..count], right[..count], "offset={cursor:#x}");
+                cursor += count as u64;
+            }
+        }
+    }
+}
+
+#[test]
+fn private_page_predicate_includes_swapped_and_zero_pages() {
+    for (entry, dirty) in [
+        (0, false),
+        (FILE_PAGE, false),
+        (PRESENT | FILE_PAGE, false),
+        (PRESENT, true),
+        (SWAPPED, true),
+        (SWAPPED | FILE_PAGE, true),
+    ] {
+        assert_eq!(is_private_page(entry), dirty, "entry={entry:#x}");
+    }
+}
+
+#[test]
+fn private_export_matches_expected_and_full_memory_readback() {
+    DefaultPool::run_with(|_| async {
+        for thp in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let length = 8 * 1024 * 1024;
+            let ranges = vec![(MemoryRange::new(0..length), 0)];
+            let base = destination(directory.path(), length);
+            let mut expected = vec![0; length as usize];
+            for offset in [0x1000, 0x30000, 0xa0000, 0xe0000] {
+                expected[offset..offset + PAGE_SIZE as usize].fill(0xa5);
+            }
+            base.write_all_at(&expected, 0).unwrap();
+            base.sync_all().unwrap();
+            let original = expected.clone();
+            let source = MemoryExportSource::new(&base).unwrap();
+            let manager = map_base(&base, &ranges, thp).await;
+            let guest = manager.client().guest_memory().await.unwrap();
+            for (gpa, value) in [
+                (0x1000, 0), // A nonzero base page must become all zero.
+                (0x30000, 0x61),
+                (0xa0000, 0x72),
+                (0xe0000, 0x83),
+                (length - PAGE_SIZE, 0x94),
+            ] {
+                let bytes = vec![value; PAGE_SIZE as usize];
+                guest.write_at(gpa, &bytes).unwrap();
+                expected[gpa as usize..gpa as usize + bytes.len()].copy_from_slice(&bytes);
+            }
+            // This base page has never been faulted into the guest mapping.
+            let clean = 6 * 1024 * 1024;
+            assert_eq!(pagemap_entry(&guest, clean) & (PRESENT | SWAPPED), 0);
+            let output = destination(directory.path(), length);
+            let stats = source.export(&guest, &output, &ranges).unwrap();
+            assert!(stats.dirty_pages >= 5);
+            assert_eq!(pagemap_entry(&guest, clean) & (PRESENT | SWAPPED), 0);
+            let mut actual = vec![0; length as usize];
+            output.read_exact_at(&mut actual, 0).unwrap();
+            assert_eq!(actual, expected);
+            // The old M1 read operation sees the exact same paused guest bytes.
+            let mut m1 = vec![0; length as usize];
+            guest.read_at(0, &mut m1).unwrap();
+            assert_eq!(actual, m1);
+            let mut unchanged = vec![0; length as usize];
+            base.read_exact_at(&mut unchanged, 0).unwrap();
+            assert_eq!(unchanged, original);
+        }
+    });
+}
+
+#[test]
+fn private_export_preserves_reserved_isa_and_packed_high_offsets() {
+    DefaultPool::run_with(|_| async {
+        let directory = tempfile::tempdir().unwrap();
+        let low_end = 3_u64 << 30;
+        let high = 4_u64 << 30;
+        let length = low_end + 2 * PAGE_SIZE;
+        let ranges = vec![
+            (MemoryRange::new(0..low_end), 0),
+            (MemoryRange::new(high..high + 2 * PAGE_SIZE), low_end),
+        ];
+        let base = destination(directory.path(), length);
+        let expected = destination(directory.path(), length);
+        base.write_all_at(&[0xa5; 4096], 0x30000).unwrap();
+        base.write_all_at(&[0xb6; 4096], low_end).unwrap();
+        expected.write_all_at(&[0xa5; 4096], 0x30000).unwrap();
+        expected.write_all_at(&[0xb6; 4096], low_end).unwrap();
+        base.sync_all().unwrap();
+        let source = MemoryExportSource::new(&base).unwrap();
+        let manager = map_base(&base, &ranges, false).await;
+        let guest = manager.client().guest_memory().await.unwrap();
+        for (gpa, offset, value) in [
+            (0x30000, 0x30000, 0x17),
+            (0xa0000, 0xa0000, 0x28),
+            (0xff000, 0xff000, 0x39),
+            (low_end - PAGE_SIZE, low_end - PAGE_SIZE, 0x4a),
+            (high, low_end, 0),
+            (high + PAGE_SIZE, low_end + PAGE_SIZE, 0x5b),
+        ] {
+            guest.write_at(gpa, &[value; 4096]).unwrap();
+            expected.write_all_at(&[value; 4096], offset).unwrap();
+        }
+        let output = destination(directory.path(), length);
+        source.export(&guest, &output, &ranges).unwrap();
+        assert_sparse_equal(&output, &expected);
+        let mut page = [0; 4096];
+        guest.read_at(high, &mut page).unwrap();
+        assert_eq!(page, [0; 4096]);
+        base.read_exact_at(&mut page, low_end).unwrap();
+        assert_eq!(page, [0xb6; 4096]);
+    });
+}
+
+#[test]
+fn private_export_refuses_wrong_or_changed_file_and_layout() {
+    DefaultPool::run_with(|_| async {
+        let directory = tempfile::tempdir().unwrap();
+        let length = 2 * PAGE_SIZE;
+        let ranges = vec![(MemoryRange::new(0..length), 0)];
+        let base = destination(directory.path(), length);
+        let source = MemoryExportSource::new(&base).unwrap();
+        let manager = map_base(&base, &ranges, false).await;
+        let guest = manager.client().guest_memory().await.unwrap();
+        let other = destination(directory.path(), length);
+        let wrong_source = MemoryExportSource::new(&other).unwrap();
+        let output = destination(directory.path(), length);
+        for (source, file, ranges) in [
+            (&wrong_source, output.try_clone().unwrap(), ranges.clone()),
+            (&source, base.try_clone().unwrap(), ranges.clone()),
+            (
+                &source,
+                output.try_clone().unwrap(),
+                vec![(MemoryRange::new(0..PAGE_SIZE), 0)],
+            ),
+            (
+                &source,
+                destination(directory.path(), PAGE_SIZE),
+                ranges.clone(),
+            ),
+            (
+                &source,
+                output.try_clone().unwrap(),
+                vec![(MemoryRange::new(PAGE_SIZE..3 * PAGE_SIZE), 0)],
+            ),
+        ] {
+            assert!(source.export(&guest, &file, &ranges).is_err());
+        }
+        base.set_len(length + PAGE_SIZE).unwrap();
+        let error = source.export(&guest, &output, &ranges).unwrap_err();
+        assert!(format!("{error:#}").contains("changed after restore"));
+        base.set_len(length).unwrap();
+        let source = MemoryExportSource::new(&base).unwrap();
+        base.write_all_at(&[0x17], 0).unwrap();
+        base.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(123)),
+        )
+        .unwrap();
+        let output = destination(directory.path(), length);
+        let error = source.export(&guest, &output, &ranges).unwrap_err();
+        assert!(format!("{error:#}").contains("changed after restore"));
+    });
+}
+
+#[test]
+fn private_export_reports_pagemap_failure_after_base_copy() {
+    DefaultPool::run_with(|_| async {
+        let directory = tempfile::tempdir().unwrap();
+        let length = PAGE_SIZE;
+        let ranges = vec![(MemoryRange::new(0..length), 0)];
+        let base = destination(directory.path(), length);
+        base.write_all_at(&[0xa5; 4096], 0).unwrap();
+        base.sync_all().unwrap();
+        let source = MemoryExportSource::new(&base).unwrap();
+        let manager = map_base(&base, &ranges, false).await;
+        let guest = manager.client().guest_memory().await.unwrap();
+        let output = destination(directory.path(), length);
+        let empty_pagemap = destination(directory.path(), 0);
+        let error = source
+            .export_with_pagemap(&guest, &output, &ranges, &empty_pagemap)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("failed to read RAM pagemap"));
+    });
+}

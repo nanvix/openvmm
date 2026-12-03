@@ -29,6 +29,10 @@ pub struct ProfileCounters {
     pub gpa_faults: Option<u64>,
     /// Bytes populated while resolving guest-physical memory faults.
     pub populated_bytes: Option<u64>,
+    /// Bytes written or copied by a memory export.
+    pub written_bytes: Option<u64>,
+    /// Guest pages read and written directly (private overlay pages for M2).
+    pub written_pages: Option<u64>,
 }
 
 /// An optional monotonic timer that is inert unless profiling is enabled.
@@ -125,6 +129,12 @@ fn format_record(
     if let Some(value) = counters.populated_bytes {
         let _ = write!(line, " populated_bytes={value}");
     }
+    if let Some(value) = counters.written_bytes {
+        let _ = write!(line, " written_bytes={value}");
+    }
+    if let Some(value) = counters.written_pages {
+        let _ = write!(line, " written_pages={value}");
+    }
     line
 }
 
@@ -149,6 +159,7 @@ mod tests {
                     allocated_bytes: Some(90),
                     gpa_faults: None,
                     populated_bytes: None,
+                    ..Default::default()
                 },
             ),
             "OPENVMM_SNAPSHOT_PROFILE_V1 operation=restore phase=artifact_open \

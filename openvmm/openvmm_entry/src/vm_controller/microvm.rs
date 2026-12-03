@@ -34,6 +34,8 @@ pub(crate) struct MicrovmController {
     pub(crate) snapshot_destination: Option<PathBuf>,
     /// Testing-only marker at which publication waits before its final rename.
     pub(crate) snapshot_publish_pause: Option<PathBuf>,
+    /// Testing-only exporter selection and same-paused-memory verification.
+    pub(crate) snapshot_memory_export: crate::cli_args::microvm::SnapshotMemoryExportCli,
     /// Sandbox capture tier of a guest-requested snapshot.
     pub(crate) snapshot_tier: Option<crate::cli_args::microvm::SnapshotTierCli>,
     /// Caller-supplied immutable storage generation of the sandbox blocks,
@@ -444,8 +446,10 @@ impl SnapshotBoundaryController<'_> {
                 let parent = destination.parent()
                     .filter(|parent| !parent.as_os_str().is_empty())
                     .unwrap_or(std::path::Path::new("."));
-                let file = memory::export_worker_memory(parent, self.memory, self.vm_rpc).await?;
-                export.complete(
+                let file = memory::export_worker_memory(
+                    parent, self.memory, self.vm_rpc, self.microvm.snapshot_memory_export,
+                ).await?;
+                export.complete_milestone(
                     "capture", "memory_export",
                     openvmm_defs::profile::ProfileCounters {
                         logical_bytes: Some(self.memory),

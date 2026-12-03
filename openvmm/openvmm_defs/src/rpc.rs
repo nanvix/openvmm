@@ -5,6 +5,7 @@
 
 use crate::config::DeviceVtl;
 use guid::Guid;
+use memory_range::MemoryRange;
 use mesh::CancelContext;
 use mesh::MeshPayload;
 use mesh::error::RemoteError;
@@ -47,6 +48,9 @@ pub enum VmRpc {
     StartReloadIgvm(FailableRpc<File, ()>),
     CompleteReloadIgvm(FailableRpc<bool, ()>),
     ReadMemory(FailableRpc<(u64, usize), Vec<u8>>),
+    /// Materialize a restored microVM's private RAM into an owned temporary.
+    /// Only accepted after a complete snapshot quiesce.
+    ExportMemory(FailableRpc<MemoryExportRequest, MemoryExportStats>),
     WriteMemory(FailableRpc<(u64, Vec<u8>), ()>),
     /// Updates the command line parameters that will be passed to the boot shim
     /// on the *next* VM load. This will replace the existing command line parameters.
@@ -67,6 +71,24 @@ pub enum VmRpc {
     /// handle to write to (typically a temporary file that gets renamed
     /// into place on success).
     DumpState(FailableRpc<File, ()>),
+}
+
+/// An already-created destination and its canonical RAM layout.
+#[derive(MeshPayload)]
+pub struct MemoryExportRequest {
+    /// Controller-owned temporary, never the source snapshot's memory file.
+    pub file: File,
+    /// Guest physical ranges paired with their packed offsets in the file.
+    pub ranges: Vec<(MemoryRange, u64)>,
+}
+
+/// I/O performed by a successful worker-local memory export.
+#[derive(Debug, Default, MeshPayload)]
+pub struct MemoryExportStats {
+    /// Base-file bytes copied; zero when the filesystem cloned its extents.
+    pub base_bytes: u64,
+    /// Private pages overlaid on the independent base.
+    pub dirty_pages: u64,
 }
 
 /// State returned after a successful snapshot quiesce.
@@ -133,6 +155,7 @@ impl fmt::Debug for VmRpc {
             VmRpc::StartReloadIgvm(_) => "StartReloadIgvm",
             VmRpc::CompleteReloadIgvm(_) => "CompleteReloadIgvm",
             VmRpc::ReadMemory(_) => "ReadMemory",
+            VmRpc::ExportMemory(_) => "ExportMemory",
             VmRpc::WriteMemory(_) => "WriteMemory",
             VmRpc::UpdateCliParams(_) => "UpdateCliParams",
             VmRpc::AddPcieDevice(_) => "AddPcieDevice",

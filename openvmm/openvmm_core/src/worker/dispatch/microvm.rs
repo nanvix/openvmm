@@ -137,6 +137,8 @@ pub(super) struct SnapshotBoundary {
     kind: Option<MicrovmSnapshotBoundaryKind>,
     /// Completes the guest's snapshot transaction when the boundary is released.
     transaction_complete: Option<Rpc<(), ()>>,
+    /// Set only after every unit stopped and the capture state was saved.
+    capture_quiesced: bool,
 }
 
 fn snapshot_boundary_kind(input_gated: bool) -> MicrovmSnapshotBoundaryKind {
@@ -163,6 +165,7 @@ impl SnapshotBoundary {
         transaction_complete: Rpc<(), ()>,
     ) {
         self.kind = Some(kind);
+        self.capture_quiesced = false;
         self.transaction_complete = Some(transaction_complete);
     }
 
@@ -193,6 +196,7 @@ impl SnapshotBoundary {
             .take()
             .context("no active microVM snapshot boundary")?;
         self.kind = None;
+        self.capture_quiesced = false;
         Ok(transaction)
     }
 
@@ -200,6 +204,7 @@ impl SnapshotBoundary {
         self.kind = None;
         self.transaction_complete = None;
         self.stop_guard = None;
+        self.capture_quiesced = false;
     }
 }
 
@@ -477,12 +482,45 @@ impl LoadedVm {
                 ));
             }
         };
+        self.snapshot_boundary.capture_quiesced = true;
         Ok(openvmm_defs::rpc::SnapshotSaveResponse {
             state_unit_names: saved_state.inventory.clone(),
             saved_state: ProtobufMessage::new(saved_state),
             effective_command_line,
             time,
         })
+    }
+
+    pub(super) fn export_memory(
+        &self,
+        request: openvmm_defs::rpc::MemoryExportRequest,
+    ) -> anyhow::Result<openvmm_defs::rpc::MemoryExportStats> {
+        anyhow::ensure!(
+            self.inner.machine_profile == MachineProfile::Microvm
+                && !self.running
+                && !self.state_units.is_running()
+                && self.snapshot_boundary.capture_quiesced
+                && self.snapshot_boundary.stop_guard.is_some(),
+            "memory export requires a completely quiesced microVM capture"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let stats = self
+                .snapshot_restore
+                .memory_export
+                .as_ref()
+                .context("restored memory file is unavailable for worker-local export")?
+                .export(&self.inner.gm, &request.file, &request.ranges)?;
+            Ok(openvmm_defs::rpc::MemoryExportStats {
+                base_bytes: stats.base_bytes,
+                dirty_pages: stats.dirty_pages,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = request;
+            anyhow::bail!("worker-local memory export is unavailable on this host")
+        }
     }
 
     /// Takes the time ABI records of a capture: checks the LAPIC timers, then

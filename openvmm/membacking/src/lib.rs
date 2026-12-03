@@ -65,6 +65,8 @@
 //!      about.
 
 mod mapping_manager;
+#[cfg(target_os = "linux")]
+mod memory_export;
 mod memory_manager;
 mod partition_mapper;
 mod region_manager;
@@ -92,6 +94,10 @@ pub type RemoteProcess = sys::RemoteProcess;
 
 pub use mapping_manager::FileMappingMode;
 pub use mapping_manager::Mappable;
+#[cfg(target_os = "linux")]
+pub use memory_export::MemoryExportSource;
+#[cfg(target_os = "linux")]
+pub use memory_export::MemoryExportStats;
 pub use memory_manager::DeviceMemoryMapper;
 pub use memory_manager::GuestMemoryBuilder;
 pub use memory_manager::GuestMemoryClient;

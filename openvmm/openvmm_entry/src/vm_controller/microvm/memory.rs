@@ -3,6 +3,7 @@
 
 //! Bounded export of the restoring worker's private guest RAM.
 
+use crate::cli_args::microvm::SnapshotMemoryExportCli;
 use anyhow::Context;
 use mesh::rpc::RpcSend;
 use openvmm_defs::rpc::VmRpc;
@@ -11,6 +12,8 @@ use openvmm_helpers::snapshot::microvm::canonical_microvm_memory_ranges;
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 const CHUNK_SIZE: usize = 4 * 1024 * 1024;
 const ZERO_PAGE_SIZE: usize = 4096;
@@ -19,8 +22,109 @@ pub(super) async fn export_worker_memory(
     parent: &Path,
     memory: u64,
     vm_rpc: &mesh::Sender<VmRpc>,
+    mode: SnapshotMemoryExportCli,
 ) -> anyhow::Result<tempfile::NamedTempFile> {
-    export_worker_memory_with_io(parent, memory, vm_rpc, &FileExportIo).await
+    let export = openvmm_defs::profile::ProfileSpan::start();
+    #[cfg(target_os = "linux")]
+    if mode != SnapshotMemoryExportCli::M1 {
+        let (file, ranges) = create_export(parent, memory)?;
+        let result: anyhow::Result<_> = async {
+            let request = openvmm_defs::rpc::MemoryExportRequest {
+                file: file
+                    .as_file()
+                    .try_clone()
+                    .context("failed to duplicate RAM export handle")?,
+                ranges: ranges
+                    .iter()
+                    .map(|range| {
+                        (
+                            memory_range::MemoryRange::new(
+                                range.gpa_start..range.gpa_start + range.length,
+                            ),
+                            range.file_offset,
+                        )
+                    })
+                    .collect(),
+            };
+            Ok(vm_rpc.call_failable(VmRpc::ExportMemory, request).await?)
+        }
+        .await;
+        match result {
+            Ok(stats) => {
+                export.complete(
+                    "capture",
+                    "memory_export_m2",
+                    openvmm_defs::profile::ProfileCounters {
+                        logical_bytes: Some(memory),
+                        written_bytes: Some(
+                            stats.base_bytes + stats.dirty_pages * ZERO_PAGE_SIZE as u64,
+                        ),
+                        written_pages: Some(stats.dirty_pages),
+                        ..Default::default()
+                    },
+                );
+                if mode == SnapshotMemoryExportCli::Verify {
+                    let verification = openvmm_defs::profile::ProfileSpan::start();
+                    let oracle = export_worker_memory_with_io(
+                        parent,
+                        memory,
+                        vm_rpc,
+                        &FileExportIo::default(),
+                    )
+                    .await?;
+                    compare_exports(file.as_file(), oracle.as_file(), memory)?;
+                    verification.complete(
+                        "capture",
+                        "memory_export_verify",
+                        openvmm_defs::profile::ProfileCounters {
+                            logical_bytes: Some(memory),
+                            ..Default::default()
+                        },
+                    );
+                    tracing::info!(
+                        logical_bytes = memory,
+                        "M2 RAM export matches M1 from the same paused VM"
+                    );
+                }
+                return Ok(file);
+            }
+            Err(error) => {
+                anyhow::ensure!(
+                    mode != SnapshotMemoryExportCli::Verify,
+                    "M2 verification requires a successful worker-local export: {error:#}"
+                );
+                tracing::info!(
+                    error = error.as_ref() as &dyn std::error::Error,
+                    "worker-local RAM export unavailable; using M1"
+                );
+                // Unlink the entire partial result before M1 skips zero pages.
+                // The controller retains ownership across either outcome.
+                drop(file);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    anyhow::ensure!(
+        mode != SnapshotMemoryExportCli::Verify,
+        "M2 RAM export verification is unavailable on this host"
+    );
+    let io = FileExportIo::default();
+    let file = export_worker_memory_with_io(parent, memory, vm_rpc, &io).await?;
+    export.complete(
+        "capture",
+        "memory_export_m1",
+        openvmm_defs::profile::ProfileCounters {
+            logical_bytes: Some(memory),
+            written_bytes: Some(io.written.load(Ordering::Relaxed)),
+            written_pages: Some(
+                io.written
+                    .load(Ordering::Relaxed)
+                    .div_ceil(ZERO_PAGE_SIZE as u64),
+            ),
+            ..Default::default()
+        },
+    );
+    Ok(file)
 }
 
 async fn export_worker_memory_with_io(
@@ -29,6 +133,15 @@ async fn export_worker_memory_with_io(
     vm_rpc: &mesh::Sender<VmRpc>,
     io: &impl ExportIo,
 ) -> anyhow::Result<tempfile::NamedTempFile> {
+    let (file, ranges) = create_export(parent, memory)?;
+    export_ranges(file.as_file(), &ranges, vm_rpc, io).await?;
+    Ok(file)
+}
+
+fn create_export(
+    parent: &Path,
+    memory: u64,
+) -> anyhow::Result<(tempfile::NamedTempFile, Vec<SnapshotMemoryRange>)> {
     let ranges = canonical_microvm_memory_ranges(memory)?;
     anyhow::ensure!(
         memory.is_multiple_of(u64::from(crate::system_page_size())),
@@ -45,8 +158,7 @@ async fn export_worker_memory_with_io(
         })?;
     openvmm_helpers::snapshot::fs::initialize_snapshot_memory_backing_file(file.as_file(), memory)
         .with_context(|| format!("failed to size snapshot RAM export to {memory:#x} bytes"))?;
-    export_ranges(file.as_file(), &ranges, vm_rpc, io).await?;
-    Ok(file)
+    Ok((file, ranges))
 }
 
 trait ExportIo {
@@ -54,14 +166,17 @@ trait ExportIo {
     fn sync_all(&self, file: &File) -> io::Result<()>;
 }
 
-struct FileExportIo;
+#[derive(Default)]
+struct FileExportIo {
+    written: AtomicU64,
+}
 
 impl ExportIo for FileExportIo {
     fn write_all_at(&self, file: &File, data: &[u8], offset: u64) -> io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            file.write_all_at(data, offset)
+            file.write_all_at(data, offset)?;
         }
         #[cfg(windows)]
         {
@@ -81,13 +196,33 @@ impl ExportIo for FileExportIo {
                     Err(error) => return Err(error),
                 }
             }
-            Ok(())
         }
+        self.written.fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     fn sync_all(&self, file: &File) -> io::Result<()> {
         file.sync_all()
     }
+}
+
+#[cfg(target_os = "linux")]
+fn compare_exports(actual: &File, expected: &File, length: u64) -> anyhow::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut actual_bytes = vec![0; CHUNK_SIZE];
+    let mut expected_bytes = vec![0; CHUNK_SIZE];
+    let mut offset = 0;
+    while offset < length {
+        let count = (length - offset).min(CHUNK_SIZE as u64) as usize;
+        actual.read_exact_at(&mut actual_bytes[..count], offset)?;
+        expected.read_exact_at(&mut expected_bytes[..count], offset)?;
+        anyhow::ensure!(
+            actual_bytes[..count] == expected_bytes[..count],
+            "M2 RAM export differs from M1 at file offset {offset:#x}"
+        );
+        offset += count as u64;
+    }
+    Ok(())
 }
 
 async fn export_ranges(

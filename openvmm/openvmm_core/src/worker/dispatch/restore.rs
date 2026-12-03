@@ -63,6 +63,19 @@ impl RestoreParameters {
         };
         Ok(Self {
             state: SnapshotRestore {
+                #[cfg(target_os = "linux")]
+                memory_export: guards.as_ref().and_then(|guards| {
+                    match membacking::MemoryExportSource::new(&guards.memory) {
+                        Ok(source) => Some(source),
+                        Err(error) => {
+                            tracing::debug!(
+                                error = error.as_ref() as &dyn std::error::Error,
+                                "worker-local memory export unavailable"
+                            );
+                            None
+                        }
+                    }
+                }),
                 time_abi,
                 vp_prefix,
                 ready_sink,
@@ -121,6 +134,9 @@ fn select_instantiated_vps<T>(
 /// Snapshot-restore state of a [`LoadedVm`].
 #[derive(Default)]
 pub(super) struct SnapshotRestore {
+    /// Original immutable memory-file generation for capture-only export.
+    #[cfg(target_os = "linux")]
+    pub(super) memory_export: Option<membacking::MemoryExportSource>,
     /// The time ABI inputs of a restore, validated by the controller.
     #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
     pub(super) time_abi: Option<openvmm_defs::time_abi::RestoreTimeInput>,

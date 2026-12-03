@@ -155,6 +155,14 @@ pub enum SnapshotTierCli {
     InstanceCheckpoint,
 }
 
+#[derive(Debug, Copy, Clone, Default, ValueEnum, PartialEq, Eq)]
+pub enum SnapshotMemoryExportCli {
+    #[default]
+    Auto,
+    M1,
+    Verify,
+}
+
 /// Restore-time materialization policy for paired scratch.
 #[derive(Debug, Copy, Clone, Default, ValueEnum, PartialEq, Eq)]
 pub enum SnapshotScratchRestoreModeCli {
@@ -375,6 +383,15 @@ pub struct MicrovmCli {
         requires = "snapshot_destination"
     )]
     pub x_snapshot_publish_pause: Option<PathBuf>,
+
+    /// select or verify the recapture RAM exporter (testing only)
+    #[clap(
+        long,
+        value_enum,
+        hide = true,
+        requires_all = ["snapshot_destination", "restore_snapshot"]
+    )]
+    pub x_snapshot_memory_export: Option<SnapshotMemoryExportCli>,
 
     /// Reserve this immutable total RAM capacity in a captured microVM snapshot.
     /// Cold captures only: a recapturable restore inherits its saved capacity.
@@ -921,6 +938,7 @@ impl Options {
                     && self.microvm.microvm_lifecycle.is_none()
                     && self.microvm.microvm_report.is_none()
                     && self.microvm.x_snapshot_publish_pause.is_none()
+                    && self.microvm.x_snapshot_memory_export.is_none()
                     && self.microvm.restore_processors.is_none()
                     && self.microvm.restore_memory.is_none()
                     && !self.microvm.restore_absent_scratch
