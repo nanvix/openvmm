@@ -96,17 +96,30 @@ fn scan(processor: &mut HvProcessor<'_>, dev: &impl CpuIo) -> Poll<Result<(), Vp
     processor.scan(dev, &mut Context::from_waker(Waker::noop()), true)
 }
 
-/// Has `from` send the APIC whose ID is `apic_id` an IPI with delivery mode `mode` and `vector`,
-/// asserted, as a guest sends INIT and SIPI: it writes the ICR's high half, which names the
-/// destination, then its low half, which sends the IPI. The xAPIC's ICR takes 8-bit APIC IDs.
-fn send_ipi(from: &mut HvProcessor<'_>, apic_id: u32, mode: DeliveryMode, vector: u8) {
+/// INIT, as Linux sends it to start an AP: asserted, and level-triggered.
+fn init() -> Icr {
+    let init = Icr::new().with_delivery_mode(DeliveryMode::INIT.0);
+    init.with_level_assert(true).with_trigger_mode_level(true)
+}
+
+/// INIT's de-assert, which Linux sends after INIT, and which the APIC ignores.
+fn init_deassert() -> Icr {
+    let init = Icr::new().with_delivery_mode(DeliveryMode::INIT.0);
+    init.with_trigger_mode_level(true)
+}
+
+/// A SIPI for the start-up page `vector`: asserted, and edge-triggered.
+fn sipi(vector: u8) -> Icr {
+    let sipi = Icr::new().with_delivery_mode(DeliveryMode::SIPI.0);
+    sipi.with_vector(vector).with_level_assert(true)
+}
+
+/// Has `from` send the APIC whose ID is `apic_id` the IPI `icr`, as a guest does: it writes the
+/// ICR's high half, which names the destination, then its low half, which sends the IPI. The
+/// xAPIC's ICR takes 8-bit APIC IDs.
+fn send_ipi(from: &mut HvProcessor<'_>, apic_id: u32, icr: Icr) {
     let destination = u8::try_from(apic_id).expect("an xAPIC destination");
-    let icr = Icr::new()
-        .with_vector(vector)
-        .with_delivery_mode(mode.0)
-        .with_level_assert(true)
-        .with_xapic_mda(destination);
-    let icr = u64::from(icr);
+    let icr = u64::from(icr.with_xapic_mda(destination));
     for (offset, value) in [(0x310, icr >> 32), (0x300, icr & 0xffff_ffff)] {
         let value = (value as u32).to_le_bytes();
         from.apic_write(&Pic::default(), 0xfee0_0000 + offset, &value);
@@ -274,7 +287,8 @@ async fn waits_for_an_nmi_window(driver: DefaultDriver) {
 }
 
 // Test: Send VP 1 an NMI and scan it; have VP 0 send it an INIT through its ICR, and scan it;
-//       then have VP 0 send it a SIPI for page 9Ah, and scan it again.
+//       then have VP 0 send it INIT's de-assert and a SIPI for page 9Ah, as Linux does, and scan
+//       it again.
 // Expected: VP 1 waits for a SIPI until the SIPI, without taking the NMI, which the INIT drops.
 //       The SIPI starts VP 1 in real mode at 9A00:0000, with CS and RIP dirty in its register
 //       page, next to the data segments that hv rewrote the page with when INIT's state went to
@@ -295,9 +309,10 @@ async fn starts_an_ap_with_init_and_sipi(driver: DefaultDriver) {
     assert!(scan(&mut ap, &Pic::default()).is_pending());
     assert!(!ap.vp.run_page().control.injection.is_pending());
 
-    send_ipi(&mut bsp, apic_id, DeliveryMode::INIT, 0);
+    send_ipi(&mut bsp, apic_id, init());
     assert!(scan(&mut ap, &Pic::default()).is_pending());
-    send_ipi(&mut bsp, apic_id, DeliveryMode::SIPI, 0x9a);
+    send_ipi(&mut bsp, apic_id, init_deassert());
+    send_ipi(&mut bsp, apic_id, sipi(0x9a));
     assert!(matches!(
         scan(&mut ap, &Pic::default()),
         Poll::Ready(Ok(()))
@@ -336,8 +351,8 @@ async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
     };
     let (mut bsp, mut ap) = (bsp.bind().unwrap(), ap.bind().unwrap());
     let apic_id = ap.apic.vp_info.apic_id;
-    send_ipi(&mut bsp, apic_id, DeliveryMode::INIT, 0);
-    send_ipi(&mut bsp, apic_id, DeliveryMode::SIPI, 0x9a);
+    send_ipi(&mut bsp, apic_id, init());
+    send_ipi(&mut bsp, apic_id, sipi(0x9a));
     assert!(matches!(
         scan(&mut ap, &Pic::default()),
         Poll::Ready(Ok(()))
@@ -351,7 +366,7 @@ async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
     ap.inject_exception(13, Some(0)).unwrap();
     ap.apic.halt();
 
-    send_ipi(&mut bsp, apic_id, DeliveryMode::INIT, 0);
+    send_ipi(&mut bsp, apic_id, init());
     assert!(scan(&mut ap, &Pic::default()).is_pending());
     assert_eq!(
         ap.save_activity().unwrap().mp_state,
@@ -360,7 +375,7 @@ async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
     let mut held = [1; 2];
     ap.vp.get_registers(&events, &mut held).unwrap();
     assert_eq!(held, [0; 2]);
-    send_ipi(&mut bsp, apic_id, DeliveryMode::SIPI, 0x10);
+    send_ipi(&mut bsp, apic_id, sipi(0x10));
     assert!(matches!(
         scan(&mut ap, &Pic::default()),
         Poll::Ready(Ok(()))

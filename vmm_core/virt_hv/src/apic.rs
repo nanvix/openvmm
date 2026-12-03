@@ -243,9 +243,11 @@ impl HvProcessor<'_> {
                 }
                 // `x86_init` resets the VP's registers and APIC, and makes an AP wait for a SIPI
                 // through its activity, whether it ran before or not; the BSP runs from the reset
-                // vector.
+                // vector. It takes the VP's state access, which `&mut HvProcessor` implements, by
+                // reference.
                 let vp_info = self.apic.vp_info;
-                if let Err(error) = vp::x86_init(&mut &mut *self, &vp_info) {
+                let mut access = &mut *self;
+                if let Err(error) = vp::x86_init(&mut access, &vp_info) {
                     return Poll::Ready(Err(dev.fatal_error(error.into())));
                 }
                 self.apic.halted = false;
@@ -557,10 +559,11 @@ impl<T: CpuIo> ApicClient for HvApicClient<'_, T> {
     }
 
     // CR8 has no dirty bit in the register page, so it goes through hv's registers; hv then
-    // rewrites the page, where `cr8` and the scan read it.
+    // rewrites the page, where `cr8` and the scan read it. The first failure is the one that the
+    // scan reports.
     fn set_cr8(&mut self, value: u32) {
         if let Err(error) = (self.vp).set_registers(&[RegisterName::CR8], &[value.into()]) {
-            *self.cr8_error = Some(error);
+            self.cr8_error.get_or_insert(error);
         }
     }
 
