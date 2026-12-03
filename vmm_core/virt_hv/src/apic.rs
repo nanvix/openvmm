@@ -84,7 +84,8 @@ impl virt::X86Partition for HvPartition {
     // hv partitions have only VTL0: `new_partition` refuses VTL2.
     fn pulse_lint(&self, vp_index: VpIndex, vtl: Vtl, lint: u8) {
         if vtl != Vtl::Vtl0 {
-            tracing::warn!(?vtl, "no VTL but VTL0 to pulse a LINT in");
+            let vp = vp_index.index();
+            tracing::warn!(?vtl, vp, lint, "only VTL0 takes LINT pulses");
             return;
         }
         let inner = &self.inner;
