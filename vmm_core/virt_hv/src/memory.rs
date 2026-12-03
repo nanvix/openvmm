@@ -61,7 +61,17 @@ impl Mappings {
     /// Records the range of `size` bytes mapped at `gpa`, from `copy` if the guest may not write it.
     fn add(&self, gpa: u64, size: usize, copy: Option<SparseMapping>) {
         let size = size as u64;
-        self.0.write().push(Mapping { gpa, size, copy });
+        let mut mappings = self.0.write();
+        // hvdrv refuses a mapping that overlaps another (`EEXIST`), and an unmap that would split
+        // one (`EINVAL`), so the recorded ranges stay disjoint, as hvdrv's are.
+        debug_assert!(
+            mappings.iter().all(|mapping| {
+                gpa.saturating_add(size) <= mapping.gpa
+                    || mapping.gpa.saturating_add(mapping.size) <= gpa
+            }),
+            "overlapping mappings"
+        );
+        mappings.push(Mapping { gpa, size, copy });
     }
 }
 
@@ -121,9 +131,9 @@ impl virt::PartitionMemoryMap for HvPartitionInner {
 
     fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
         self.partition.unmap_gpa_range(addr, size)?;
-        // hvdrv unmaps only whole mappings, so a mapping is either in the range, and unmapped, or
-        // outside it. One that isn't wholly in it stays, rather than lose its copy while hv maps
-        // it.
+        // hvdrv unmaps only whole mappings, and fails the call before it unmaps anything if one
+        // sticks out of the range, so each mapping is either in the range, and unmapped, or
+        // outside it.
         let end = addr.saturating_add(size);
         (self.mappings.0.write())
             .retain(|Mapping { gpa, size, .. }| *gpa < addr || gpa.saturating_add(*size) > end);
