@@ -101,12 +101,9 @@ impl vp::AccessVpState for &mut HvProcessor<'_> {
         tsc_aux, set_tsc_aux, vp::TscAux;
     }
 
-    // The activity and the APIC come with the VMM's APIC, which has no TSC-deadline mode (the
-    // CPUID policy hides it); the HV#1 interface comes later; hv offers no nested
-    // virtualization.
+    // The VMM's APIC has no TSC-deadline mode (the CPUID policy hides it); the HV#1 interface
+    // comes later; hv offers no nested virtualization.
     unsupported_state! {
-        activity, set_activity, vp::Activity;
-        apic, set_apic, vp::Apic;
         tsc_deadline, set_tsc_deadline, vp::TscDeadline;
         synic_msrs, set_synic_msrs, vp::SyntheticMsrs;
         synic_message_page, set_synic_message_page, vp::SynicMessagePage;
@@ -114,6 +111,23 @@ impl vp::AccessVpState for &mut HvProcessor<'_> {
         synic_message_queues, set_synic_message_queues, vp::SynicMessageQueues;
         synic_timers, set_synic_timers, vp::SynicTimers;
         nested_state, set_nested_state, vp::NestedState;
+    }
+
+    // The VMM's APIC holds the VP's activity and its APIC state.
+    fn activity(&mut self) -> Result<vp::Activity, Error> {
+        self.save_activity()
+    }
+
+    fn set_activity(&mut self, value: &vp::Activity) -> Result<(), Error> {
+        self.restore_activity(value)
+    }
+
+    fn apic(&mut self) -> Result<vp::Apic, Error> {
+        Ok(self.save_apic())
+    }
+
+    fn set_apic(&mut self, value: &vp::Apic) -> Result<(), Error> {
+        self.restore_apic(value)
     }
 
     fn xsave(&mut self) -> Result<vp::Xsave, Error> {
