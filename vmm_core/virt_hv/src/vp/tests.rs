@@ -10,8 +10,13 @@ use crate::vp::HvVpInner;
 use crate::vp::KICK_ATTEMPTS;
 use hvdef::Vtl;
 use libhv::DispatchOutcome;
+use libhv::hv_abi::message::AccessType;
+use libhv::hv_abi::message::ExecutionState;
+use libhv::hv_abi::message::InterceptHeader;
+use libhv::hv_abi::message::IoPortIntercept;
 use libhv::hv_abi::message::Message;
 use libhv::hv_abi::message::MessageType;
+use libhv::hv_abi::register::SegmentRegister;
 use libhv_fake::FakeHv;
 use libhv_fake::message;
 use pal::unix::pthread::Pthread;
@@ -48,14 +53,45 @@ fn zeros(kind: MessageType) -> Message {
     message(kind, 0u64)
 }
 
+/// Port I/O by a 1-byte instruction at `rip`: an access to `port` that `access_info` describes,
+/// with `rax`.
+fn io(access_type: AccessType, rip: u64, port: u16, access_info: u8, rax: u64) -> Message {
+    let header = InterceptHeader {
+        vp: libhv::hv_abi::vp::VpIndex(0),
+        instruction_length_and_cr8: 1,
+        access_type,
+        execution_state: ExecutionState::default(),
+        cs: SegmentRegister::default(),
+        rip,
+        rflags: 2,
+    };
+    let io = IoPortIntercept {
+        header,
+        port,
+        access_info,
+        instruction_byte_count: 0,
+        reserved: 0,
+        rax,
+        instruction_bytes: [0; 16],
+        ds: SegmentRegister::default(),
+        es: SegmentRegister::default(),
+        rcx: 0,
+        rsi: 0,
+        rdi: 0,
+    };
+    message(MessageType::X64_IO_PORT_INTERCEPT, io)
+}
+
 /// Sends the calling thread a kick.
 fn kick_self() {
     Pthread::current().signal(libc::SIGRTMIN()).unwrap();
 }
 
-/// Devices that record fatal errors.
+/// Devices whose ports read as `input`, and which record port writes and fatal errors.
 #[derive(Default)]
 struct Devices {
+    input: u64,
+    writes: RefCell<Vec<(u16, Vec<u8>)>>,
     errors: RefCell<Vec<String>>,
 }
 
@@ -78,12 +114,12 @@ impl CpuIo for Devices {
         unreachable!("no MMIO")
     }
 
-    async fn read_io(&self, _vp: VpIndex, _port: u16, _data: &mut [u8]) {
-        unreachable!("no ports")
+    async fn read_io(&self, _vp: VpIndex, _port: u16, data: &mut [u8]) {
+        data.copy_from_slice(&self.input.to_le_bytes()[..data.len()]);
     }
 
-    async fn write_io(&self, _vp: VpIndex, _port: u16, _data: &[u8]) {
-        unreachable!("no ports")
+    async fn write_io(&self, _vp: VpIndex, port: u16, data: &[u8]) {
+        self.writes.borrow_mut().push((port, data.to_vec()));
     }
 
     fn fatal_error(&self, error: Box<dyn std::error::Error + Send + Sync>) -> VpHaltReason {
@@ -173,25 +209,29 @@ async fn request_yield_kicks_the_vps_thread(driver: DefaultDriver) {
 #[async_test]
 async fn fails_cleanly_at_other_exits(driver: DefaultDriver) {
     let unhandled = [
-        (MessageType::X64_IO_PORT_INTERCEPT, "port I/O"),
-        (MessageType::UNMAPPED_GPA, "memory"),
-        (MessageType::MSR_INTERCEPT, "MSR"),
-        (MessageType::HYPERCALL_INTERCEPT, "hypercall"),
+        // A string IN of a byte.
+        (
+            io(AccessType::READ, 0, 0x60, 0b1001, 0),
+            "string or REP port I/O",
+        ),
+        (zeros(MessageType::UNMAPPED_GPA), "memory"),
+        (zeros(MessageType::MSR_INTERCEPT), "MSR"),
+        (zeros(MessageType::HYPERCALL_INTERCEPT), "hypercall"),
     ]
-    .map(|(kind, exit)| (kind, format!("unhandled {exit} exit")));
+    .map(|(exit, kind)| (exit, format!("unhandled {kind} exit")));
     let others = [
         (
-            MessageType::INVALID_VP_REGISTER_VALUE,
+            zeros(MessageType::INVALID_VP_REGISTER_VALUE),
             "VP 0 has an invalid register value".to_owned(),
         ),
         (
-            MessageType(0x8000_0002),
+            zeros(MessageType(0x8000_0002)),
             "unknown exit message type 0x80000002".to_owned(),
         ),
     ];
-    for (kind, error) in unhandled.into_iter().chain(others) {
+    for (exit, error) in unhandled.into_iter().chain(others) {
         let (fake, id, _partition, mut binder) = one_vp(&driver).await;
-        fake.on_run(id, 0, move |run| *run.message = zeros(kind));
+        fake.on_run(id, 0, move |run| *run.message = exit);
         let dev = Devices::default();
         assert!(matches!(run(&mut binder, &dev).await, VpHaltReason::Cancel));
         assert_eq!(*dev.errors.borrow(), [error]);
@@ -243,4 +283,33 @@ fn fails_fast_when_a_kick_cant_be_sent() {
         Err(io::Error::from_raw_os_error(libc::EPERM))
     }
     running_elsewhere(send).request_yield();
+}
+
+// Test: Run a VP that writes a byte to a port, reads a word from another, and triple faults.
+// Expected: The devices get the byte, and the word replaces RAX's low 16 bits. Each instruction
+//       completes, so the next dispatch takes RIP past it.
+#[async_test]
+async fn completes_port_io(driver: DefaultDriver) {
+    let (fake, id, _partition, mut binder) = one_vp(&driver).await;
+    let rax = 0x1111_2222_3333_4441;
+    let out = io(AccessType::WRITE, 0x1000, 0x80, 1, rax);
+    fake.on_run(id, 0, move |run| *run.message = out);
+    let input = io(AccessType::READ, 0x1001, 0x60, 2, rax);
+    fake.on_run(id, 0, move |run| {
+        assert_eq!(run.registers.rip, 0x1001);
+        *run.message = input;
+    });
+    fake.on_run(id, 0, |run| {
+        assert_eq!(run.registers.rip, 0x1002);
+        assert_eq!(run.registers.gp[0], 0x1111_2222_3333_abcd);
+        *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
+    });
+    let dev = Devices {
+        input: 0xabcd,
+        ..Default::default()
+    };
+    let reason = run(&mut binder, &dev).await;
+    assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
+    assert_eq!(*dev.writes.borrow(), [(0x80, vec![0x41])]);
+    assert!(dev.errors.borrow().is_empty());
 }
