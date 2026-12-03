@@ -7,12 +7,20 @@ use crate::msr::MsrFault;
 use crate::tests::Pic;
 use crate::tests::build_with;
 use crate::tests::fake_hv;
+use crate::vp::HvProcessor;
 use hvdef::HvFeatures;
+use hvdef::Vtl;
+use libhv::hv_abi::register::PendingInterruption;
 use libhv_fake::FakeHv;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
 use virt::BindProcessor;
 use virt::HvConfig;
+use virt::VpIndex;
+use virt::synic::Synic;
 use virt::x86::MsrError;
 use vm_topology::processor::TopologyBuilder;
 
@@ -22,6 +30,10 @@ const VP_INDEX: u32 = 0x4000_0002;
 const TIME_REF_COUNT: u32 = 0x4000_0020;
 const TSC_FREQUENCY: u32 = 0x4000_0022;
 const APIC_FREQUENCY: u32 = 0x4000_0023;
+const SCONTROL: u32 = 0x4000_0080;
+const SIEFP: u32 = 0x4000_0082;
+const SIMP: u32 = 0x4000_0083;
+const SINT0: u32 = 0x4000_0090;
 const TSC_INVARIANT_CONTROL: u32 = 0x4000_0118;
 
 /// A one-VP partition, with the HV#1 interface if `hv1`, with its fake hv and its ID there.
@@ -55,9 +67,9 @@ fn leaf(fake: &FakeHv, id: u64, leaf: u32) -> Option<[u32; 4]> {
 // Test: Build a partition with the HV#1 interface, and one without.
 // Expected: The first's VP has the interface's leaves: Microsoft's vendor leaf, the Hv#1
 //       signature, and among the privileges, the hypercall MSRs, the VP index, the reference
-//       counter, the frequency MSRs, which the features say are there, and the invariant-TSC
-//       control, but not the synthetic interrupt controller. The second's VP has none of the
-//       interface's leaves.
+//       counter, the frequency MSRs, which the features say are there, the SynIC and its timers,
+//       and the invariant-TSC control, but not the reference TSC page. The second's VP has none of
+//       the interface's leaves.
 #[async_test]
 async fn offers_the_interface_with_hv1(driver: DefaultDriver) {
     let (fake, id, _partition, _binder) = one_vp(&driver, true).await;
@@ -76,11 +88,87 @@ async fn offers_the_interface_with_hv1(driver: DefaultDriver) {
     assert!(privileges.access_partition_reference_counter());
     assert!(privileges.access_frequency_msrs());
     assert!(features.frequency_regs_available());
+    assert!(privileges.access_synic_msrs());
+    assert!(privileges.access_synthetic_timer_msrs());
     assert!(privileges.access_tsc_invariant_controls());
-    assert!(!privileges.access_synic_msrs());
+    assert!(!privileges.access_partition_reference_tsc());
 
     let (fake, id, _partition, _binder) = one_vp(&driver, false).await;
     assert_eq!(leaf(&fake, id, 0x4000_0000), None);
+}
+
+/// Enables VP 0's APIC and interrupts, and its SynIC with the message page at page 20h and the
+/// event flags page at page 21h, and SINT `sint` with `vector`, as the guest does.
+fn enable_synic(processor: &mut HvProcessor<'_>, sint: u32, vector: u64) {
+    let dev = Pic::default();
+    processor.apic_write(&dev, 0xfee0_00f0, &0x1ff_u32.to_le_bytes());
+    processor.vp.run_page().registers.rflags = 0x202;
+    for (msr, value) in [
+        (SCONTROL, 1),
+        (SIMP, 0x20_001),
+        (SIEFP, 0x21_001),
+        (SINT0 + sint, vector),
+    ] {
+        processor.write_msr(&dev, msr, value).unwrap();
+    }
+}
+
+/// Scans VP 0, as the run loop does before a dispatch, and returns the interruption that the scan
+/// leaves for hv to inject.
+fn scan(processor: &mut HvProcessor<'_>) -> PendingInterruption {
+    let mut cx = Context::from_waker(Waker::noop());
+    let ready = processor.scan(&Pic::default(), &mut cx, true);
+    assert!(matches!(ready, Poll::Ready(Ok(()))));
+    processor.vp.run_page().control.injection
+}
+
+/// An external interrupt for hv to inject.
+fn interrupt(vector: u8) -> PendingInterruption {
+    PendingInterruption::new(PendingInterruption::EXTERNAL_INTERRUPT, vector)
+}
+
+// Test: Enable VP 0's SynIC, with SINT 2 on vector 40h, post a message of type 1234h to SINT 2,
+//       and scan the VP.
+// Expected: The scan moves the message to SINT 2's slot in the message page, and injects 40h.
+#[async_test]
+async fn posts_messages_to_the_message_page(driver: DefaultDriver) {
+    let (_fake, _id, partition, mut binder) = one_vp(&driver, true).await;
+    let mut processor = binder.bind().unwrap();
+    enable_synic(&mut processor, 2, 0x40);
+
+    Synic::post_message(
+        partition.inner.as_ref(),
+        Vtl::Vtl0,
+        VpIndex::BSP,
+        2,
+        0x1234,
+        &[1, 2, 3],
+    );
+    assert_eq!(scan(&mut processor), interrupt(0x40));
+    let mut slot = [0; 20];
+    let gm = &partition.inner.gm;
+    gm.read_at(0x20_000 + 2 * 256, &mut slot).unwrap();
+    assert_eq!(slot[..4], 0x1234_u32.to_le_bytes());
+    assert_eq!(slot[16..19], [1, 2, 3]);
+}
+
+// Test: Enable VP 0's SynIC, with SINT 3 on vector 41h, signal flag 5 of SINT 3 through an event
+//       port, and scan the VP.
+// Expected: The flag is set in the event flags page, and the scan injects 41h.
+#[async_test]
+async fn signals_events_to_the_event_flags_page(driver: DefaultDriver) {
+    let (_fake, _id, partition, mut binder) = one_vp(&driver, true).await;
+    let mut processor = binder.bind().unwrap();
+    enable_synic(&mut processor, 3, 0x41);
+
+    let inner = partition.inner.clone();
+    let port = inner.new_guest_event_port(Vtl::Vtl0, 0, 3, 5);
+    port.interrupt().deliver();
+    let mut flags = [0];
+    let gm = &partition.inner.gm;
+    gm.read_at(0x21_000 + 3 * 256, &mut flags).unwrap();
+    assert_eq!(flags, [1 << 5]);
+    assert_eq!(scan(&mut processor), interrupt(0x41));
 }
 
 // Test: With the HV#1 interface, set the guest OS ID and enable the hypercall page through their
