@@ -15,6 +15,7 @@ use crate::Error;
 use crate::HvPartition;
 use crate::HvPartitionInner;
 use crate::vp::HvProcessor;
+use hv1_emulator::hv::ProcessorVtlHv;
 use hvdef::Vtl;
 use libhv::hv_abi::register::InterruptState;
 use libhv::hv_abi::register::PendingInterruption;
@@ -59,7 +60,8 @@ const PIC_LINE_MASK: u8 = 0b111;
 /// The primary PIC's line from the secondary.
 const PIC_CASCADE_LINE: u8 = 2;
 
-/// A VP's APIC, and the VP's activity that goes with it.
+/// A VP's APIC, the VP's activity that goes with it, and the VP's HV#1 interface, if the
+/// partition has one.
 pub(crate) struct ApicState {
     apic: LocalApic,
     vp_info: X86VpInfo,
@@ -74,16 +76,19 @@ pub(crate) struct ApicState {
     /// The vector of a PIC interrupt that the scan dropped, which the run loop then ends in the
     /// PIC.
     dropped_pic_vector: Option<u8>,
+    /// The VP's HV#1 interface.
+    pub(crate) hv: Option<ProcessorVtlHv>,
 }
 
 impl ApicState {
     /// The APIC of VP `vp`, at reset: in x2APIC mode if the partition's capabilities enable it
-    /// at reset.
+    /// at reset. `hv` is the VP's HV#1 interface, if the partition has one.
     pub(crate) fn new(
         apics: &LocalApicSet,
         vp: &X86VpInfo,
         vmtime: VmTimeAccess,
         caps: &virt::PartitionCapabilities,
+        hv: Option<ProcessorVtlHv>,
     ) -> Result<Self, Error> {
         let mut apic = apics.add_apic(vp, false);
         if caps.x2apic_enabled {
@@ -99,6 +104,7 @@ impl ApicState {
             nmi_pending: false,
             extint_pending: false,
             dropped_pic_vector: None,
+            hv,
         })
     }
 

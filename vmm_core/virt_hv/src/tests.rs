@@ -12,6 +12,7 @@ use pal_async::DefaultDriver;
 use pal_async::async_test;
 use std::cell::Cell;
 use virt::CpuidLeaf;
+use virt::HvConfig;
 use virt::Hypervisor;
 use virt::PartitionConfig;
 use virt::ProtoPartition;
@@ -76,17 +77,29 @@ pub(crate) async fn build(
     topology: &ProcessorTopology,
     leaves: &[CpuidLeaf],
 ) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
-    let keeper = VmTimeKeeper::new(driver, VmTime::from_100ns(0));
-    let vmtime = keeper.builder().build(driver).await.unwrap();
-    build_on(&vmtime, fake, topology, leaves)
+    build_with(driver, fake, topology, leaves, None).await
 }
 
-/// Builds a partition as [`build`] does, on `vmtime`'s time.
+/// Builds a partition as [`build`] does, with the HV#1 interface if `hv_config` is set.
+pub(crate) async fn build_with(
+    driver: &DefaultDriver,
+    fake: &FakeHv,
+    topology: &ProcessorTopology,
+    leaves: &[CpuidLeaf],
+    hv_config: Option<HvConfig>,
+) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
+    let keeper = VmTimeKeeper::new(driver, VmTime::from_100ns(0));
+    let vmtime = keeper.builder().build(driver).await.unwrap();
+    build_on(&vmtime, fake, topology, leaves, hv_config)
+}
+
+/// Builds a partition as [`build_with`] does, on `vmtime`'s time.
 pub(crate) fn build_on(
     vmtime: &VmTimeSource,
     fake: &FakeHv,
     topology: &ProcessorTopology,
     leaves: &[CpuidLeaf],
+    hv_config: Option<HvConfig>,
 ) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
     let mut hv = Hv {
         hv: libhv::Hv::with_device(fake.clone()),
@@ -94,7 +107,7 @@ pub(crate) fn build_on(
     };
     let proto = hv.new_partition(ProtoPartitionConfig {
         processor_topology: topology,
-        hv_config: None,
+        hv_config,
         vmtime,
         isolation: ProtoPartitionIsolation::None,
         nested_virt: false,
