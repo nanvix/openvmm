@@ -576,12 +576,18 @@ default policies, as are source snapshots with an active host share. The
 ordinary capture restrictions on live network attachments still apply.
 
 Restore allocates no automatic shared RAM file and exports no memory.
-Only after a later capture request has quiesced the VM does OpenVMM read its
-worker's full mapping, including unchanged source pages and private writes,
-into a new owned RAM file. This scans all guest RAM and writes nonzero
-chunks, then syncs the export; the cost is on capture, not restore. The
-successor's `memory.bin` is independent of its ancestors, which may be
-deleted without breaking it.
+Only after a later capture request has quiesced the VM does OpenVMM
+materialize its private RAM into a new owned file. On Linux, the worker
+clones the source file when the filesystem supports it, or copies its
+allocated extents, then overlays private pages identified without reading
+unchanged guest pages. Beyond a per-page metadata scan, its RAM I/O cost is
+proportional to private pages with a filesystem clone, or allocated source
+data plus private pages otherwise.
+If that optimization is unavailable, the portable fallback reads all RAM
+in bounded chunks and writes nonzero 4-KiB pages. Both paths sync before
+publication; their cost is on capture, not restore. The successor's
+`memory.bin` is self-contained and has a different inode from its ancestors,
+which may be deleted without breaking it.
 
 The restore acknowledgement only releases its boundary and host-input gate;
 it never publishes the destination. A subsequent guest request establishes

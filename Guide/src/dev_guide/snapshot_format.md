@@ -91,7 +91,11 @@ A recapture of restored microVM RAM first materializes the worker's private
 copy-on-write mapping into a new owned file, after quiesce. Its publication
 uses the same exact-handle path. The successor contains full RAM, not a
 delta, and shares no RAM inode or lifetime dependency with its source.
-This export adds no work to restore.
+No RAM export or base copying occurs during restore.
+The worker-local optimization clones or sparsely copies the immutable base
+and overlays private pages; its portable fallback scans RAM in bounded
+chunks. These are capture implementations of the same complete artifact,
+not different formats.
 
 User-supplied RAM always uses the independent-copy path, never a hard link.
 Clone support is used when available, with allocated-range or zero-scan copying
