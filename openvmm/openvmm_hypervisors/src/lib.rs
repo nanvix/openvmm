@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod hv;
 pub mod hvf;
 pub mod kvm;
 pub mod mshv;
@@ -18,6 +19,10 @@ pub mod whp;
 
 // Register probes for auto-detection (checked in this order).
 hypervisor_resources::register_hypervisor_probes! {
+    // hv's root partition has /dev/hv, and neither /dev/mshv nor /dev/kvm.
+    #[cfg(all(target_os = "linux", feature = "virt_hv", guest_arch = "x86_64", guest_is_native))]
+    hv::HvProbe,
+
     #[cfg(all(target_os = "linux", feature = "virt_mshv", guest_is_native))]
     mshv::MshvProbe,
 
