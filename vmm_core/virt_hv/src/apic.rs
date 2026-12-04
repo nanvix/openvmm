@@ -29,6 +29,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
+use std::time::Duration;
 use virt::VpHaltReason;
 use virt::VpIndex;
 use virt::io::CpuIo;
@@ -176,8 +177,14 @@ impl HvPartitionInner {
         (self.apics).request_interrupt(request.address, request.data, |vp| self.wake(vp));
     }
 
+    /// Requests a SINT's interrupt, `vector`, of VP `vp`'s APIC, and wakes the VP.
+    pub(crate) fn synic_interrupt(&self, vp: VpIndex, vector: u32, auto_eoi: bool) {
+        let vector = vector as u8;
+        (self.apics).synic_interrupt(vp, vector, auto_eoi, |vp| self.wake(vp));
+    }
+
     /// Has VP `vp` scan its APIC before its next dispatch.
-    fn wake(&self, vp: VpIndex) {
+    pub(crate) fn wake(&self, vp: VpIndex) {
         if let Some(vp) = self.vps.get(vp.index() as usize) {
             vp.wake();
         }
@@ -239,6 +246,8 @@ impl HvProcessor<'_> {
         let mut scan_irr = scan_requested;
         let mut rescanned = false;
         loop {
+            // A SINT's interrupt goes to the APIC, which this scan then takes.
+            scan_irr |= self.scan_hv1();
             let state = &mut *self.apic;
             let work = state.apic.scan(&mut state.vmtime, scan_irr);
             scan_irr = false;
@@ -434,6 +443,45 @@ impl HvProcessor<'_> {
         registers.dirty |= RegisterPage::DIRTY_SEGMENTS | RegisterPage::DIRTY_INSTRUCTION_POINTER;
         self.apic.startup_suspend = false;
         self.apic.halted = false;
+    }
+
+    /// Runs the VP's HV#1 interface, if the partition has one: posts the messages that wait for
+    /// their SINT's message slot, and fires the synthetic timers that are due, with the VP's timer
+    /// armed for the next. Returns whether a SINT's interrupt went to the APIC.
+    fn scan_hv1(&mut self) -> bool {
+        let vp = self.vp_index();
+        let partition = self.partition;
+        let state = &mut *self.apic;
+        let (Some(hv), Some(queues)) = (&mut state.hv, partition.hv1_queues(vp)) else {
+            return false;
+        };
+        let mut requested = false;
+        let mut interrupt = |vector: u32, auto_eoi: bool| {
+            requested = true;
+            partition.synic_interrupt(vp, vector, auto_eoi);
+        };
+        let mut deliverable = queues.pending_sints();
+        loop {
+            if deliverable != 0 {
+                let waiting = queues.post_pending_messages(deliverable, |sint, message| {
+                    hv.synic.post_message(sint, message, &mut interrupt)
+                });
+                // The interface reports a waiting SINT once its slot is free.
+                hv.synic.request_sint_readiness(waiting);
+            }
+            let now = hv.ref_time_now();
+            let (ready, next) = hv.synic.scan(now, &mut interrupt);
+            if let Some(next) = next {
+                // The reference time counts 100 ns units.
+                let wait = Duration::from_nanos(next.saturating_sub(now).saturating_mul(100));
+                let timeout = state.vmtime.now().wrapping_add(wait);
+                state.vmtime.set_timeout_if_before(timeout);
+            }
+            if ready == 0 {
+                return requested;
+            }
+            deliverable = ready;
+        }
     }
 
     /// The APIC page's base, while the APIC is enabled in xAPIC mode: the instruction emulator
