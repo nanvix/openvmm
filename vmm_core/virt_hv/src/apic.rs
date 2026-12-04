@@ -114,7 +114,8 @@ struct DroppedPicInterrupt {
 /// keep, unlike a lock guard, which must stay on its thread.
 #[derive(Default)]
 pub(crate) struct Pics {
-    held: Mutex<bool>,
+    /// The VP that holds the PICs, if one does.
+    holder: Mutex<Option<VpIndex>>,
     released: Condvar,
 }
 
@@ -122,20 +123,23 @@ pub(crate) struct Pics {
 pub(crate) struct PicsHeld(Arc<Pics>);
 
 impl Pics {
-    /// Holds the PICs, once no other VP holds them.
-    pub(crate) fn hold(self: &Arc<Self>) -> PicsHeld {
-        let mut held = self.held.lock();
-        while *held {
-            self.released.wait(&mut held);
+    /// Holds the PICs for VP `vp`, once no other VP holds them. A VP that holds them already would
+    /// wait for itself forever, which wedges it, so it panics instead: a VMM bug, such as an access
+    /// to the PICs through [`PicPorts`] while the VP's dropped interrupt holds them.
+    pub(crate) fn hold(self: &Arc<Self>, vp: VpIndex) -> PicsHeld {
+        let mut holder = self.holder.lock();
+        while let Some(holder_vp) = *holder {
+            assert_ne!(holder_vp, vp, "a VP held the PICs twice");
+            self.released.wait(&mut holder);
         }
-        *held = true;
+        *holder = Some(vp);
         PicsHeld(self.clone())
     }
 }
 
 impl Drop for PicsHeld {
     fn drop(&mut self) {
-        *self.0.held.lock() = false;
+        *self.0.holder.lock() = None;
         self.0.released.notify_one();
     }
 }
@@ -247,6 +251,7 @@ impl HvProcessor<'_> {
         }
         // `LocalApic::scan`'s `scan_irr`: the first round takes the interrupts that devices and
         // other VPs requested, which the wake reported; later ones wake the VP for another scan.
+        let vp_index = self.vp_index();
         let mut scan_irr = scan_requested;
         let mut rescanned = false;
         loop {
@@ -315,7 +320,7 @@ impl HvProcessor<'_> {
                     // for its next interrupt, as `virt_whp` expects too.
                     if free && can_interrupt && interrupts_on {
                         state.extint_pending = false;
-                        let pics = self.partition.pics.hold();
+                        let pics = self.partition.pics.hold(vp_index);
                         match dev.acknowledge_pic_interrupt() {
                             // hv injects external interrupts from vector 16 on, so the interrupt
                             // of a PIC whose guest put its vectors below, as a real-mode BIOS
@@ -409,8 +414,8 @@ impl HvProcessor<'_> {
     ///
     /// The dropped interrupt holds the PICs, from its acknowledge until it's ended here, so this
     /// takes the run loop's [`PicPorts`] and writes the PICs' ports through `ports.dev`, the
-    /// devices themselves. Through `ports`, each write would wait for the PICs that this VP holds,
-    /// and the VP would wedge.
+    /// devices themselves. Through `ports`, each write would hold the PICs again for this VP,
+    /// which [`Pics::hold`] refuses with a panic.
     pub(crate) async fn end_dropped_pic_interrupt<D: CpuIo>(
         &mut self,
         ports: &PicPorts<'_, D>,
@@ -700,12 +705,13 @@ pub(crate) struct PicPorts<'a, D> {
 }
 
 impl<D> PicPorts<'_, D> {
-    /// Holds the PICs if an access of `len` bytes at `port` reaches one of their ports.
-    fn hold(&self, port: u16, len: usize) -> Option<PicsHeld> {
+    /// Holds the PICs for VP `vp` if an access of `len` bytes at `port` reaches one of their
+    /// ports.
+    fn hold(&self, vp: VpIndex, port: u16, len: usize) -> Option<PicsHeld> {
         let reaches = PIC_PORTS
             .iter()
             .any(|&pic| pic >= port && usize::from(pic - port) < len);
-        reaches.then(|| self.pics.hold())
+        reaches.then(|| self.pics.hold(vp))
     }
 }
 
@@ -733,12 +739,12 @@ impl<D: CpuIo> CpuIo for PicPorts<'_, D> {
     }
 
     async fn read_io(&self, vp: VpIndex, port: u16, data: &mut [u8]) {
-        let _pics = self.hold(port, data.len());
+        let _pics = self.hold(vp, port, data.len());
         self.dev.read_io(vp, port, data).await;
     }
 
     async fn write_io(&self, vp: VpIndex, port: u16, data: &[u8]) {
-        let _pics = self.hold(port, data.len());
+        let _pics = self.hold(vp, port, data.len());
         self.dev.write_io(vp, port, data).await;
     }
 
