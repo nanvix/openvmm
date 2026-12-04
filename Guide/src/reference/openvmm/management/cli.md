@@ -682,6 +682,17 @@ describes the source definitions.
   needs a new nonzero generation unequal to A's, while
   `--restore-generation-id` still names A's. See the
   [recapture inheritance rules](../../../user_guide/openvmm/snapshots.md#recapturing-a-restored-microvm).
+* `--snapshot-memory-restore-mode <MODE>`: Map incoming RAM `copy-on-write`
+  (the default, including instances) or `direct-claimed`. Requires
+  `--restore-snapshot`, not a successor destination. Direct RAM requires an
+  instance-checkpoint/resume microVM on Linux/KVM, fixed captured resources
+  and no host shares, activation, policy replacement or absent scratch.
+  RAM and scratch must be owned, exact-length regular files with one link
+  and no cooperating lock holder. A durable single-use claim precedes shared
+  mapping and device instantiation. Direct recapture flushes and exact-links
+  RAM without an exporter or copy fallback; retire the spent predecessor
+  after producer exit before the next instance restore. See
+  [In-place instance RAM](../../../user_guide/openvmm/snapshots.md#in-place-instance-ram).
 * `--snapshot-scratch-restore-mode <MODE>`: Record `private-copy`,
   `copy-on-write`, or `direct-claimed` for paired scratch. Private copy is the
   default and may fall back to sparse copying. Copy-on-write is available only
@@ -697,7 +708,7 @@ optionally the manifest-declared `scratch.img`. Restore rejects unknown files,
 symlinks, malformed or oversized data, length mismatches, a missing or
 different storage generation, the `sha256` block identity of earlier releases,
 and incompatible machine contracts before starting a vCPU.
-`memory.bin` uses a private writable copy-on-write mapping. Paired scratch uses
+`memory.bin` defaults to a private writable copy-on-write mapping. Paired scratch uses
 the materialization policy recorded at capture; clone-policy snapshots never
 attach the source artifact writable, while direct attachment requires an
 atomic single-use resume claim.

@@ -163,6 +163,16 @@ pub enum SnapshotMemoryExportCli {
     Verify,
 }
 
+/// Mapping policy for an incoming RAM artifact; independent of successor policy.
+#[derive(Debug, Copy, Clone, Default, ValueEnum, PartialEq, Eq)]
+pub enum SnapshotMemoryRestoreModeCli {
+    /// Keep writes private to this VM.
+    #[default]
+    CopyOnWrite,
+    /// Consume an instance checkpoint and map its exact RAM shared/writable.
+    DirectClaimed,
+}
+
 /// Restore-time materialization policy for paired scratch.
 #[derive(Debug, Copy, Clone, Default, ValueEnum, PartialEq, Eq)]
 pub enum SnapshotScratchRestoreModeCli {
@@ -392,6 +402,16 @@ pub struct MicrovmCli {
         requires_all = ["snapshot_destination", "restore_snapshot"]
     )]
     pub x_snapshot_memory_export: Option<SnapshotMemoryExportCli>,
+
+    /// Map incoming RAM privately (default), or consume an instance-checkpoint
+    /// and map its RAM shared/writable. Direct mode initially requires Linux/KVM,
+    /// fixed captured resources, no host shares, and exclusive owned RAM/scratch.
+    #[clap(long, value_enum, value_name = "MODE", requires = "restore_snapshot")]
+    pub snapshot_memory_restore_mode: Option<SnapshotMemoryRestoreModeCli>,
+
+    /// pause after the durable instance claim, before RAM mapping (testing only)
+    #[clap(long, value_name = "PATH", hide = true, requires = "restore_snapshot")]
+    pub x_snapshot_restore_pause_after_claim: Option<PathBuf>,
 
     /// Reserve this immutable total RAM capacity in a captured microVM snapshot.
     /// Cold captures only: a recapturable restore inherits its saved capacity.
@@ -864,12 +884,47 @@ impl Options {
     /// inheritance and before any private scratch or single-use claim.
     /// Host shares are outside the recapture prototype's scope.
     pub(crate) fn validate_microvm_recapture_options(&self) -> anyhow::Result<()> {
-        if self.restore_snapshot.is_none() || self.microvm.snapshot_destination.is_none() {
+        let direct = self.microvm.snapshot_memory_restore_mode
+            == Some(SnapshotMemoryRestoreModeCli::DirectClaimed);
+        anyhow::ensure!(
+            self.restore_snapshot.is_some() || self.microvm.snapshot_memory_restore_mode.is_none(),
+            "--snapshot-memory-restore-mode requires --restore-snapshot"
+        );
+        anyhow::ensure!(
+            self.microvm.x_snapshot_restore_pause_after_claim.is_none() || direct,
+            "--x-snapshot-restore-pause-after-claim requires direct-claimed RAM"
+        );
+        if direct {
+            anyhow::ensure!(
+                cfg!(target_os = "linux"),
+                "direct-claimed RAM is unsupported on this platform"
+            );
+            anyhow::ensure!(
+                self.hypervisor
+                    .as_deref()
+                    .is_none_or(|backend| backend == "kvm"),
+                "direct-claimed RAM requires the kvm backend"
+            );
+            anyhow::ensure!(
+                self.microvm
+                    .x_snapshot_memory_export
+                    .is_none_or(|mode| mode == SnapshotMemoryExportCli::Auto),
+                "direct-claimed RAM does not support a memory exporter"
+            );
+        }
+        if self.restore_snapshot.is_none()
+            || (self.microvm.snapshot_destination.is_none() && !direct)
+        {
             return Ok(());
         }
+        let kind = if direct {
+            "direct-claimed"
+        } else {
+            "recapturable"
+        };
         anyhow::ensure!(
             self.machine == MachineProfileCli::Microvm,
-            "recapturable restore requires --machine microvm"
+            "{kind} restore requires --machine microvm"
         );
         anyhow::ensure!(
             self.microvm.microvm_mount.is_none()
@@ -879,7 +934,7 @@ impl Options {
                 && self.microvm.microvm_mount_allow.is_empty()
                 && self.microvm.microvm_mount_write.is_empty()
                 && self.microvm.microvm_mount_owner.is_none(),
-            "recapturable microVM restore does not support host shares"
+            "{kind} microVM restore does not support host shares"
         );
         for (present, option) in [
             (self.microvm.restore_memory.is_some(), "--restore-memory"),
@@ -901,10 +956,7 @@ impl Options {
             ),
             (self.microvm.memory_capacity.is_some(), "--memory-capacity"),
         ] {
-            anyhow::ensure!(
-                !present,
-                "recapturable microVM restore does not support {option}"
-            );
+            anyhow::ensure!(!present, "{kind} microVM restore does not support {option}");
         }
         Ok(())
     }
@@ -939,6 +991,8 @@ impl Options {
                     && self.microvm.microvm_report.is_none()
                     && self.microvm.x_snapshot_publish_pause.is_none()
                     && self.microvm.x_snapshot_memory_export.is_none()
+                    && self.microvm.snapshot_memory_restore_mode.is_none()
+                    && self.microvm.x_snapshot_restore_pause_after_claim.is_none()
                     && self.microvm.restore_processors.is_none()
                     && self.microvm.restore_memory.is_none()
                     && !self.microvm.restore_absent_scratch
@@ -1617,6 +1671,9 @@ impl Options {
         )
     }
 }
+
+#[cfg(test)]
+mod claimed_tests;
 
 #[cfg(test)]
 mod tests {

@@ -9,14 +9,16 @@
 //! configuration from that generation's manifest. Just before the VM worker
 //! launches, the opened generation is validated against the VM configuration,
 //! claimed if it is a single-use resume snapshot, and its RAM is mapped
-//! copy-on-write ([`SnapshotRestore::prepare`]). Its open artifact handles then
+//! copy-on-write by default, or shared for an explicitly claimed instance
+//! ([`SnapshotRestore::prepare`]). Its open artifact handles then
 //! move to the worker, which keeps the generation pinned until VM teardown.
 //! The `--restore-ready-path` endpoint is connected next
 //! ([`restore_ready_sink`]); the worker writes the restore readiness event to
 //! it when the restored VM first starts.
 //!
 //! With `OPENVMM_STARTUP_PROFILE` set, these steps record the `restore` phases
-//! `artifact_open`, `artifact_prepare`, and `cow_section_create`, and the
+//! `artifact_open`, `artifact_prepare`, and `cow_section_create` (or
+//! `direct_claimed_section_create`), and the
 //! launch records the `startup` milestone `worker_launch`
 //! ([`worker_launched`]).
 
@@ -96,7 +98,7 @@ impl SnapshotRestore {
     /// Validates the opened snapshot generation against the VM configuration
     /// and prepares it for the VM worker.
     ///
-    /// Returns the worker's copy-on-write guest RAM and saved state, and
+    /// Returns the worker's selected RAM backing and saved state, and
     /// records the worker's other restore inputs for [`Self::into_worker`].
     pub(crate) fn prepare(
         &mut self,
@@ -112,7 +114,8 @@ impl SnapshotRestore {
             microvm,
             expected_hypervisor,
         )?;
-        self.worker.shared_memory_copy_on_write = true;
+        self.worker.shared_memory_copy_on_write = prepared.copy_on_write;
+        microvm.retain_claimed_snapshot(prepared.claimed);
         self.worker.guards = Some(prepared.guards);
         if let Some(time) = prepared.restore_time {
             let restore_record = microvm

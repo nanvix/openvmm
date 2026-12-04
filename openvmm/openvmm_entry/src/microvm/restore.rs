@@ -275,6 +275,24 @@ pub(crate) fn prepare_restore(
         && let Some(snapshot) = restore_snapshot
     {
         let manifest = snapshot.manifest();
+        if opt.microvm.snapshot_memory_restore_mode
+            == Some(cli_args::microvm::SnapshotMemoryRestoreModeCli::DirectClaimed)
+        {
+            anyhow::ensure!(
+                manifest.snapshot_tier
+                    == openvmm_helpers::snapshot::format::SNAPSHOT_TIER_INSTANCE_CHECKPOINT
+                    && manifest.restore_policy
+                        == openvmm_helpers::snapshot::format::SNAPSHOT_RESTORE_POLICY_RESUME,
+                "direct-claimed RAM requires an instance-checkpoint resume snapshot"
+            );
+            anyhow::ensure!(
+                manifest
+                    .machine_contract
+                    .as_ref()
+                    .is_some_and(|contract| contract.microvm_filesystem.is_none()),
+                "direct-claimed RAM does not support host shares"
+            );
+        }
         let snapshot_dir = opt
             .restore_snapshot
             .as_deref()

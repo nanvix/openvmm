@@ -85,19 +85,25 @@ impl ClaimedSnapshot {
 
     /// Duplicates only RAM authorized by a successful durable claim.
     pub fn duplicate_memory_file_for_mapping(&self) -> anyhow::Result<std::fs::File> {
-        self.validate_memory_links(1)?;
-        if self.mode == SnapshotMemoryRestoreMode::CopyOnWrite {
-            self.snapshot
-                .validate_memory_generation(self.snapshot.manifest.memory_size_bytes)?;
-        }
+        self.validate_memory_for_mapping()?;
         self.snapshot
             .memory_file
             .try_clone()
             .context("failed to duplicate claimed RAM")
     }
 
+    fn validate_memory_for_mapping(&self) -> anyhow::Result<()> {
+        self.validate_memory_links(1)?;
+        if self.mode == SnapshotMemoryRestoreMode::CopyOnWrite {
+            self.snapshot
+                .validate_memory_generation(self.snapshot.manifest.memory_size_bytes)?;
+        }
+        Ok(())
+    }
+
     /// Duplicates the retained generation and lock descriptions for the worker.
     pub fn duplicate_guards(&self) -> anyhow::Result<openvmm_defs::worker::SnapshotRestoreGuards> {
+        self.validate_memory_for_mapping()?;
         Ok(openvmm_defs::worker::SnapshotRestoreGuards {
             directory: self.snapshot.directory.file.try_clone()?,
             manifest: self.snapshot.manifest_file.try_clone()?,

@@ -32,6 +32,7 @@ use crate::cli_args::microvm::MicrovmNetworkActionCli;
 use crate::cli_args::microvm::MicrovmNetworkProfileCli;
 use crate::cli_args::microvm::MicrovmSandboxBlockCli;
 use crate::cli_args::microvm::SnapshotGenerationIdCli;
+use crate::cli_args::microvm::SnapshotMemoryRestoreModeCli;
 use crate::cli_args::microvm::SnapshotScratchRestoreModeCli;
 use crate::cli_args::microvm::SnapshotTierCli;
 use crate::microvm::MicrovmConfigBuilder;
@@ -147,6 +148,7 @@ impl MicrovmRequest {
             restore_absent_scratch,
             restore_network_policy,
             restore_activation_record_path,
+            snapshot_memory_restore_mode,
         } = microvm_snapshot.unwrap_or_default();
         let snapshot_destination = absolute_path(destination_path)?;
         let restore_snapshot = absolute_path(restore_path)?;
@@ -159,6 +161,10 @@ impl MicrovmRequest {
             (!restore_generation_id.is_empty(), "restore_generation_id"),
             (restore_absent_scratch, "restore_absent_scratch"),
             (restore_network_policy, "restore_network_policy"),
+            (
+                snapshot_memory_restore_mode != 0,
+                "snapshot_memory_restore_mode",
+            ),
             (
                 !restore_activation_record_path.is_empty(),
                 "restore_activation_record_path",
@@ -365,6 +371,8 @@ impl MicrovmRequest {
         opt.microvm.restore_absent_scratch = restore_absent_scratch;
         opt.microvm.restore_network_policy = restore_network_policy;
         opt.microvm.restore_activation_record = absolute_path(restore_activation_record_path)?;
+        opt.microvm.snapshot_memory_restore_mode =
+            memory_restore_mode_option(snapshot_memory_restore_mode)?;
         opt.microvm.cpu_profile = (!cpu_profile.is_empty()).then_some(cpu_profile);
 
         Ok(Self {
@@ -707,6 +715,20 @@ fn scratch_restore_mode_option(mode: i32) -> anyhow::Result<Option<SnapshotScrat
             ScratchRestoreMode::PrivateCopy => Some(SnapshotScratchRestoreModeCli::PrivateCopy),
             ScratchRestoreMode::CopyOnWrite => Some(SnapshotScratchRestoreModeCli::CopyOnWrite),
             ScratchRestoreMode::DirectClaimed => Some(SnapshotScratchRestoreModeCli::DirectClaimed),
+        },
+    )
+}
+
+fn memory_restore_mode_option(mode: i32) -> anyhow::Result<Option<SnapshotMemoryRestoreModeCli>> {
+    use vmservice::microvm_snapshot_config::MemoryRestoreMode;
+
+    Ok(
+        match MemoryRestoreMode::from_i32(mode)
+            .with_context(|| format!("unknown microVM memory restore mode {mode}"))?
+        {
+            MemoryRestoreMode::Unspecified => None,
+            MemoryRestoreMode::CopyOnWrite => Some(SnapshotMemoryRestoreModeCli::CopyOnWrite),
+            MemoryRestoreMode::DirectClaimed => Some(SnapshotMemoryRestoreModeCli::DirectClaimed),
         },
     )
 }
@@ -1171,6 +1193,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ttrpc_incoming_ram_mode_defaults_and_wire_field_are_explicit() {
+        use vmservice::microvm_snapshot_config::MemoryRestoreMode;
+        assert_wire!(
+            vmservice::MicrovmSnapshotConfig {
+                snapshot_memory_restore_mode: MemoryRestoreMode::DirectClaimed as i32,
+                ..Default::default()
+            },
+            b"\x80\x01\x02",
+        );
+        assert_eq!(memory_restore_mode_option(0).unwrap(), None);
+        assert_eq!(
+            memory_restore_mode_option(1).unwrap(),
+            Some(SnapshotMemoryRestoreModeCli::CopyOnWrite)
+        );
+        assert_eq!(
+            memory_restore_mode_option(2).unwrap(),
+            Some(SnapshotMemoryRestoreModeCli::DirectClaimed)
+        );
+        assert!(memory_restore_mode_option(3).is_err());
+        let mut request = vmservice::CreateVmRequest {
+            microvm_snapshot: Some(vmservice::MicrovmSnapshotConfig {
+                snapshot_memory_restore_mode: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            command_line_view(request.clone())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("requires restore_path")
+        );
+        request.microvm_snapshot.as_mut().unwrap().restore_path = std::env::temp_dir()
+            .join("A")
+            .to_string_lossy()
+            .into_owned();
+        let opt = command_line_view(request).unwrap();
+        assert_eq!(
+            opt.microvm.snapshot_memory_restore_mode,
+            Some(SnapshotMemoryRestoreModeCli::DirectClaimed)
+        );
+        assert!(opt.microvm.snapshot_destination.is_none());
+    }
+
     /// Returns the command-line view of `request`.
     fn command_line_view(request: vmservice::CreateVmRequest) -> anyhow::Result<Options> {
         Ok(MicrovmRequest::new(request)?.opt)
@@ -1207,6 +1275,10 @@ mod tests {
         assert_eq!(rpc.restore_network_policy, cli.restore_network_policy);
         assert_eq!(rpc.restore_activation_record, cli.restore_activation_record);
         assert_eq!(rpc.restore_generation_id, cli.restore_generation_id);
+        assert_eq!(
+            rpc.snapshot_memory_restore_mode,
+            cli.snapshot_memory_restore_mode
+        );
         assert_eq!(rpc.restore_gate_timeout_ms, cli.restore_gate_timeout_ms);
         assert_eq!(rpc.snapshot_destination, cli.snapshot_destination);
         assert_eq!(rpc.memory_capacity, cli.memory_capacity);

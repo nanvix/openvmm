@@ -2,11 +2,15 @@
 // Licensed under the MIT License.
 
 //! Validation of an opened snapshot generation against the VM configuration,
-//! and preparation of the copy-on-write guest RAM and saved state it restores.
+//! and preparation of the private or claimed shared RAM and saved state it restores.
 
 use crate::Options;
+use crate::cli_args::microvm::SnapshotMemoryRestoreModeCli;
 use crate::microvm;
 use anyhow::Context;
+use openvmm_helpers::snapshot::restore::ClaimedSnapshot;
+use openvmm_helpers::snapshot::restore::SnapshotMemoryRestoreMode;
+use std::path::Path;
 
 /// An opened snapshot generation, validated against the VM configuration and
 /// prepared for the VM worker.
@@ -16,6 +20,14 @@ pub(crate) struct PreparedSnapshotRestore {
     pub(crate) saved_state: mesh::payload::message::ProtobufMessage,
     /// The time ABI restore of a microVM.
     pub(crate) restore_time: Option<microvm::TimeAbiRestore>,
+    pub(crate) copy_on_write: bool,
+    pub(crate) claimed: Option<ClaimedSnapshot>,
+}
+
+pub(crate) struct MemoryRestoreOptions<'a> {
+    pub(crate) mode: SnapshotMemoryRestoreMode,
+    pub(crate) destination: Option<&'a Path>,
+    pub(crate) pause_after_claim: Option<&'a Path>,
 }
 
 /// Validate an opened snapshot generation against the current VM config.
@@ -26,6 +38,17 @@ pub(super) fn prepare_snapshot_restore(
     microvm: &microvm::MicrovmLaunch,
     expected_hypervisor: &str,
 ) -> anyhow::Result<PreparedSnapshotRestore> {
+    opt.validate_microvm_recapture_options()?;
+    let mode = match opt.microvm.snapshot_memory_restore_mode.unwrap_or_default() {
+        SnapshotMemoryRestoreModeCli::CopyOnWrite => SnapshotMemoryRestoreMode::CopyOnWrite,
+        SnapshotMemoryRestoreModeCli::DirectClaimed => {
+            anyhow::ensure!(
+                cfg!(target_os = "linux") && expected_hypervisor == "kvm",
+                "direct-claimed RAM requires Linux/KVM"
+            );
+            SnapshotMemoryRestoreMode::DirectClaimed
+        }
+    };
     let base_memory_size = snapshot.manifest().memory_size_bytes;
     let expected_microvm_contract =
         microvm.expected_restore_contract(opt, snapshot.manifest(), expected_hypervisor)?;
@@ -40,6 +63,11 @@ pub(super) fn prepare_snapshot_restore(
         opt.memory_size(),
         opt.processors,
         expected_microvm_contract.map(|contract| (contract, time_abi)),
+        MemoryRestoreOptions {
+            mode,
+            destination: opt.microvm.snapshot_destination.as_deref(),
+            pause_after_claim: opt.microvm.x_snapshot_restore_pause_after_claim.as_deref(),
+        },
     )
 }
 
@@ -55,6 +83,7 @@ pub(crate) fn prepare_snapshot_restore_for_config(
         microvm::ExpectedRestoreContract<'_>,
         microvm::TimeAbiRestoreOptions<'_>,
     )>,
+    memory: MemoryRestoreOptions<'_>,
 ) -> anyhow::Result<PreparedSnapshotRestore> {
     let artifact_prepare = openvmm_defs::profile::ProfileSpan::start();
     let manifest = snapshot.manifest();
@@ -96,7 +125,24 @@ pub(crate) fn prepare_snapshot_restore_for_config(
         );
     }
 
-    snapshot.claim_for_restore()?;
+    let (memory_file, snapshot, claimed) = if manifest.restore_policy
+        == openvmm_helpers::snapshot::format::SNAPSHOT_RESTORE_POLICY_RESUME
+    {
+        let claimed = snapshot.claim_instance(memory.mode, memory.destination)?;
+        if let Some(marker) = memory.pause_after_claim {
+            pause_after_claim(marker, std::time::Duration::from_secs(60))?;
+        }
+        let file = claimed.duplicate_memory_file_for_mapping()?;
+        (file, None, Some(claimed))
+    } else {
+        anyhow::ensure!(
+            memory.mode == SnapshotMemoryRestoreMode::CopyOnWrite,
+            "direct-claimed RAM requires an instance-checkpoint resume snapshot"
+        );
+        snapshot.claim_for_restore()?;
+        let file = snapshot.duplicate_memory_file_for_mapping(expected_memory_size)?;
+        (file, Some(snapshot), None)
+    };
 
     artifact_prepare.complete(
         "restore",
@@ -107,28 +153,60 @@ pub(crate) fn prepare_snapshot_restore_for_config(
         },
     );
 
-    // Create the private mapping from a duplicate of the exact opened handle.
-    // The original file and directory handles move to the worker and keep this
-    // generation pinned until VM teardown.
     let cow_section_create = openvmm_defs::profile::ProfileSpan::start();
-    let memory_file = snapshot.duplicate_memory_file_for_mapping(expected_memory_size)?;
-    let shared_memory =
-        openvmm_helpers::shared_memory::file_to_copy_on_write_memory_fd(memory_file)?;
+    let copy_on_write = memory.mode == SnapshotMemoryRestoreMode::CopyOnWrite;
+    let shared_memory = if copy_on_write {
+        openvmm_helpers::shared_memory::file_to_copy_on_write_memory_fd(memory_file)?
+    } else {
+        openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file)?
+    };
     cow_section_create.complete(
         "restore",
-        "cow_section_create",
+        if copy_on_write {
+            "cow_section_create"
+        } else {
+            "direct_claimed_section_create"
+        },
         openvmm_defs::profile::ProfileCounters {
             logical_bytes: Some(expected_memory_size),
             ..Default::default()
         },
     );
-    snapshot.validate_memory_generation(expected_memory_size)?;
-    let (_, _, guards) = snapshot.into_parts();
+    let guards = if let Some(claimed) = &claimed {
+        claimed.duplicate_guards()?
+    } else {
+        let snapshot = snapshot.context("copy-on-write restore lost its opened generation")?;
+        snapshot.validate_memory_generation(expected_memory_size)?;
+        let (_, _, guards) = snapshot.into_parts();
+        guards
+    };
 
     Ok(PreparedSnapshotRestore {
         shared_memory,
         guards,
         saved_state: state_msg,
         restore_time,
+        copy_on_write,
+        claimed,
     })
 }
+
+fn pause_after_claim(marker: &Path, timeout: std::time::Duration) -> anyhow::Result<()> {
+    std::fs::File::create_new(marker)
+        .context("failed to create restore-after-claim pause marker")?;
+    let start = std::time::Instant::now();
+    while marker
+        .try_exists()
+        .context("failed to inspect restore-after-claim pause marker")?
+    {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

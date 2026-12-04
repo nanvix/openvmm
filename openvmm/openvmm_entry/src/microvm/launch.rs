@@ -34,13 +34,16 @@ pub(crate) enum CaptureMemory {
         automatic_file: Option<tempfile::NamedTempFile>,
     },
     RestoredWorkerMapping(super::RecapturePlan),
+    RestoredClaimedShared(super::RecapturePlan),
 }
 
 impl CaptureMemory {
     pub(crate) fn source_directory(&self) -> Option<&Path> {
         match self {
             Self::ColdSharedFile { .. } => None,
-            Self::RestoredWorkerMapping(plan) => Some(&plan.source_directory),
+            Self::RestoredWorkerMapping(plan) | Self::RestoredClaimedShared(plan) => {
+                Some(&plan.source_directory)
+            }
         }
     }
 
@@ -67,7 +70,7 @@ impl CaptureMemory {
                     );
                 }
             }
-            Self::RestoredWorkerMapping(_) => {}
+            Self::RestoredWorkerMapping(_) | Self::RestoredClaimedShared(_) => {}
         }
         Ok(())
     }
@@ -88,6 +91,7 @@ pub(crate) struct MicrovmLaunch {
     snapshot_scratch_restore_mode: SnapshotScratchRestoreModeCli,
     capture_memory: Option<CaptureMemory>,
     restore: MicrovmRestore,
+    claimed_snapshot: Option<openvmm_helpers::snapshot::restore::ClaimedSnapshot>,
 }
 
 impl MicrovmLaunch {
@@ -207,12 +211,19 @@ impl MicrovmLaunch {
         let capture_memory = if snapshot_destination.is_none() {
             None
         } else if opt.restore_snapshot.is_some() {
-            Some(CaptureMemory::RestoredWorkerMapping(
-                restore
-                    .recapture
-                    .take()
-                    .context("restored capture requires a validated recapture plan")?,
-            ))
+            let plan = restore
+                .recapture
+                .take()
+                .context("restored capture requires a validated recapture plan")?;
+            Some(
+                if opt.microvm.snapshot_memory_restore_mode
+                    == Some(crate::cli_args::microvm::SnapshotMemoryRestoreModeCli::DirectClaimed)
+                {
+                    CaptureMemory::RestoredClaimedShared(plan)
+                } else {
+                    CaptureMemory::RestoredWorkerMapping(plan)
+                },
+            )
         } else {
             Some(CaptureMemory::ColdSharedFile {
                 handle: snapshot_memory_handle
@@ -233,7 +244,15 @@ impl MicrovmLaunch {
             snapshot_scratch_restore_mode,
             capture_memory,
             restore,
+            claimed_snapshot: None,
         })
+    }
+
+    pub(crate) fn retain_claimed_snapshot(
+        &mut self,
+        lease: Option<openvmm_helpers::snapshot::restore::ClaimedSnapshot>,
+    ) {
+        self.claimed_snapshot = lease;
     }
 
     /// Duplicates the exact RAM handle used for guest-requested snapshot
@@ -400,6 +419,7 @@ impl MicrovmLaunch {
             network: self.network,
             filesystems: self.filesystems,
             _private_scratch_dir: self.restore.private_scratch_dir,
+            claimed_snapshot: self.claimed_snapshot,
         }
     }
 }

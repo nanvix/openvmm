@@ -37,8 +37,9 @@ Host-driven snapshots require **file-backed guest memory**. Pass `file=<PATH>`
 in the `--memory` option when launching a standard VM. A cold-booted microVM
 launched with `--snapshot-destination` automatically creates temporary
 file-backed RAM in the destination's parent directory when no backing file
-was supplied. A recapturable restore instead keeps the worker's private
-copy-on-write RAM mapping. Capture
+was supplied. A recapturable restore defaults to the worker's private
+copy-on-write RAM mapping; explicit direct-claimed restores instead retain
+the instance's shared RAM file. Capture
 with sandbox blocks additionally requires
 `--snapshot-tier platform|workload-start|instance-checkpoint`. Platform and
 workload-start snapshots are reusable clones; instance checkpoints are
@@ -66,7 +67,7 @@ or `direct-claimed` for instance checkpoints.
 Do not pass that option for a RAM upper. A RAM-upper restore supplies only the
 bound distro and `--restore-generation-id`, takes its command line from the
 snapshot, and refuses a scratch block or `--restore-absent-scratch`. It maps
-RAM copy-on-write and copies no artifact.
+RAM copy-on-write by default and copies no artifact at restore.
 
 ```admonish warning
 Automatically allocated microVM RAM and the snapshot destination are on the
@@ -234,7 +235,40 @@ cargo run -- \
 `--restore-snapshot` verifies and opens `memory.bin` from the snapshot
 directory, so `file=...` should not be specified in `--memory` (the two options
 are mutually exclusive). Guest writes use a private copy-on-write mapping and
-do not modify the snapshot artifact.
+do not modify the snapshot artifact by default.
+
+### In-place instance RAM
+
+`--snapshot-memory-restore-mode copy-on-write|direct-claimed` selects the
+incoming RAM mapping, not the successor's tier. Omission always means
+copy-on-write, including for instance checkpoints. Explicit `direct-claimed`
+requires an `instance-checkpoint`/resume microVM on Linux/KVM. It refuses
+resource targets or capacity overrides, activation, policy replacement, absent
+scratch and host shares, even when no successor destination is supplied.
+
+Before any shared RAM mapping or writable device is instantiated, OpenVMM
+validates the artifacts, acquires nonblocking exclusive inode locks (RAM then
+scratch), and durably creates `resume.claim`. Instance RAM and scratch must be
+owned regular files of the recorded lengths with exactly one link; this
+also applies to Linux instance restores using copy-on-write RAM. Reusable
+clone templates retain their ordinary hard-link behavior. The locks exclude
+cooperating holders, not arbitrary open descriptors.
+
+Direct RAM writes change the spent input in place. Recapture flushes shared
+RAM and links that exact inode into the successor, without memory export,
+pagemap scanning or a copy fallback. A real unnamed-file/link probe through the
+retained source directory into the destination parent must succeed before
+claim, with the probe and RAM on the same mount. Exporter debugging
+modes `m1` and `verify` are refused. Paired scratch still follows its separately
+recorded restore/publication policy.
+
+Success publishes and terminates the producer. After producer exit, retire
+and sync the spent predecessor before restoring its successor: until then,
+the shared RAM's two links make the successor ineligible as an instance.
+A failed startup, process loss, or failed claim attempt never removes a claim
+to permit retry. A precommit rollback may continue the same VM only after
+all staged aliases are removed and cleanup is synced; uncertain cleanup
+terminates it. A live shared RAM file alone is not a valid checkpoint.
 
 Saved virtio-console listener attachments may be rebound to fresh restore-time
 listener paths. The replacement must retain the saved stable attachment ID,
@@ -576,7 +610,7 @@ default policies, as are source snapshots with an active host share. The
 ordinary capture restrictions on live network attachments still apply.
 
 Restore allocates no automatic shared RAM file and exports no memory.
-Only after a later capture request has quiesced the VM does OpenVMM
+With the default copy-on-write RAM, only after a later capture request has quiesced the VM does OpenVMM
 materialize its private RAM into a new owned file. On Linux, the worker
 clones the source file when the filesystem supports it, or copies its
 allocated extents, then overlays private pages identified without reading
@@ -591,6 +625,9 @@ in bounded chunks and writes nonzero 4-KiB pages. Both paths sync before
 publication; their cost is on capture, not restore. The successor's
 `memory.bin` is self-contained and has a different inode from its ancestors,
 which may be deleted without breaking it.
+With explicit direct-claimed RAM, the shared file instead follows
+[in-place instance RAM](#in-place-instance-ram): flush and exact-link the
+same inode, then retire the spent predecessor after producer exit.
 
 The restore acknowledgement only releases its boundary and host-input gate;
 it never publishes the destination. A subsequent guest request establishes
@@ -909,9 +946,10 @@ immediately with a clear error if any active device does not support it.
 
 - Snapshots are **not portable** across architectures (e.g., you cannot
   restore an x86_64 snapshot on aarch64)
-- Restores use private copy-on-write RAM, so a clone-policy snapshot can be
+- Restores default to private copy-on-write RAM, so a clone-policy snapshot can be
   restored repeatedly without copying it or modifying `memory.bin`.
-  Instance-checkpoint snapshots permit one restore attempt.
+  Instance-checkpoint snapshots permit one restore attempt and may explicitly
+  opt into shared/writable direct RAM on Linux/KVM.
 - VMs using VPCI or PCIe devices do not currently support save/restore
 - OpenHCL-based VMs do not currently support this snapshot mechanism
 - VMs using PCAT firmware do not support save/restore

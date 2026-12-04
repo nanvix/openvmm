@@ -321,6 +321,7 @@ option.
 | `MicrovmSnapshotConfig.snapshot_tier` | `--snapshot-tier` |
 | `MicrovmSnapshotConfig.snapshot_generation_id` | `--snapshot-generation-id` |
 | `MicrovmSnapshotConfig.snapshot_scratch_restore_mode` | `--snapshot-scratch-restore-mode` |
+| `MicrovmSnapshotConfig.snapshot_memory_restore_mode` | `--snapshot-memory-restore-mode` |
 | `MicrovmSnapshotConfig.restore_path` | `--restore-snapshot` |
 | `MicrovmSnapshotConfig.restore_ready_path` | `--restore-ready-path` |
 | `MicrovmSnapshotConfig.restore_processor_count` | `--restore-processors` |
@@ -438,6 +439,17 @@ restore flow over both transports:
   repeats the snapshot's network policy, which `restore_network_policy`
   replaces for the NIC template of a platform snapshot or of a snapshot
   without a tier.
+* `snapshot_memory_restore_mode` is field 16: unspecified (0) and
+  copy-on-write (1) retain private RAM; direct-claimed (2) consumes an
+  instance-checkpoint/resume microVM's RAM in place. Unknown values refuse.
+  It requires `restore_path`, not `destination_path`. Direct RAM initially
+  requires Linux/KVM and applies recapture's resource/host-share refusals
+  even without a destination. Owned, exact-length RAM and scratch require
+  one link and nonblocking exclusive inode locks; the durable claim
+  precedes mapping and writable device instantiation. Recapture flushes
+  and links exact RAM without export or copy fallback. After producer exit,
+  retire the predecessor before restoring its successor as an instance.
+  See [In-place instance RAM](../../../user_guide/openvmm/snapshots.md#in-place-instance-ram).
 * Every restore delivers the restore packet with fresh entropy, and every
   microVM process receives a fresh, non-serialized 16-byte generation ID
   through the fixed portb selector. On restore, the ID is the first 16 bytes

@@ -64,18 +64,21 @@ impl RestoreParameters {
         Ok(Self {
             state: SnapshotRestore {
                 #[cfg(target_os = "linux")]
-                memory_export: guards.as_ref().and_then(|guards| {
-                    match membacking::MemoryExportSource::new(&guards.memory) {
-                        Ok(source) => Some(source),
-                        Err(error) => {
-                            tracing::debug!(
-                                error = error.as_ref() as &dyn std::error::Error,
-                                "worker-local memory export unavailable"
-                            );
-                            None
-                        }
-                    }
-                }),
+                memory_export: guards
+                    .as_ref()
+                    .filter(|_| parameters.shared_memory_copy_on_write)
+                    .and_then(
+                        |guards| match membacking::MemoryExportSource::new(&guards.memory) {
+                            Ok(source) => Some(source),
+                            Err(error) => {
+                                tracing::debug!(
+                                    error = error.as_ref() as &dyn std::error::Error,
+                                    "worker-local memory export unavailable"
+                                );
+                                None
+                            }
+                        },
+                    ),
                 time_abi,
                 vp_prefix,
                 ready_sink,

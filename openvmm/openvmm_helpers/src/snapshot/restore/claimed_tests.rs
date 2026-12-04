@@ -64,6 +64,7 @@ fn direct_claim_precedes_writable_ram_and_ignores_write_timestamps() {
     memory.set_modified(std::time::UNIX_EPOCH).unwrap();
     memory.sync_all().unwrap();
     lease.validate_memory_links(1).unwrap();
+    lease.duplicate_guards().unwrap();
     let duplicate = lease.duplicate_memory_file_for_mapping().unwrap();
     assert_eq!(
         duplicate.metadata().unwrap().ino(),
@@ -99,6 +100,28 @@ fn claimed_ram_rejects_replaced_paths_before_claim() {
         .unwrap();
     assert!(error.to_string().contains("identity changed"), "{error:#}");
     assert!(!path.join(RESUME_CLAIM_FILE_NAME).exists());
+}
+
+#[test]
+fn cow_instance_rechecks_immutable_generation_before_worker_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = write_instance(dir.path(), false);
+    let lease = OpenedSnapshot::open(&path)
+        .unwrap()
+        .claim_instance(SnapshotMemoryRestoreMode::CopyOnWrite, None)
+        .unwrap();
+    let _mapping_file = lease.duplicate_memory_file_for_mapping().unwrap();
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path.join(MEMORY_FILE_NAME))
+        .unwrap();
+    writer.write_all_at(b"changed", 0).unwrap();
+    writer.set_modified(std::time::UNIX_EPOCH).unwrap();
+    let error = lease.duplicate_guards().err().unwrap();
+    assert!(
+        error.to_string().contains("memory generation changed"),
+        "{error:#}"
+    );
 }
 
 #[test]

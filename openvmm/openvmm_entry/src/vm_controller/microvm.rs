@@ -24,7 +24,7 @@ use std::path::PathBuf;
 pub(crate) struct MicrovmController {
     /// Whether the microVM machine profile is selected.
     pub(crate) active: bool,
-    /// Exact shared RAM file on cold boots, or the restoring worker's private mapping.
+    /// Cold shared RAM, restored private RAM, or restored claimed shared RAM.
     pub(crate) capture_memory: Option<CaptureMemory>,
     /// Immutable RAM capacity reserved in captured snapshots.
     pub(crate) memory_capacity: Option<u64>,
@@ -57,6 +57,8 @@ pub(crate) struct MicrovmController {
     pub(crate) filesystems: Vec<openvmm_defs::microvm::MicrovmFilesystemConfig>,
     /// Private copy of a paired scratch image, kept alive for the VM lifetime.
     pub(crate) _private_scratch_dir: Option<tempfile::TempDir>,
+    /// Durable instance claim and inode locks, retained through worker teardown.
+    pub(crate) claimed_snapshot: Option<openvmm_helpers::snapshot::restore::ClaimedSnapshot>,
 }
 
 impl MicrovmController {
@@ -477,6 +479,12 @@ impl SnapshotBoundaryController<'_> {
                     exported_memory.as_ref().context("restored capture lost its RAM export")?.as_file(),
                     true,
                 ),
+                CaptureMemory::RestoredClaimedShared(_) => (
+                    self.microvm.claimed_snapshot.as_ref()
+                        .context("direct capture lost its claimed RAM lease")?
+                        .memory_for_capture(&destination)?,
+                    true,
+                ),
             };
             crate::microvm::validate_snapshot_destination(
                 &destination, capture_memory.source_directory(),
@@ -485,7 +493,13 @@ impl SnapshotBoundaryController<'_> {
             let publication_options = openvmm_helpers::snapshot::publish::SnapshotPublicationOptions {
                 pause_before_commit: self.microvm.snapshot_publish_pause.as_deref(),
             };
-            let write_result = if exported_memory.is_some() {
+            let write_result = if matches!(capture_memory, CaptureMemory::RestoredClaimedShared(_)) {
+                openvmm_helpers::snapshot::publish::write_snapshot_from_claimed_memory_and_scratch_files(
+                    &destination, &manifest, &saved_state_bytes,
+                    self.microvm.claimed_snapshot.as_ref().context("direct capture lost its claimed RAM lease")?,
+                    scratch_file, publication_options,
+                )
+            } else if exported_memory.is_some() {
                 openvmm_helpers::snapshot::publish::write_snapshot_from_synced_memory_and_scratch_files(
                     &destination,
                     &manifest,
