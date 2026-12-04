@@ -78,6 +78,213 @@ fn private_page_predicate_includes_swapped_and_zero_pages() {
 }
 
 #[test]
+fn in_place_overlay_preserves_bytes_holes_and_live_private_pages() {
+    DefaultPool::run_with(|_| async {
+        let directory = tempfile::tempdir().unwrap();
+        let named = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        let file = named.as_file();
+        let length = 8 * 1024 * 1024;
+        file.set_len(length).unwrap();
+        file.write_all_at(&[0x91; 4096], 0x1000).unwrap();
+        file.write_all_at(&[0x72; 4096], 0x30000).unwrap();
+        let ranges = [(MemoryRange::new(0..length), 0)];
+        let mut source = InPlaceMemorySource::new(named.reopen().unwrap(), false).unwrap();
+        let manager = map_base(file, &ranges, false).await;
+        let guest = manager.client().guest_memory().await.unwrap();
+        guest.fill_at(0x1000, 0, 4096).unwrap();
+        guest.fill_at(0xa0000, 0x53, 4096).unwrap();
+        guest.fill_at(0x200000, 0x64, 5 * 1024 * 1024).unwrap();
+        let mut expected = vec![0; length as usize];
+        guest.read_at(0, &mut expected).unwrap();
+        for _ in 0..2 {
+            let stats = source.overlay(&guest, &ranges, &mut || Ok(())).unwrap();
+            assert!(stats.dirty_pages >= 5 * 256 + 2);
+            assert!(stats.punched_pages > 0);
+            assert_eq!(file.metadata().unwrap().len(), length);
+            let mut actual = vec![0; length as usize];
+            file.read_exact_at(&mut actual, 0).unwrap();
+            assert_eq!(actual, expected);
+            guest.read_at(0, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+        let extra = sparse_mmap::SparseMapping::new(length as usize).unwrap();
+        extra.map_file(0, length as usize, file, 0, false).unwrap();
+        assert!(
+            source
+                .validate_mapping(&guest, &ranges)
+                .unwrap_err()
+                .to_string()
+                .contains("second mapping")
+        );
+        drop(extra);
+        source.validate_mapping(&guest, &ranges).unwrap();
+    });
+}
+
+#[test]
+fn fresh_sparse_overlay_skips_zero_runs_only_before_ownership() {
+    DefaultPool::run_with(|_| async {
+        for fresh_sparse in [false, true] {
+            let named = tempfile::NamedTempFile::new().unwrap();
+            let file = named.as_file();
+            let length = 8 << 20;
+            file.set_len(length).unwrap();
+            assert_eq!(file.metadata().unwrap().blocks(), 0);
+            let ranges = [(MemoryRange::new(0..length), 0)];
+            let mut source =
+                InPlaceMemorySource::new(named.reopen().unwrap(), fresh_sparse).unwrap();
+            let manager = map_base(file, &ranges, false).await;
+            let guest = manager.client().guest_memory().await.unwrap();
+            guest.fill_at(0x1000, 0x31, 4096).unwrap();
+            guest.fill_at(0x3000, 0, 4096).unwrap();
+            guest.fill_at(0x5000, 0x53, 4096).unwrap();
+            let mut mutations = 0;
+            let stats = source
+                .overlay(&guest, &ranges, &mut || {
+                    mutations += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(stats.skipped_zero_pages, u64::from(fresh_sparse));
+            assert_eq!(stats.punch_operations, u64::from(!fresh_sparse));
+            assert_eq!(mutations, if fresh_sparse { 2 } else { 3 });
+            assert_eq!(file.metadata().unwrap().blocks() * 512, 2 * PAGE_SIZE);
+            let mut expected = vec![0; length as usize];
+            expected[0x1000..0x2000].fill(0x31);
+            expected[0x5000..0x6000].fill(0x53);
+            let mut actual = vec![0; length as usize];
+            file.read_exact_at(&mut actual, 0).unwrap();
+            assert_eq!(actual, expected);
+
+            guest.fill_at(0x1000, 0, 4096).unwrap();
+            let stats = source.overlay(&guest, &ranges, &mut || Ok(())).unwrap();
+            assert_eq!(stats.skipped_zero_pages, 0);
+            assert_eq!(stats.punch_operations, 2);
+            assert_eq!(file.metadata().unwrap().blocks() * 512, PAGE_SIZE);
+            expected[0x1000..0x2000].fill(0);
+            file.read_exact_at(&mut actual, 0).unwrap();
+            assert_eq!(actual, expected);
+            guest.read_at(0, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+            guest.fill_at(0x5000, 0, 4096).unwrap();
+            for _ in 0..2 {
+                let stats = source.overlay(&guest, &ranges, &mut || Ok(())).unwrap();
+                assert_eq!(stats.skipped_zero_pages, 0);
+                assert!(stats.punched_pages >= 3);
+                assert_eq!(file.metadata().unwrap().blocks(), 0);
+            }
+        }
+    });
+}
+
+#[test]
+fn in_place_generation_is_checked_before_mutation_and_partial_replay_is_idempotent() {
+    DefaultPool::run_with(|_| async {
+        let named = tempfile::NamedTempFile::new().unwrap();
+        named.as_file().set_len(8 << 20).unwrap();
+        let ranges = [(MemoryRange::new(0..8 << 20), 0)];
+        let mut source = InPlaceMemorySource::new(named.reopen().unwrap(), false).unwrap();
+        let manager = map_base(named.as_file(), &ranges, false).await;
+        let guest = manager.client().guest_memory().await.unwrap();
+        guest.fill_at(0, 0x43, 6 << 20).unwrap();
+        named
+            .as_file()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert!(source.overlay(&guest, &ranges, &mut || Ok(())).is_err());
+        let mut source = InPlaceMemorySource::new(named.reopen().unwrap(), false).unwrap();
+        assert!(
+            source
+                .overlay(&guest, &ranges, &mut || anyhow::bail!(
+                    "injected partial overlay"
+                ))
+                .is_err()
+        );
+        source.overlay(&guest, &ranges, &mut || Ok(())).unwrap();
+        let mut bytes = vec![0; 6 << 20];
+        named.as_file().read_exact_at(&mut bytes, 0).unwrap();
+        assert!(bytes.iter().all(|&b| b == 0x43));
+    });
+}
+
+#[test]
+fn in_place_hole_punch_preserves_read_mapped_large_folio_neighbours() {
+    DefaultPool::run_with(|_| async {
+        let named = tempfile::NamedTempFile::new().unwrap();
+        named.as_file().set_len(8 << 20).unwrap();
+        let ranges = [(MemoryRange::new(0..8 << 20), 0)];
+        let manager = map_base(named.as_file(), &ranges, true).await;
+        let guest = manager.client().guest_memory().await.unwrap();
+        let mut page = [0; 4096];
+        guest.read_at(2 << 20, &mut page).unwrap();
+        let (base, _) = guest.full_mapping().unwrap();
+        let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let header = format!("{:x}-", base.addr());
+        let vma = maps.split(&header).nth(1).expect("original VMA in smaps");
+        let pmd = vma
+            .lines()
+            .find(|line| line.starts_with("FilePmdMapped:"))
+            .unwrap();
+        assert!(
+            pmd.split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                > 0,
+            "{pmd}"
+        );
+        let neighbour = (2 << 20) + 4096;
+        named
+            .as_file()
+            .write_all_at(&[0x7b; 4096], neighbour)
+            .unwrap();
+        guest.read_at(neighbour, &mut page).unwrap();
+        assert_eq!(page, [0x7b; 4096]);
+        let mut source = InPlaceMemorySource::new(named.reopen().unwrap(), false).unwrap();
+        guest.fill_at(2 << 20, 0, 4096).unwrap();
+        let stats = source.overlay(&guest, &ranges, &mut || Ok(())).unwrap();
+        assert!(stats.punched_pages > 0);
+        guest.read_at(neighbour, &mut page).unwrap();
+        assert_eq!(page, [0x7b; 4096]);
+        named.as_file().read_exact_at(&mut page, neighbour).unwrap();
+        assert_eq!(page, [0x7b; 4096]);
+        named.as_file().read_exact_at(&mut page, 2 << 20).unwrap();
+        assert_eq!(page, [0; 4096]);
+    });
+}
+
+#[test]
+fn private_guest_ram_is_not_inherited_by_fork() {
+    DefaultPool::run_with(|_| async {
+        let named = tempfile::NamedTempFile::new().unwrap();
+        named.as_file().set_len(4096).unwrap();
+        let ranges = [(MemoryRange::new(0..4096), 0)];
+        let manager = map_base(named.as_file(), &ranges, false).await;
+        let guest = manager.client().guest_memory().await.unwrap();
+        guest.fill_at(0, 0x6a, 4096).unwrap();
+        let (base, _) = guest.full_mapping().unwrap();
+        // SAFETY: the child performs only async-signal-safe syscalls and exits;
+        // it does not touch Rust locks or inherited guest RAM.
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                let mut resident = 0;
+                let result = libc::mincore(base.cast(), 4096, &mut resident);
+                libc::_exit(if result == -1 { 0 } else { 1 });
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+        }
+        let mut bytes = [0; 4096];
+        guest.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x6a; 4096]);
+    });
+}
+
+#[test]
 fn private_export_matches_expected_and_full_memory_readback() {
     DefaultPool::run_with(|_| async {
         for thp in [false, true] {
@@ -344,6 +551,55 @@ fn subvolume_inode_collision_requires_the_same_descriptor_path() {
         error
             .to_string()
             .contains("does not match the base descriptor")
+    );
+}
+
+#[test]
+fn other_mapping_scan_disambiguates_subvolume_inode_collisions() {
+    let source = FileGeneration {
+        device: libc::makedev(42, 3),
+        inode: 77,
+        length: PAGE_SIZE,
+        modified: (0, 0),
+    };
+    let ranges = [(MemoryRange::new(0..PAGE_SIZE), 0)];
+    let maps = "1000-2000 rw-p 00000000 00:25 77 /btrfs/main/memory.bin\n\
+                9000-a000 r-xp 00000000 00:25 77 /btrfs/other/binary\n";
+    let descriptor = Path::new("/btrfs/main/memory.bin");
+    let same_path = |low, _| {
+        let mapping = if low == 0x1000 {
+            descriptor
+        } else {
+            Path::new("/btrfs/other/binary")
+        };
+        Ok(validate_mapping_paths(descriptor, mapping).is_ok())
+    };
+    reject_other_mappings(maps, 0x1000, &ranges, &source, (0, 37), &same_path).unwrap();
+    assert!(
+        reject_other_mappings(maps, 0x1000, &ranges, &source, (0, 37), &|_, _| Ok(true))
+            .unwrap_err()
+            .to_string()
+            .contains("second mapping")
+    );
+    assert!(
+        reject_other_mappings(maps, 0x1000, &ranges, &source, (0, 37), &|_, _| {
+            anyhow::bail!("path lookup failed")
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("path lookup failed")
+    );
+    let source = FileGeneration {
+        device: libc::makedev(0, 37),
+        ..source
+    };
+    assert!(
+        reject_other_mappings(maps, 0x1000, &ranges, &source, (0, 37), &|_, _| {
+            panic!("the original device does not require path disambiguation")
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("second mapping")
     );
 }
 

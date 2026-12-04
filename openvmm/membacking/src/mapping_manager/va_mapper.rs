@@ -544,13 +544,15 @@ impl MapperTask {
             }
         }
 
-        // Mark shared (file-backed) RAM as THP-eligible. This is advisory:
-        // on Linux the kernel honors it for shmem/tmpfs (memfd) mappings
-        // according to `/sys/kernel/mm/transparent_hugepage/shmem_enabled`.
-        // The kernel may accept the advice without allocating huge pages;
-        // advice failures are logged but do not fail the mapping.
+        // File-backed RAM, including private file views, can use large page-cache
+        // folios. Private writes still break CoW at 4-KiB granularity.
         cfg_select! {
             target_os = "linux" => {
+                if copy_on_write {
+                    self.inner.mapping
+                        .madvise_dontfork(range.start() as usize, range.len() as usize)
+                        .map_err(|e| MappingError::new(range, e))?;
+                }
                 if transparent_hugepages {
                     if let Err(e) = self
                         .inner
@@ -560,7 +562,7 @@ impl MapperTask {
                         tracing::warn!(
                             error = &e as &dyn std::error::Error,
                             %range,
-                            "failed to mark shared RAM as THP eligible"
+                            "failed to mark file-backed RAM as THP eligible"
                         );
                     }
                 }

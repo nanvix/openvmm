@@ -167,54 +167,15 @@ impl MemoryExportSource {
                 "seek-data-hole"
             }
         };
-        let mut entries = vec![0_u8; PAGEMAP_ENTRIES * 8];
-        let mut overlay = vec![0_u8; COPY_SIZE];
-        for &(range, file_offset) in ranges {
-            let mut relative = 0;
-            while relative < range.len() {
-                let count =
-                    ((range.len() - relative) / PAGE_SIZE).min(PAGEMAP_ENTRIES as u64) as usize;
-                let address = (mapping.addr() as u64)
-                    .checked_add(range.start() + relative)
-                    .context("RAM mapping address overflow")?;
-                let offset = (address / PAGE_SIZE)
-                    .checked_mul(8)
-                    .context("pagemap offset overflow")?;
-                pagemap
-                    .read_exact_at(&mut entries[..count * 8], offset)
-                    .context("failed to read RAM pagemap")?;
-                let mut run = None;
-                for (index, entry) in entries[..count * 8].as_chunks::<8>().0.iter().enumerate() {
-                    let entry = u64::from_ne_bytes(*entry);
-                    anyhow::ensure!(entry & GUARD == 0, "RAM contains a guard page");
-                    if is_private_page(entry) {
-                        run.get_or_insert(index);
-                    } else if let Some(first) = run.take() {
-                        write_overlay(
-                            file,
-                            guest,
-                            range.start() + relative,
-                            file_offset + relative,
-                            first..index,
-                            &mut overlay,
-                            &mut stats,
-                        )?;
-                    }
-                }
-                if let Some(first) = run {
-                    write_overlay(
-                        file,
-                        guest,
-                        range.start() + relative,
-                        file_offset + relative,
-                        first..count,
-                        &mut overlay,
-                        &mut stats,
-                    )?;
-                }
-                relative += count as u64 * PAGE_SIZE;
-            }
-        }
+        overlay_private_pages(
+            guest,
+            file,
+            ranges,
+            (pagemap, mapping.addr() as u64),
+            false,
+            &mut stats,
+            &mut || Ok(()),
+        )?;
         self.check_generation()?;
         anyhow::ensure!(
             file.metadata()?.len() == self.generation.length,
@@ -234,6 +195,254 @@ impl MemoryExportSource {
     }
 }
 
+/// Exact worker-local private RAM whose owner permits mutation of its file.
+///
+/// The caller must stop every memory writer before applying an overlay. A failed
+/// application is terminal for a running VM, even if a later sync would succeed.
+#[derive(Debug)]
+pub struct InPlaceMemorySource {
+    file: File,
+    generation: FileGeneration,
+    pagemap: File,
+    fresh_sparse: bool,
+    owned: bool,
+}
+
+impl InPlaceMemorySource {
+    /// Retains the writer and its pre-load generation, never a controller pagemap.
+    /// `fresh_sparse` requires a newly created, zeroed cold file with no other writer.
+    pub fn new(file: File, fresh_sparse: bool) -> anyhow::Result<Self> {
+        let generation = FileGeneration::read(&file)?;
+        anyhow::ensure!(
+            file.metadata()?.nlink() == 1,
+            "in-place RAM requires nlink == 1"
+        );
+        anyhow::ensure!(
+            sparse_mmap::SparseMapping::page_size() as u64 == PAGE_SIZE,
+            "in-place RAM requires 4-KiB host pages"
+        );
+        let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: the live fd and output structure remain valid during fstatfs.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), filesystem.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error()).context("failed to inspect in-place RAM");
+        }
+        // SAFETY: successful fstatfs initialized the structure.
+        let filesystem = unsafe { filesystem.assume_init() };
+        anyhow::ensure!(
+            filesystem.f_type != libc::HUGETLBFS_MAGIC,
+            "in-place RAM does not support HugeTLB"
+        );
+        let pagemap = File::open("/proc/self/pagemap").context("pagemap is unavailable")?;
+        pagemap
+            .read_exact_at(&mut [0; 8], 0)
+            .context("pagemap is unreadable")?;
+        Ok(Self {
+            file,
+            generation,
+            pagemap,
+            fresh_sparse,
+            owned: false,
+        })
+    }
+
+    /// Proves the complete original mapping and the absence of another view.
+    pub fn validate_mapping(
+        &self,
+        guest: &GuestMemory,
+        ranges: &[(MemoryRange, u64)],
+    ) -> anyhow::Result<()> {
+        let current = FileGeneration::read(&self.file)?;
+        anyhow::ensure!(
+            (current.device, current.inode, current.length)
+                == (
+                    self.generation.device,
+                    self.generation.inode,
+                    self.generation.length
+                )
+                && (self.owned || current == self.generation)
+                && self.file.metadata()?.nlink() == 1,
+            "in-place RAM generation, identity or link count changed"
+        );
+        let (mapping, length) = guest
+            .full_mapping()
+            .context("in-place RAM requires the original full guest mapping")?;
+        validate_ranges(ranges, length as u64, self.generation.length)?;
+        let maps = std::fs::read_to_string("/proc/self/maps")?;
+        let device = mount_superblock_device(&self.file)?;
+        let check_path = |low, high| validate_mapping_path(&self.file, low, high);
+        validate_mapping(
+            &maps,
+            mapping.addr() as u64,
+            ranges,
+            &self.generation,
+            Some(MountMappingIdentity {
+                device,
+                check_path: &check_path,
+            }),
+        )?;
+        let same_path = |low, high| {
+            let descriptor = std::fs::read_link(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+                .context("failed to resolve RAM base descriptor path")?;
+            let mapping = std::fs::read_link(format!("/proc/self/map_files/{low:x}-{high:x}"))
+                .context("failed to resolve RAM mapping path")?;
+            Ok(validate_mapping_paths(&descriptor, &mapping).is_ok())
+        };
+        reject_other_mappings(
+            &maps,
+            mapping.addr() as u64,
+            ranges,
+            &self.generation,
+            device,
+            &same_path,
+        )?;
+        Ok(())
+    }
+
+    /// Applies only pagemap-private pages to the original inode, then fsyncs it.
+    ///
+    /// `after_batch` is called after mutations and may implement a bounded fault
+    /// pause. An error must never cause the source VM to resume.
+    pub fn overlay(
+        &mut self,
+        guest: &GuestMemory,
+        ranges: &[(MemoryRange, u64)],
+        after_batch: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<MemoryExportStats> {
+        self.validate_mapping(guest, ranges)?;
+        // Only pristine cold provenance proves that unallocated zero runs
+        // already contain the desired bytes; owned retries must clear them.
+        let skip_zero = self.fresh_sparse && !self.owned && self.file.metadata()?.blocks() == 0;
+        let (mapping, _) = guest
+            .full_mapping()
+            .context("missing original RAM mapping")?;
+        self.owned = true;
+        let mut stats = MemoryExportStats::default();
+        overlay_private_pages(
+            guest,
+            &self.file,
+            ranges,
+            (&self.pagemap, mapping.addr() as u64),
+            skip_zero,
+            &mut stats,
+            after_batch,
+        )?;
+        self.file
+            .sync_all()
+            .context("failed to sync in-place RAM overlay")?;
+        self.validate_mapping(guest, ranges)?;
+        Ok(stats)
+    }
+}
+
+fn reject_other_mappings(
+    maps: &str,
+    base: u64,
+    ranges: &[(MemoryRange, u64)],
+    source: &FileGeneration,
+    mount_device: (u32, u32),
+    same_path: &dyn Fn(u64, u64) -> anyhow::Result<bool>,
+) -> anyhow::Result<()> {
+    for line in maps.lines() {
+        let fields = line.split_whitespace().take(5).collect::<Vec<_>>();
+        anyhow::ensure!(fields.len() == 5, "invalid mapping record");
+        if fields[4].parse::<u64>()? != source.inode {
+            continue;
+        }
+        let (major, minor) = fields[3]
+            .split_once(':')
+            .context("invalid mapping device")?;
+        let device = (
+            u32::from_str_radix(major, 16)?,
+            u32::from_str_radix(minor, 16)?,
+        );
+        if device != mount_device
+            && device != (libc::major(source.device), libc::minor(source.device))
+        {
+            continue;
+        }
+        let (low, high) = fields[0]
+            .split_once('-')
+            .context("invalid mapping addresses")?;
+        let low = u64::from_str_radix(low, 16)?;
+        let high = u64::from_str_radix(high, 16)?;
+        if device != (libc::major(source.device), libc::minor(source.device))
+            && !same_path(low, high)?
+        {
+            continue;
+        }
+        anyhow::ensure!(
+            ranges
+                .iter()
+                .any(|(range, _)| low >= base + range.start() && high <= base + range.end()),
+            "in-place RAM has a second mapping outside the original ranges"
+        );
+    }
+    Ok(())
+}
+
+fn overlay_private_pages(
+    guest: &GuestMemory,
+    file: &File,
+    ranges: &[(MemoryRange, u64)],
+    (pagemap, mapping): (&File, u64),
+    skip_zero: bool,
+    stats: &mut MemoryExportStats,
+    after_batch: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut entries = vec![0_u8; PAGEMAP_ENTRIES * 8];
+    let mut overlay = vec![0_u8; COPY_SIZE];
+    for &(range, file_offset) in ranges {
+        let mut relative = 0;
+        while relative < range.len() {
+            let count = ((range.len() - relative) / PAGE_SIZE).min(PAGEMAP_ENTRIES as u64) as usize;
+            let address = mapping
+                .checked_add(range.start() + relative)
+                .context("RAM mapping address overflow")?;
+            let offset = (address / PAGE_SIZE)
+                .checked_mul(8)
+                .context("pagemap offset overflow")?;
+            pagemap
+                .read_exact_at(&mut entries[..count * 8], offset)
+                .context("failed to read RAM pagemap")?;
+            let mut run = None;
+            for (index, entry) in entries[..count * 8].as_chunks::<8>().0.iter().enumerate() {
+                let entry = u64::from_ne_bytes(*entry);
+                anyhow::ensure!(entry & GUARD == 0, "RAM contains a guard page");
+                if is_private_page(entry) {
+                    run.get_or_insert(index);
+                } else if let Some(first) = run.take() {
+                    if write_overlay(
+                        file,
+                        guest,
+                        (range.start() + relative, file_offset + relative),
+                        first..index,
+                        &mut overlay,
+                        skip_zero,
+                        stats,
+                    )? {
+                        after_batch()?;
+                    }
+                }
+            }
+            if let Some(first) = run {
+                if write_overlay(
+                    file,
+                    guest,
+                    (range.start() + relative, file_offset + relative),
+                    first..count,
+                    &mut overlay,
+                    skip_zero,
+                    stats,
+                )? {
+                    after_batch()?;
+                }
+            }
+            relative += count as u64 * PAGE_SIZE;
+        }
+    }
+    Ok(())
+}
+
 /// Work performed by a successful private memory export.
 #[derive(Debug, Default)]
 pub struct MemoryExportStats {
@@ -244,8 +453,14 @@ pub struct MemoryExportStats {
     pub dirty_pages: u64,
     /// Zero private pages processed by hole punching rather than data writes.
     pub punched_pages: u64,
+    /// Zero private pages already guaranteed to be holes in a fresh cold file.
+    pub skipped_zero_pages: u64,
     /// Whether the filesystem cloned the independent base.
     pub reflink: bool,
+    /// Number of supported hole-punch operations.
+    pub punch_operations: u64,
+    /// Time spent trying hole punches, including unsupported operations.
+    pub punch_duration_ns: u64,
 }
 
 fn is_private_page(entry: u64) -> bool {
@@ -484,12 +699,13 @@ fn copy_sparse_base(source: &File, destination: &File, length: u64) -> anyhow::R
 fn write_overlay(
     file: &File,
     guest: &GuestMemory,
-    gpa: u64,
-    offset: u64,
+    (gpa, offset): (u64, u64),
     pages: std::ops::Range<usize>,
     buffer: &mut [u8],
+    skip_zero: bool,
     stats: &mut MemoryExportStats,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    let mut mutated = false;
     let relative = pages.start as u64 * PAGE_SIZE;
     let mut offset = offset + relative;
     let mut gpa = gpa + relative;
@@ -511,13 +727,29 @@ fn write_overlay(
             let end_byte = end * PAGE_SIZE as usize;
             let position = offset + start_byte as u64;
             let bytes = &buffer[start_byte..end_byte];
-            if zero && punch_zero_run(file, position, bytes.len())? {
+            if zero && skip_zero {
+                stats.skipped_zero_pages += (end - first) as u64;
+                first = end;
+                continue;
+            }
+            let punched = if zero {
+                let started = std::time::Instant::now();
+                let result = punch_zero_run(file, position, bytes.len());
+                stats.punch_duration_ns +=
+                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                result?
+            } else {
+                false
+            };
+            if punched {
+                stats.punch_operations += 1;
                 stats.punched_pages += (end - first) as u64;
             } else {
                 file.write_all_at(bytes, position)
                     .context("failed to write private RAM pages")?;
                 start_writeback(file, position, bytes.len())?;
             }
+            mutated = true;
             first = end;
         }
         stats.dirty_pages += count as u64 / PAGE_SIZE;
@@ -525,7 +757,7 @@ fn write_overlay(
         offset += count as u64;
         gpa += count as u64;
     }
-    Ok(())
+    Ok(mutated)
 }
 
 fn is_zero_page(bytes: &[u8; 4096]) -> bool {

@@ -368,6 +368,19 @@ impl SparseMapping {
         Ok(())
     }
 
+    /// Prevents a guest RAM view from being inherited by fork.
+    #[cfg(target_os = "linux")]
+    pub fn madvise_dontfork(&self, offset: usize, len: usize) -> Result<(), Error> {
+        let _ = self.validate_offset_len(offset, len)?;
+        if len != 0 {
+            // SAFETY: the address range was validated and madvise retains no pointer.
+            if unsafe { libc::madvise(self.address.add(offset), len, libc::MADV_DONTFORK) } < 0 {
+                return Err(Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     /// Marks a range as eligible for Transparent Huge Pages.
     ///
     /// This calls `madvise(MADV_HUGEPAGE)` so that khugepaged can collapse
