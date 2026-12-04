@@ -401,6 +401,14 @@ pub struct MicrovmCli {
     #[clap(long, value_name = "PATH", hide = true, requires = "snapshot_destination",
         conflicts_with_all = ["x_snapshot_publish_pause", "x_snapshot_publish_pause_before_staging"])]
     pub x_snapshot_publish_pause_after_rename: Option<PathBuf>,
+    /// Pause after an actual in-place overlay mutation (testing only).
+    #[clap(
+        long,
+        value_name = "PATH",
+        hide = true,
+        requires = "snapshot_destination"
+    )]
+    pub x_snapshot_memory_overlay_pause: Option<PathBuf>,
 
     /// select or verify the recapture RAM exporter (testing only)
     #[clap(
@@ -1003,6 +1011,7 @@ impl Options {
                         .x_snapshot_publish_pause_before_staging
                         .is_none()
                     && self.microvm.x_snapshot_publish_pause_after_rename.is_none()
+                    && self.microvm.x_snapshot_memory_overlay_pause.is_none()
                     && self.microvm.x_snapshot_memory_export.is_none()
                     && self.microvm.snapshot_memory_restore_mode.is_none()
                     && self.microvm.x_snapshot_restore_pause_after_claim.is_none()

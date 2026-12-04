@@ -85,13 +85,15 @@ fn direct_ram_is_claimed_before_mapping_and_worker_guards_retain_the_lock() {
             claimed && pending,
             "the pause must follow the durable claim and precede mapping"
         );
-        assert!(!prepared.copy_on_write);
+        assert!(prepared.copy_on_write);
+        assert!(prepared.in_place_memory.is_some());
         assert!(prepared.claimed.is_some());
         drop(prepared.claimed);
         let contender = std::fs::File::open(fixture.source.join("memory.bin")).unwrap();
         assert!(contender.try_lock().is_err());
         drop(prepared.guards);
         drop(prepared.shared_memory);
+        drop(prepared.in_place_memory);
         contender.try_lock().unwrap();
     });
 }

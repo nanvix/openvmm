@@ -32,6 +32,7 @@ use super::fs::sync_directory;
 use super::fs::validate_directory;
 use super::fs::verify_hard_link_identity;
 use super::fs::write_bytes;
+use super::memory_overlay::MemoryOverlayReceipt;
 use super::microvm;
 use super::restore::ClaimedSnapshot;
 use anyhow::Context;
@@ -72,6 +73,9 @@ pub fn check_snapshot_destination(dir: &Path) -> anyhow::Result<()> {
 /// Error publishing a snapshot.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotWriteError {
+    /// A private source cannot publish with a missing or foreign overlay proof.
+    #[error("in-place RAM overlay receipt is invalid: {0:#}")]
+    Overlay(anyhow::Error),
     /// A shared artifact's failed writeback may not be reported again.
     /// Retrying capture could therefore publish bytes that were never durable.
     #[error(transparent)]
@@ -288,6 +292,7 @@ pub fn write_snapshot_from_claimed_memory_and_scratch_files(
         lease,
         scratch_file,
         options,
+        None,
     )
 }
 
@@ -318,6 +323,59 @@ pub fn write_snapshot_from_claimed_scratch_and_synced_memory_files(
         lease,
         scratch_file,
         options,
+        None,
+    )
+}
+
+/// Publishes private claimed RAM only with a consumed current-overlay receipt.
+pub fn write_snapshot_from_overlaid_claimed_memory_and_scratch_files(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    saved_state_bytes: &[u8],
+    lease: &ClaimedSnapshot,
+    scratch_file: Option<&std::fs::File>,
+    options: SnapshotPublicationOptions<'_>,
+    receipt: MemoryOverlayReceipt,
+) -> Result<(), SnapshotWriteError> {
+    let memory = lease.memory_for_capture(dir)?;
+    receipt
+        .validate(memory)
+        .map_err(SnapshotWriteError::Overlay)?;
+    write_claimed_snapshot(
+        dir,
+        manifest,
+        saved_state_bytes,
+        PublicationMemory {
+            file: memory,
+            mode: MemoryPublication::ClaimedExactFile,
+        },
+        lease,
+        scratch_file,
+        options,
+        Some(receipt),
+    )
+}
+
+/// Publishes a private automatic backing after overlay and independent observation.
+pub fn write_snapshot_from_overlaid_owned_memory_and_scratch_files(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    saved_state_bytes: &[u8],
+    memory: &std::fs::File,
+    scratch_file: Option<&std::fs::File>,
+    options: SnapshotPublicationOptions<'_>,
+    receipt: MemoryOverlayReceipt,
+) -> Result<(), SnapshotWriteError> {
+    receipt
+        .validate(memory)
+        .map_err(SnapshotWriteError::Overlay)?;
+    write_snapshot_from_synced_memory_and_scratch_files(
+        dir,
+        manifest,
+        saved_state_bytes,
+        memory,
+        scratch_file,
+        options,
     )
 }
 
@@ -329,11 +387,12 @@ fn write_claimed_snapshot(
     lease: &ClaimedSnapshot,
     scratch_file: Option<&std::fs::File>,
     options: SnapshotPublicationOptions<'_>,
+    overlay: Option<MemoryOverlayReceipt>,
 ) -> Result<(), SnapshotWriteError> {
     let direct_scratch = lease.scratch_for_capture(dir, scratch_file)?;
-    if memory.mode == MemoryPublication::ClaimedExactFile {
+    if memory.mode == MemoryPublication::ClaimedExactFile && overlay.is_none() {
         let flush = openvmm_defs::profile::ProfileSpan::start();
-        sync_snapshot_artifact(memory.file, "RAM")?;
+        sync_snapshot_artifact(lease.memory_observer_for_capture(dir)?, "RAM")?;
         flush.complete(
             "capture",
             "memory_handle_flush",

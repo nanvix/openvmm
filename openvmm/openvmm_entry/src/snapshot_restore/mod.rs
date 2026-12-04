@@ -49,6 +49,7 @@ pub(crate) struct SnapshotRestore {
 pub(crate) struct WorkerRestore {
     /// Whether writes to the worker's guest RAM must remain private to this VM.
     pub(crate) shared_memory_copy_on_write: bool,
+    pub(crate) in_place_memory: Option<openvmm_defs::worker::InPlaceMemoryBacking>,
     /// Snapshot generation handles that must outlive the restored VM.
     pub(crate) guards: Option<SnapshotRestoreGuards>,
     /// The time ABI inputs of a restored microVM, validated by the
@@ -115,6 +116,7 @@ impl SnapshotRestore {
             expected_hypervisor,
         )?;
         self.worker.shared_memory_copy_on_write = prepared.copy_on_write;
+        self.worker.in_place_memory = prepared.in_place_memory;
         microvm.retain_claimed_snapshot(prepared.claimed);
         self.worker.guards = Some(prepared.guards);
         if let Some(time) = prepared.restore_time {

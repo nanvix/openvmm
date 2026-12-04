@@ -892,7 +892,7 @@ pub(super) async fn create(
         let (shared_memory, saved_state) =
             restore.prepare(&opt, &mut launch, &source_hypervisor)?;
         (Some(shared_memory), Some(saved_state))
-    } else if let Some(shared_memory) = launch.capture_shared_memory()? {
+    } else if let Some(shared_memory) = launch.capture_shared_memory(&source_hypervisor)? {
         (Some(shared_memory), None)
     } else {
         let shared_memory = opt
@@ -906,6 +906,10 @@ pub(super) async fn create(
     let guest_power_actions = super::guest_power_actions_from_proto(guest_power_actions)?;
     let restore_gate_timeout = launch.restore_gate_timeout(&opt);
     let memory_backing_file = launch.memory_backing_file(&opt);
+    let private_memory = worker_restore.shared_memory_copy_on_write || launch.private_cold_memory();
+    let in_place_memory = worker_restore
+        .in_place_memory
+        .or_else(|| launch.take_in_place_memory());
     let microvm = launch.into_controller(&opt, source_hypervisor, snapshot_requests);
     let (worker_rpc, rpc) = mesh::channel();
     let (notify_send, notify) = mesh::channel();
@@ -915,8 +919,8 @@ pub(super) async fn create(
             cfg: config,
             saved_state,
             shared_memory,
-            shared_memory_copy_on_write: worker_restore.shared_memory_copy_on_write,
-            in_place_memory: None,
+            shared_memory_copy_on_write: private_memory,
+            in_place_memory,
             snapshot_restore_guards: worker_restore.guards,
             snapshot_boundary_requests,
             snapshot_ready,
@@ -1497,6 +1501,48 @@ mod tests {
         .map(str::to_owned)
         .to_vec();
         (request, arguments)
+    }
+
+    #[test]
+    fn ttrpc_cold_mapping_uses_resolved_backend_and_automatic_provenance() {
+        for backend in ["kvm", "mshv", "whp"] {
+            for explicit in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let (mut request, _) =
+                    capture_request(directory.path().join("B").to_str().unwrap());
+                request
+                    .config
+                    .as_mut()
+                    .unwrap()
+                    .memory_config
+                    .as_mut()
+                    .unwrap()
+                    .backing_file_path = explicit.then(|| {
+                    directory
+                        .path()
+                        .join("explicit")
+                        .to_str()
+                        .unwrap()
+                        .to_owned()
+                });
+                let opt = command_line_view(request).unwrap();
+                let mut launch = MicrovmLaunch::new(
+                    &opt,
+                    &crate::microvm::launch_config("init=/test"),
+                    crate::microvm::MicrovmResources::default(),
+                    crate::microvm::MicrovmRestore::default(),
+                )
+                .unwrap();
+                launch.capture_shared_memory(backend).unwrap().unwrap();
+                let private = cfg!(target_os = "linux") && backend == "kvm" && !explicit;
+                assert_eq!(launch.private_cold_memory(), private);
+                let backing = launch.take_in_place_memory();
+                assert_eq!(backing.is_some(), private);
+                if let Some(backing) = backing {
+                    assert!(backing.fresh_sparse);
+                }
+            }
+        }
     }
 
     fn direct_boot(request: &mut vmservice::CreateVmRequest) -> &mut vmservice::DirectBoot {

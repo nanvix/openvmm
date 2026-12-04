@@ -39,6 +39,12 @@ pub struct ProfileCounters {
     pub cloned_bytes: Option<u64>,
     /// Zero private pages processed by hole punching.
     pub punched_pages: Option<u64>,
+    /// Zero pages skipped only on a pristine sparse cold overlay.
+    pub skipped_zero_pages: Option<u64>,
+    /// Successful in-place overlay hole-punch syscalls.
+    pub punch_operations: Option<u64>,
+    /// Nanoseconds spent attempting in-place overlay hole punches.
+    pub punch_duration_ns: Option<u64>,
 }
 
 /// An optional monotonic timer that is inert unless profiling is enabled.
@@ -150,6 +156,15 @@ fn format_record(
     if let Some(value) = counters.punched_pages {
         let _ = write!(line, " punched_pages={value}");
     }
+    if let Some(value) = counters.skipped_zero_pages {
+        let _ = write!(line, " skipped_zero_pages={value}");
+    }
+    if let Some(value) = counters.punch_operations {
+        let _ = write!(line, " punch_operations={value}");
+    }
+    if let Some(value) = counters.punch_duration_ns {
+        let _ = write!(line, " punch_duration_ns={value}");
+    }
     line
 }
 
@@ -194,15 +209,18 @@ mod tests {
             1,
             ProfileCounters {
                 written_bytes: Some(4096),
-                written_pages: Some(2),
+                written_pages: Some(5),
                 copied_bytes: Some(0),
                 cloned_bytes: Some(8192),
                 punched_pages: Some(1),
+                skipped_zero_pages: Some(3),
+                punch_operations: Some(1),
+                punch_duration_ns: Some(123),
                 ..Default::default()
             },
         );
         assert!(record.ends_with(
-            " written_bytes=4096 written_pages=2 copied_bytes=0 cloned_bytes=8192 punched_pages=1"
+            " written_bytes=4096 written_pages=5 copied_bytes=0 cloned_bytes=8192 punched_pages=1 skipped_zero_pages=3 punch_operations=1 punch_duration_ns=123"
         ));
     }
 }

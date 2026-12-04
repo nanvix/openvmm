@@ -99,13 +99,13 @@ fn recapturable_restore_does_not_allocate_automatic_memory() {
             opt.microvm.snapshot_scratch_restore_mode =
                 Some(SnapshotScratchRestoreModeCli::DirectClaimed);
             opt.microvm.memory_capacity = Some(vmm_cli::MemorySize(MEMORY_SIZE * 3));
-            let launch =
+            let mut launch =
                 MicrovmLaunch::new(&opt, &config, MicrovmResources::default(), restore).unwrap();
             assert!(matches!(
                 launch.capture_memory,
                 Some(CaptureMemory::RestoredWorkerMapping(_))
             ));
-            assert!(launch.capture_shared_memory().unwrap().is_none());
+            assert!(launch.capture_shared_memory("kvm").unwrap().is_none());
             assert!(launch.memory_backing_file(&opt).is_none());
             assert_eq!(
                 fs_err::read_dir(fixture.directory.path()).unwrap().count(),
@@ -141,14 +141,14 @@ fn cold_capture_retains_automatic_backing_and_exact_handle_checks() {
     opt.memory.size = Some(vmm_cli::MemorySize(4096));
     opt.microvm.snapshot_destination = Some(directory.path().join("B"));
     let config = launch_config("init=/test");
-    let launch = MicrovmLaunch::new(
+    let mut launch = MicrovmLaunch::new(
         &opt,
         &config,
         MicrovmResources::default(),
         MicrovmRestore::default(),
     )
     .unwrap();
-    assert!(launch.capture_shared_memory().unwrap().is_some());
+    assert!(launch.capture_shared_memory("kvm").unwrap().is_some());
     let path = launch.memory_backing_file(&opt).unwrap();
     assert!(
         path.file_name()
@@ -192,5 +192,43 @@ fn destination_checks_do_not_depend_on_automatic_memory() {
             )
             .is_err()
         );
+    }
+}
+
+#[test]
+fn cli_cold_mapping_uses_resolved_backend_and_automatic_provenance() {
+    for backend in ["kvm", "mshv", "whp"] {
+        for explicit in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut opt = Options::try_parse_from(["openvmm", "--machine", "microvm"]).unwrap();
+            opt.memory.size = Some(vmm_cli::MemorySize(4096));
+            opt.microvm.snapshot_destination = Some(directory.path().join("B"));
+            if explicit {
+                opt.memory.file = Some(directory.path().join("explicit"));
+            }
+            let mut launch = MicrovmLaunch::new(
+                &opt,
+                &launch_config("init=/test"),
+                MicrovmResources::default(),
+                MicrovmRestore::default(),
+            )
+            .unwrap();
+            launch.capture_shared_memory(backend).unwrap().unwrap();
+            let private = cfg!(target_os = "linux") && backend == "kvm" && !explicit;
+            assert_eq!(launch.private_cold_memory(), private);
+            let backing = launch.take_in_place_memory();
+            assert_eq!(backing.is_some(), private);
+            if let Some(mut backing) = backing {
+                use std::io::Seek;
+                assert!(backing.fresh_sparse);
+                let Some(CaptureMemory::ColdPrivateFile { handle, .. }) = &launch.capture_memory
+                else {
+                    panic!("private provenance missing")
+                };
+                let mut observer = handle;
+                backing.file.seek(std::io::SeekFrom::Start(17)).unwrap();
+                assert_eq!(observer.stream_position().unwrap(), 0);
+            }
+        }
     }
 }

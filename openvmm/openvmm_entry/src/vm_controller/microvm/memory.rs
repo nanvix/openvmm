@@ -18,6 +18,78 @@ use std::sync::atomic::Ordering;
 const CHUNK_SIZE: usize = 4 * 1024 * 1024;
 const ZERO_PAGE_SIZE: usize = 4096;
 
+#[derive(Debug, thiserror::Error)]
+#[error("in-place RAM capture failed; source cannot resume: {0:#}")]
+pub(super) struct InPlaceMemoryCaptureError(#[source] anyhow::Error);
+
+pub(super) async fn overlay_worker_memory(
+    vm_rpc: &mesh::Sender<VmRpc>,
+    observer: &File,
+    memory: u64,
+    pause: Option<&Path>,
+) -> anyhow::Result<openvmm_helpers::snapshot::memory_overlay::MemoryOverlayReceipt> {
+    let result: anyhow::Result<_> = async {
+        let overlay = openvmm_defs::profile::ProfileSpan::start();
+        let stats = vm_rpc
+            .call_failable(
+                VmRpc::OverlayMemoryInPlace,
+                openvmm_defs::rpc::MemoryOverlayRequest {
+                    pause_after_batch: pause
+                        .map(|path| {
+                            path.to_str()
+                                .context("overlay pause path must be UTF-8")
+                                .map(str::to_owned)
+                        })
+                        .transpose()?,
+                },
+            )
+            .await?;
+        anyhow::ensure!(
+            stats.punched_pages <= stats.private_pages
+                && stats.skipped_zero_pages <= stats.private_pages - stats.punched_pages
+                && stats.private_pages <= memory / 4096,
+            "worker returned invalid in-place overlay counters"
+        );
+        overlay.complete(
+            "capture",
+            "memory_overlay_in_place",
+            openvmm_defs::profile::ProfileCounters {
+                logical_bytes: Some(memory),
+                written_bytes: Some(
+                    (stats.private_pages - stats.punched_pages - stats.skipped_zero_pages) * 4096,
+                ),
+                written_pages: Some(stats.private_pages),
+                punched_pages: Some(stats.punched_pages),
+                skipped_zero_pages: Some(stats.skipped_zero_pages),
+                punch_operations: Some(stats.punch_operations),
+                punch_duration_ns: Some(stats.punch_duration_ns),
+                ..Default::default()
+            },
+        );
+        tracing::info!(
+            punch_operations = stats.punch_operations,
+            punch_duration_ns = stats.punch_duration_ns,
+            skipped_zero_pages = stats.skipped_zero_pages,
+            "completed in-place RAM overlay"
+        );
+        let flush = openvmm_defs::profile::ProfileSpan::start();
+        let receipt = openvmm_helpers::snapshot::memory_overlay::MemoryOverlayReceipt::observe(
+            stats, observer,
+        )?;
+        flush.complete(
+            "capture",
+            "memory_handle_flush",
+            openvmm_defs::profile::ProfileCounters {
+                logical_bytes: Some(memory),
+                ..Default::default()
+            },
+        );
+        Ok(receipt)
+    }
+    .await;
+    result.map_err(|error| InPlaceMemoryCaptureError(error).into())
+}
+
 pub(super) async fn export_worker_memory(
     parent: &Path,
     memory: u64,

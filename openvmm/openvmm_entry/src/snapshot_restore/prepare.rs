@@ -22,6 +22,7 @@ pub(crate) struct PreparedSnapshotRestore {
     pub(crate) restore_time: Option<microvm::TimeAbiRestore>,
     pub(crate) copy_on_write: bool,
     pub(crate) claimed: Option<ClaimedSnapshot>,
+    pub(crate) in_place_memory: Option<openvmm_defs::worker::InPlaceMemoryBacking>,
 }
 
 pub(crate) struct MemoryRestoreOptions<'a> {
@@ -125,6 +126,10 @@ pub(crate) fn prepare_snapshot_restore_for_config(
         );
     }
 
+    #[cfg(target_os = "linux")]
+    if memory.mode == SnapshotMemoryRestoreMode::DirectClaimed {
+        snapshot.preflight_private_memory(crate::system_page_size())?;
+    }
     let (memory_file, snapshot, claimed) = if manifest.restore_policy
         == openvmm_helpers::snapshot::format::SNAPSHOT_RESTORE_POLICY_RESUME
     {
@@ -154,7 +159,17 @@ pub(crate) fn prepare_snapshot_restore_for_config(
     );
 
     let cow_section_create = openvmm_defs::profile::ProfileSpan::start();
-    let copy_on_write = memory.mode == SnapshotMemoryRestoreMode::CopyOnWrite;
+    let in_place = memory.mode == SnapshotMemoryRestoreMode::DirectClaimed;
+    let copy_on_write = true;
+    let in_place_memory = if in_place {
+        Some(microvm::MicrovmLaunch::private_memory_backing(
+            memory_file.try_clone()?,
+            expected_memory_size,
+            false,
+        )?)
+    } else {
+        None
+    };
     let shared_memory = if copy_on_write {
         openvmm_helpers::shared_memory::file_to_copy_on_write_memory_fd(memory_file)?
     } else {
@@ -162,7 +177,7 @@ pub(crate) fn prepare_snapshot_restore_for_config(
     };
     cow_section_create.complete(
         "restore",
-        if copy_on_write {
+        if !in_place {
             "cow_section_create"
         } else {
             "direct_claimed_section_create"
@@ -188,6 +203,7 @@ pub(crate) fn prepare_snapshot_restore_for_config(
         restore_time,
         copy_on_write,
         claimed,
+        in_place_memory,
     })
 }
 

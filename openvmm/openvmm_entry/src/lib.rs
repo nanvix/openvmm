@@ -3111,7 +3111,7 @@ async fn run_control_inner(
         let (shared_memory, saved_state) = if opt.restore_snapshot.is_some() {
             let (fd, state_msg) = restore.prepare(&opt, &mut microvm, &source_hypervisor)?;
             (Some(fd), Some(state_msg))
-        } else if let Some(shared_memory) = microvm.capture_shared_memory()? {
+        } else if let Some(shared_memory) = microvm.capture_shared_memory(&source_hypervisor)? {
             (Some(shared_memory), None)
         } else {
             let shared_memory = opt
@@ -3133,8 +3133,11 @@ async fn run_control_inner(
             cfg: vm_config,
             saved_state,
             shared_memory,
-            shared_memory_copy_on_write: restore.shared_memory_copy_on_write,
-            in_place_memory: None,
+            shared_memory_copy_on_write: restore.shared_memory_copy_on_write
+                || microvm.private_cold_memory(),
+            in_place_memory: restore
+                .in_place_memory
+                .or_else(|| microvm.take_in_place_memory()),
             snapshot_restore_guards: restore.guards,
             snapshot_boundary_requests,
             snapshot_ready,

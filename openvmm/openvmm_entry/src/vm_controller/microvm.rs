@@ -36,6 +36,7 @@ pub(crate) struct MicrovmController {
     pub(crate) snapshot_publish_pause: Option<PathBuf>,
     pub(crate) snapshot_publish_pause_before_staging: Option<PathBuf>,
     pub(crate) snapshot_publish_pause_after_rename: Option<PathBuf>,
+    pub(crate) snapshot_memory_overlay_pause: Option<PathBuf>,
     /// Testing-only exporter selection and same-paused-memory verification.
     pub(crate) snapshot_memory_export: crate::cli_args::microvm::SnapshotMemoryExportCli,
     /// Sandbox capture tier of a guest-requested snapshot.
@@ -448,6 +449,20 @@ impl SnapshotBoundaryController<'_> {
                 snapshot_id: guid::Guid::ZERO,
             };
             let saved_state_bytes = mesh::payload::encode(response.saved_state);
+            let overlay_receipt = match capture_memory {
+                CaptureMemory::ColdPrivateFile { handle, .. } => Some(
+                    memory::overlay_worker_memory(self.vm_rpc, handle, self.memory,
+                        self.microvm.snapshot_memory_overlay_pause.as_deref()).await?
+                ),
+                CaptureMemory::RestoredClaimedShared(_) => {
+                    let lease = self.microvm.claimed_snapshot.as_ref()
+                        .context("private capture lost its claimed lease")?;
+                    Some(memory::overlay_worker_memory(self.vm_rpc,
+                        lease.memory_observer_for_capture(&destination)?, self.memory,
+                        self.microvm.snapshot_memory_overlay_pause.as_deref()).await?)
+                }
+                _ => None,
+            };
             let exported_memory = if let CaptureMemory::RestoredWorkerMapping(_) = capture_memory {
                 let export = openvmm_defs::profile::ProfileSpan::start();
                 let parent = destination.parent()
@@ -468,6 +483,7 @@ impl SnapshotBoundaryController<'_> {
                 None
             };
             let (memory_file, owned_memory) = match capture_memory {
+                CaptureMemory::ColdPrivateFile { handle, .. } => (handle, true),
                 CaptureMemory::ColdSharedFile { handle, automatic_file } => {
                     let memory_handle_flush = openvmm_defs::profile::ProfileSpan::start();
                     openvmm_helpers::snapshot::publish::sync_snapshot_artifact(handle, "RAM")?;
@@ -507,10 +523,16 @@ impl SnapshotBoundaryController<'_> {
                 check_source: Some(&check_source),
             };
             let write_result = if matches!(capture_memory, CaptureMemory::RestoredClaimedShared(_)) {
-                openvmm_helpers::snapshot::publish::write_snapshot_from_claimed_memory_and_scratch_files(
+                openvmm_helpers::snapshot::publish::write_snapshot_from_overlaid_claimed_memory_and_scratch_files(
                     &destination, &manifest, &saved_state_bytes,
                     self.microvm.claimed_snapshot.as_ref().context("direct capture lost its claimed RAM lease")?,
                     scratch_file, publication_options,
+                    overlay_receipt.context("private RAM publication requires an overlay receipt")?,
+                )
+            } else if matches!(capture_memory, CaptureMemory::ColdPrivateFile { .. }) {
+                openvmm_helpers::snapshot::publish::write_snapshot_from_overlaid_owned_memory_and_scratch_files(
+                    &destination, &manifest, &saved_state_bytes, memory_file, scratch_file,
+                    publication_options, overlay_receipt.context("private cold publication requires an overlay receipt")?,
                 )
             } else if let Some(lease) = &self.microvm.claimed_snapshot
                 && lease.has_direct_scratch() {
@@ -597,7 +619,8 @@ impl SnapshotBoundaryController<'_> {
             Err(error) => {
                 let write_error =
                     error.downcast_ref::<openvmm_helpers::snapshot::publish::SnapshotWriteError>();
-                if error.is::<openvmm_helpers::snapshot::publish::SnapshotWritebackError>()
+                if error.is::<memory::InPlaceMemoryCaptureError>()
+                    || error.is::<openvmm_helpers::snapshot::publish::SnapshotWritebackError>()
                     || matches!(
                         write_error,
                         Some(openvmm_helpers::snapshot::publish::SnapshotWriteError::Writeback(_))

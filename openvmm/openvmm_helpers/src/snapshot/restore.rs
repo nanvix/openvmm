@@ -82,6 +82,7 @@ pub enum SnapshotMemoryRestoreMode {
 /// the controller and worker until both have torn down.
 pub struct ClaimedSnapshot {
     snapshot: OpenedSnapshot,
+    memory_observer: std::fs::File,
     mode: SnapshotMemoryRestoreMode,
     publication: Option<ExactFilePublication>,
     #[cfg(target_os = "linux")]
@@ -113,10 +114,8 @@ impl ClaimedSnapshot {
 
     fn validate_memory_for_mapping(&self) -> anyhow::Result<()> {
         self.validate_memory_links(1)?;
-        if self.mode == SnapshotMemoryRestoreMode::CopyOnWrite {
-            self.snapshot
-                .validate_memory_generation(self.snapshot.manifest.memory_size_bytes)?;
-        }
+        self.snapshot
+            .validate_memory_generation(self.snapshot.manifest.memory_size_bytes)?;
         Ok(())
     }
 
@@ -153,6 +152,15 @@ impl ClaimedSnapshot {
             .validate_destination(destination)?;
         self.validate_memory_links(1)?;
         Ok(&self.snapshot.memory_file)
+    }
+
+    /// Independent writeback observer; never supplied to a mapping or device.
+    pub fn memory_observer_for_capture(
+        &self,
+        destination: &Path,
+    ) -> anyhow::Result<&std::fs::File> {
+        self.memory_for_capture(destination)?;
+        Ok(&self.memory_observer)
     }
 
     /// Whether the incoming artifact, not the successor policy, owns scratch in place.
@@ -484,6 +492,7 @@ impl OpenedSnapshot {
             "direct-claimed RAM is unsupported on this platform"
         );
         self.lock_instance_files(mode)?;
+        let memory_observer = self.memory_file.try_clone()?;
         let incoming_scratch = self.incoming_scratch();
         #[cfg(target_os = "linux")]
         let (memory_identity, scratch_identity) = {
@@ -523,6 +532,7 @@ impl OpenedSnapshot {
         self.lock_instance_files(mode)?;
         Ok(ClaimedSnapshot {
             snapshot: self,
+            memory_observer,
             mode,
             publication,
             #[cfg(target_os = "linux")]
@@ -566,6 +576,13 @@ impl OpenedSnapshot {
             "snapshot memory duplicate does not refer to the opened generation",
         );
         Ok(duplicate)
+    }
+
+    /// Host-only preclaim eligibility; the worker opens its own pagemap again.
+    #[cfg(target_os = "linux")]
+    pub fn preflight_private_memory(&self, page_size: u32) -> anyhow::Result<()> {
+        super::memory_overlay::preflight_private_memory(&self.memory_file, page_size)?;
+        Ok(())
     }
 
     /// Verifies that the opened memory generation and EOF are unchanged.

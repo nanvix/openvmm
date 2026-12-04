@@ -2,6 +2,24 @@
 // Licensed under the MIT License.
 
 use super::*;
+
+#[test]
+fn claimed_ram_observer_has_an_independent_open_description() {
+    use std::io::Seek;
+    let parent = tempfile::tempdir().unwrap();
+    let (a, _) = write_instance(parent.path(), true);
+    let b = parent.path().join("B");
+    let lease = OpenedSnapshot::open(&a)
+        .unwrap()
+        .claim_instance(SnapshotMemoryRestoreMode::DirectClaimed, Some(&b))
+        .unwrap();
+    let mut writer = lease.duplicate_memory_file_for_mapping().unwrap();
+    let mut observer = lease.memory_observer_for_capture(&b).unwrap();
+    writer.seek(std::io::SeekFrom::Start(17)).unwrap();
+    assert_eq!(observer.stream_position().unwrap(), 0);
+    observer.seek(std::io::SeekFrom::Start(31)).unwrap();
+    assert_eq!(writer.stream_position().unwrap(), 17);
+}
 use crate::snapshot::format::SNAPSHOT_TIER_INSTANCE_CHECKPOINT;
 use crate::snapshot::microvm::paired_scratch_manifest;
 use crate::snapshot::microvm::ram_upper_workload_manifest;
@@ -86,7 +104,7 @@ pub(crate) fn write_instance(
 }
 
 #[test]
-fn direct_claim_precedes_writable_ram_and_ignores_write_timestamps() {
+fn direct_claim_precedes_private_ram_and_checks_generation_until_worker_handoff() {
     let dir = tempfile::tempdir().unwrap();
     let (path, _) = write_instance(dir.path(), false);
     let snapshot = OpenedSnapshot::open(&path).unwrap();
@@ -95,12 +113,14 @@ fn direct_claim_precedes_writable_ram_and_ignores_write_timestamps() {
         .unwrap();
     assert!(path.join(RESUME_CLAIM_FILE_NAME).is_file());
     let memory = lease.duplicate_memory_file_for_mapping().unwrap();
+    lease.duplicate_guards().unwrap();
+    let duplicate = lease.duplicate_memory_file_for_mapping().unwrap();
     memory.write_all_at(b"changed", 0).unwrap();
     memory.set_modified(std::time::UNIX_EPOCH).unwrap();
     memory.sync_all().unwrap();
     lease.validate_memory_links(1).unwrap();
-    lease.duplicate_guards().unwrap();
-    let duplicate = lease.duplicate_memory_file_for_mapping().unwrap();
+    assert!(lease.duplicate_guards().is_err());
+    assert!(lease.duplicate_memory_file_for_mapping().is_err());
     assert_eq!(
         duplicate.metadata().unwrap().ino(),
         memory.metadata().unwrap().ino()

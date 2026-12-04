@@ -200,6 +200,7 @@ impl SnapshotBoundary {
     /// Completes the quiesce call site: flush first, then expose saved state.
     fn finish_quiesce<T>(
         &mut self,
+        shared: bool,
         flush: impl FnOnce() -> anyhow::Result<()>,
         finish: impl FnOnce() -> T,
     ) -> Result<T, openvmm_defs::rpc::SnapshotQuiesceError> {
@@ -210,7 +211,9 @@ impl SnapshotBoundary {
                 RemoteError::new(error),
             ));
         }
-        profile.complete("capture", "mapped_memory_flush", Default::default());
+        if shared {
+            profile.complete("capture", "mapped_memory_flush", Default::default());
+        }
         self.capture_quiesced = true;
         Ok(finish())
     }
@@ -589,6 +592,7 @@ impl LoadedVm {
         };
         let memory_manager = &self.inner.memory_manager;
         self.snapshot_boundary.finish_quiesce(
+            !self.snapshot_restore.private_memory,
             || {
                 memory_manager
                     .flush_shared_file_backing()
@@ -1122,6 +1126,7 @@ mod tests {
         let finished = std::cell::Cell::new(false);
         let error = boundary
             .finish_quiesce(
+                true,
                 || Err(anyhow::anyhow!("injected msync failure")),
                 || finished.set(true),
             )

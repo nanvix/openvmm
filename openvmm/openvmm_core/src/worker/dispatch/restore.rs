@@ -78,6 +78,7 @@ impl RestoreParameters {
         };
         Ok(Self {
             state: SnapshotRestore {
+                private_memory: parameters.shared_memory_copy_on_write,
                 #[cfg(target_os = "linux")]
                 memory_export: memory_export_source(
                     guards.as_ref(),
@@ -161,6 +162,7 @@ fn select_instantiated_vps<T>(
 /// Snapshot-restore state of a [`LoadedVm`].
 #[derive(Default)]
 pub(super) struct SnapshotRestore {
+    pub(super) private_memory: bool,
     /// In-place capture is never an immutable-base M2 export.
     #[cfg(target_os = "linux")]
     pub(super) memory_overlay: Option<InPlaceMemory>,

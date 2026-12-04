@@ -895,6 +895,53 @@ fn shared_ram_and_scratch_writeback_failures_terminate_without_rollback() {
 }
 
 #[test]
+fn overlay_rpc_errors_are_terminal_even_after_remote_error_type_erasure() {
+    block_on(async {
+        let observer = tempfile::tempfile().unwrap();
+        observer.set_len(4096).unwrap();
+        let (send, mut receive) = mesh::channel();
+        let (action, rollbacks) = futures::join!(
+            async {
+                let error = memory::overlay_worker_memory(&send, &observer, 4096, None)
+                    .await
+                    .err()
+                    .unwrap();
+                let mut microvm = MicrovmController::default();
+                let action = SnapshotBoundaryController {
+                    microvm: &mut microvm,
+                    vm_rpc: &send,
+                    memory_backing_file: None,
+                    memory: 4096,
+                    processors: 1,
+                }
+                .finish_guest_snapshot_capture(Path::new("B"), Err(error))
+                .await;
+                drop(send);
+                action
+            },
+            async {
+                let mut rollbacks = 0;
+                while let Some(request) = receive.next().await {
+                    match request {
+                        VmRpc::OverlayMemoryInPlace(rpc) => {
+                            rpc.fail(anyhow::anyhow!("partial overlay failed"))
+                        }
+                        VmRpc::ResumeAfterFailedSnapshot(rpc) => {
+                            rollbacks += 1;
+                            rpc.complete(Ok(()));
+                        }
+                        _ => panic!("unexpected overlay RPC"),
+                    }
+                }
+                rollbacks
+            }
+        );
+        assert!(matches!(action, GuestSnapshotAction::Failed { .. }));
+        assert_eq!(rollbacks, 0);
+    });
+}
+
+#[test]
 fn publication_errors_keep_termination_classification() {
     block_on(async {
         for (error, safe) in [
