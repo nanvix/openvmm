@@ -13,10 +13,15 @@
 //! while the region is mapped. Device regions, whose mappings change while they're mapped, are
 //! refused.
 //!
-//! A range that the guest may not write is a snapshot: hv maps a copy, taken when the range is
-//! mapped. That's coherent only while nothing writes the source, as for ROM, so the source must
-//! stay unchanged while it's mapped. Each copy is logged, with its guest-physical address and
-//! size.
+//! A range that the guest may not write is mapped in place when hvdrv can pin it for reading
+//! alone: memory that the VMM could make writable itself, such as OpenVMM's RAM, and its ROM, which
+//! a memfd backs (hv's `docs/hvdrv.md`). Otherwise hv maps a copy, taken when the range is mapped:
+//! for memory that hvdrv won't pin for reading alone (`EFAULT`), such as a file's mapping or a
+//! sealed memfd, and for memory that a mapping already holds, such as ROM that the guest sees at
+//! two addresses, since hv maps a root frame into a child only once. A copy is a snapshot, coherent
+//! only while nothing writes the source, as for ROM, so the source must stay unchanged while it's
+//! mapped. Each copy is logged, with its guest-physical address and size, and why hv didn't map
+//! the range itself.
 
 // UNSAFETY: Implementing `PartitionMemoryMap::map_range`, whose caller keeps the memory mapped, and
 // copying read-only ranges, which may fault.
@@ -35,9 +40,7 @@ use sparse_mmap::SparseMapping;
 use std::sync::Arc;
 
 /// The ranges that the partition maps, which the instruction emulator accesses in guest memory,
-/// where the others are MMIO. Each range that the guest may not write keeps the copy that hv maps
-/// for it while it's mapped: hvdrv pins memory for writing, which a read-only mapping in the VMM
-/// refuses, as OpenVMM's mappings of ROM are; so hv maps a copy, read only for the guest.
+/// where the others are MMIO. A range that hv maps from a copy keeps the copy while it's mapped.
 ///
 /// A map or unmap call holds the record's lock while it changes hv's mappings too, and the
 /// emulator holds a [`MappingsView`] from its check of an address until its guest-memory access
@@ -53,8 +56,11 @@ pub(crate) struct MappingsView<'a>(RwLockReadGuard<'a, Vec<Mapping>>);
 struct Mapping {
     gpa: u64,
     size: u64,
-    /// The copy that hv maps if the guest may not write the range.
-    copy: Option<SparseMapping>,
+    /// Whether the guest may write the range.
+    writable: bool,
+    /// The copy that hv maps if the guest may not write the range and hv doesn't map it in place,
+    /// which the record holds until the range is unmapped.
+    _copy: Option<SparseMapping>,
 }
 
 impl Mappings {
@@ -73,17 +79,18 @@ impl MappingsView<'_> {
             gpa.checked_sub(mapping.gpa)
                 .is_some_and(|offset| offset < mapping.size)
         });
-        covering.next().map(|mapping| mapping.copy.is_none())
+        covering.next().map(|mapping| mapping.writable)
     }
 }
 
-/// Records the range of `size` bytes mapped at `gpa`, from `copy` if the guest may not write it,
-/// in the record, through its write lock, which the caller has held since before it changed hv's
-/// mappings.
+/// Records the range of `size` bytes mapped at `gpa`, for the guest to write if `writable`, from
+/// `copy` if hv maps one, in the record, through its write lock, which the caller has held since
+/// before it changed hv's mappings.
 fn add(
     mappings: &mut RwLockWriteGuard<'_, Vec<Mapping>>,
     gpa: u64,
     size: usize,
+    writable: bool,
     copy: Option<SparseMapping>,
 ) {
     let size = size as u64;
@@ -96,7 +103,12 @@ fn add(
         }),
         "overlapping mappings"
     );
-    mappings.push(Mapping { gpa, size, copy });
+    mappings.push(Mapping {
+        gpa,
+        size,
+        writable,
+        _copy: copy,
+    });
 }
 
 impl virt::PartitionMemoryMapper for HvPartition {
@@ -113,13 +125,15 @@ impl virt::PartitionMemoryMapper for HvPartition {
 }
 
 impl virt::PartitionMemoryMap for HvPartitionInner {
-    /// Maps the range, or a copy of it if the guest may not write it.
+    /// Maps the range in place, or a copy of it if the guest may not write it and hv doesn't map
+    /// it in place.
     ///
     /// # Safety
     /// The trait's contract, which matches libhv's `map_gpa_range`: the VMM's memory stays
     /// reserved, is neither unmapped nor remapped (this partition doesn't support device memory),
     /// and no Rust reference covers it, until the range is unmapped or the partition goes. A
-    /// read-only range's source must also stay unchanged while it's mapped, since hv maps a copy.
+    /// read-only range's source must also stay unchanged while it's mapped, since hv may map a
+    /// copy.
     unsafe fn map_range(
         &self,
         data: *mut u8,
@@ -132,14 +146,27 @@ impl virt::PartitionMemoryMap for HvPartitionInner {
             writable,
             executable: exec,
         };
-        if writable {
-            let mut mappings = self.mappings.0.write();
-            // SAFETY: The caller keeps the memory reserved, mapped as it is, and unreferenced
-            // until it unmaps the range or drops the partition.
-            unsafe { self.partition.map_gpa_range(data, size, addr, flags)? };
-            add(&mut mappings, addr, size, None);
-            return Ok(());
-        }
+        let mut mappings = self.mappings.0.write();
+        // SAFETY: The caller keeps the memory reserved, mapped as it is, and unreferenced until it
+        // unmaps the range or drops the partition.
+        let error = match unsafe { self.partition.map_gpa_range(data, size, addr, flags) } {
+            Ok(()) => {
+                add(&mut mappings, addr, size, writable, None);
+                return Ok(());
+            }
+            Err(error) if writable => return Err(error.into()),
+            Err(error) => error,
+        };
+        // A failed map leaves nothing mapped, so hv maps a copy instead, whatever the failure: one
+        // that isn't about the memory, such as an overlap, fails the copy's map too, which reports
+        // it.
+        drop(mappings);
+        tracing::info!(
+            gpa = addr,
+            size,
+            error = &error as &dyn std::error::Error,
+            "mapping a read-only range from a copy"
+        );
         let copy = SparseMapping::new(size)?;
         copy.alloc(0, size)?;
         trycopy::initialize_try_copy();
@@ -150,8 +177,7 @@ impl virt::PartitionMemoryMap for HvPartitionInner {
         // SAFETY: The copy stays mapped, unchanged, and unreferenced until `unmap_range` unmaps
         // the range and drops it, or until the partition goes, before the copies.
         unsafe { (self.partition).map_gpa_range(copy.as_ptr().cast(), size, addr, flags)? };
-        add(&mut mappings, addr, size, Some(copy));
-        tracing::info!(gpa = addr, size, "mapped a read-only range from a copy");
+        add(&mut mappings, addr, size, false, Some(copy));
         Ok(())
     }
 

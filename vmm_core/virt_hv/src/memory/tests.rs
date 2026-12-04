@@ -5,11 +5,13 @@ use crate::tests::build;
 use crate::tests::fake_hv;
 use guestmem::GuestMemory;
 use hvdef::Vtl;
+use libhv::hv_abi::hypercall::Status;
 use libhv::hv_abi::memory::Access;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 use pal_async::timer::PolledTimer;
 use sparse_mmap::SparseMapping;
+use std::io;
 use std::sync::mpsc;
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
@@ -118,42 +120,137 @@ async fn unmaps_only_after_the_views_of_the_mappings(driver: DefaultDriver) {
 
 // Test: Map a page that the VMM maps read only, from a memfd, as OpenVMM maps ROM, for the guest
 //       to read and execute, then unmap it.
-// Expected: hv maps a copy of the page, which hvdrv can pin for writing, with the page's content
-//       and the guest's rights, read and execute; the unmap drops the copy.
+// Expected: hv maps the page itself, which hvdrv pins for reading alone, with the guest's rights,
+//       read and execute, and the record says that the guest may not write it; the unmap drops
+//       the mapping.
 #[async_test]
-async fn maps_read_only_memory_from_a_copy(driver: DefaultDriver) {
-    let file = sparse_mmap::alloc_shared_memory(0x1000, "rom").unwrap();
-    let writer = SparseMapping::new(0x1000).unwrap();
-    writer.map_file(0, 0x1000, &file, 0, true).unwrap();
-    writer.write_at(0, b"rom!").unwrap();
-    let rom = SparseMapping::new(0x1000).unwrap();
-    rom.map_file(0, 0x1000, &file, 0, false).unwrap();
+async fn maps_read_only_memory_in_place(driver: DefaultDriver) {
+    let rom = Rom::new();
     let fake = fake_hv();
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
     let (partition, _vps) = build(&driver, &fake, &topology, &[]).await.unwrap();
     let mapper = partition.memory_mapper(Vtl::Vtl0);
 
     // SAFETY: The ROM mapping stays mapped, and unused by the test, while the page is mapped.
-    unsafe {
-        let rom = rom.as_ptr().cast();
-        mapper
-            .map_range(rom, 0x1000, 0xf_0000, false, true)
-            .unwrap();
-    }
+    unsafe { mapper.map_range(rom.ptr(), 0x1000, 0xf_0000, false, true) }.unwrap();
     let id = fake.partitions()[0];
     let [mapping] = fake.mappings(id)[..] else {
         panic!("one mapping expected");
     };
-    assert_ne!(mapping.user_address, rom.as_ptr() as u64);
-    let read_execute = Access::READ.0 | Access::EXECUTE.0;
-    assert_eq!(u64::from(mapping.access), read_execute);
-    // SAFETY: The copy stays mapped, and unchanged, until the unmap below.
-    let copy = unsafe { std::slice::from_raw_parts(mapping.user_address as *const u8, 4) };
-    assert_eq!(copy, b"rom!");
+    assert_eq!(mapping.user_address, rom.ptr() as u64);
+    assert_eq!(u64::from(mapping.access), READ_EXECUTE);
     let writable = partition.inner.mappings.view().writable(0xf_0000);
     assert_eq!(writable, Some(false));
     mapper.unmap_range(0xf_0000, 0x1000).unwrap();
 
     assert!(fake.mappings(id).is_empty());
     assert!(partition.inner.mappings.0.read().is_empty());
+}
+
+// Test: Map the same read-only page at two guest addresses, as ROM that the guest sees twice, then
+//       unmap both.
+// Expected: hv maps the page itself at the first address. It maps a root frame into a child only
+//       once, so the second address gets a copy, with the page's content and the same rights,
+//       which the guest may not write either. The unmaps drop both mappings.
+#[async_test]
+async fn maps_a_copy_of_read_only_memory_that_another_mapping_holds(driver: DefaultDriver) {
+    let rom = Rom::new();
+    let fake = fake_hv();
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let (partition, _vps) = build(&driver, &fake, &topology, &[]).await.unwrap();
+    let mapper = partition.memory_mapper(Vtl::Vtl0);
+
+    // SAFETY: The ROM mapping stays mapped, and unused by the test, while the pages are mapped.
+    unsafe {
+        mapper
+            .map_range(rom.ptr(), 0x1000, 0xf_0000, false, true)
+            .unwrap();
+        mapper
+            .map_range(rom.ptr(), 0x1000, 0xffff_f000, false, true)
+            .unwrap();
+    }
+    let id = fake.partitions()[0];
+    let [first, second] = fake.mappings(id)[..] else {
+        panic!("two mappings expected");
+    };
+    assert_eq!(
+        (first.gpa, first.user_address),
+        (0xf_0000, rom.ptr() as u64)
+    );
+    assert_eq!(second.gpa, 0xffff_f000);
+    assert_ne!(second.user_address, rom.ptr() as u64);
+    assert_eq!(u64::from(second.access), READ_EXECUTE);
+    // SAFETY: The copy stays mapped, and unchanged, until the unmap below.
+    let copy = unsafe { std::slice::from_raw_parts(second.user_address as *const u8, 4) };
+    assert_eq!(copy, b"rom!");
+    let mappings = partition.inner.mappings.view();
+    assert_eq!(mappings.writable(0xf_0000), Some(false));
+    assert_eq!(mappings.writable(0xffff_f000), Some(false));
+    drop(mappings);
+    mapper.unmap_range(0xf_0000, 0x1000).unwrap();
+    mapper.unmap_range(0xffff_f000, 0x1000).unwrap();
+
+    assert!(fake.mappings(id).is_empty());
+    assert!(partition.inner.mappings.0.read().is_empty());
+}
+
+// Test: Make hvdrv fail the next request, as it fails a read-only mapping of memory that it won't
+//       pin for reading alone (a file's mapping, or a sealed memfd), and map a read-only page; then
+//       do the same with a writable page.
+// Expected: hv maps a copy of the read-only page, with its content. The writable page's map fails,
+//       and leaves nothing mapped.
+#[async_test]
+async fn maps_a_copy_of_read_only_memory_that_hvdrv_refuses(driver: DefaultDriver) {
+    let rom = Rom::new();
+    let memory = GuestMemory::allocate(0x1000);
+    let (base, _) = memory.full_mapping().unwrap();
+    let fake = fake_hv();
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let (partition, _vps) = build(&driver, &fake, &topology, &[]).await.unwrap();
+    let mapper = partition.memory_mapper(Vtl::Vtl0);
+
+    // hvdrv refuses such memory itself, with `EFAULT`, so no hypercall's status comes with the
+    // error. The fake fails with an `io::ErrorKind`, and `EFAULT` has none, so another kind stands
+    // in for it: the backend maps a copy whatever the failure.
+    fake.fail_next(io::ErrorKind::PermissionDenied, Status::SUCCESS);
+    // SAFETY: The ROM mapping stays mapped, and unused by the test, while the page is mapped.
+    unsafe { mapper.map_range(rom.ptr(), 0x1000, 0xf_0000, false, true) }.unwrap();
+    let id = fake.partitions()[0];
+    let [mapping] = fake.mappings(id)[..] else {
+        panic!("one mapping expected");
+    };
+    assert_ne!(mapping.user_address, rom.ptr() as u64);
+    // SAFETY: The copy stays mapped, and unchanged, while the test runs.
+    let copy = unsafe { std::slice::from_raw_parts(mapping.user_address as *const u8, 4) };
+    assert_eq!(copy, b"rom!");
+
+    fake.fail_next(io::ErrorKind::PermissionDenied, Status::SUCCESS);
+    // SAFETY: The memory stays allocated, and unused by the test, while the page is mapped.
+    let result = unsafe { mapper.map_range(base, 0x1000, 0x10_0000, true, true) };
+    assert!(result.is_err());
+    assert_eq!(fake.mappings(id).len(), 1);
+    assert_eq!(partition.inner.mappings.view().writable(0x10_0000), None);
+}
+
+/// The guest's rights to read and execute.
+const READ_EXECUTE: u64 = Access::READ.0 | Access::EXECUTE.0;
+
+/// A page of ROM, as OpenVMM maps it: a memfd that holds "rom!", which the VMM maps read only.
+struct Rom(SparseMapping);
+
+impl Rom {
+    fn new() -> Self {
+        let file = sparse_mmap::alloc_shared_memory(0x1000, "rom").unwrap();
+        let writer = SparseMapping::new(0x1000).unwrap();
+        writer.map_file(0, 0x1000, &file, 0, true).unwrap();
+        writer.write_at(0, b"rom!").unwrap();
+        let rom = SparseMapping::new(0x1000).unwrap();
+        rom.map_file(0, 0x1000, &file, 0, false).unwrap();
+        Self(rom)
+    }
+
+    /// The VMM's read-only mapping of the page.
+    fn ptr(&self) -> *mut u8 {
+        self.0.as_ptr().cast()
+    }
 }
