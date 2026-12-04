@@ -237,6 +237,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             mappings: Default::default(),
             gm: config.guest_memory.clone(),
             hv,
+            pics: Default::default(),
         });
         let binders = vps
             .into_iter()
@@ -280,6 +281,10 @@ struct HvPartitionInner {
     /// The HV#1 interface's partition-wide state, if the partition has the interface.
     #[inspect(skip)]
     hv: Option<GlobalHv<1>>,
+    /// The PICs, which the VPs hold while they access them, and while a dropped PIC interrupt
+    /// waits to be ended (`apic::PicPorts`).
+    #[inspect(skip)]
+    pics: Arc<apic::Pics>,
 }
 
 impl virt::Partition for HvPartition {
