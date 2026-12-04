@@ -361,7 +361,10 @@ async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
     ];
     let interrupted = interrupt(0x30).0.into();
     let single_step = PendingDebugException::SINGLE_STEP.into();
-    let names = [events[0], events[2]];
+    let names = [
+        RegisterName::PENDING_INTERRUPTION,
+        RegisterName::PENDING_DEBUG_EXCEPTION,
+    ];
     ap.vp
         .set_registers(&names, &[interrupted, single_step])
         .unwrap();

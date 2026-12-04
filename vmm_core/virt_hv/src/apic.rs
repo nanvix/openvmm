@@ -197,7 +197,7 @@ impl HvProcessor<'_> {
                 // run page, and those that hv would deliver at the VP's next entry.
                 (state.nmi_pending, state.extint_pending) = (false, false);
                 self.vp.run_page().control.injection = PendingInterruption::default();
-                if let Err(error) = self.vp.set_registers(&HV_EVENTS, &[0; 3]) {
+                if let Err(error) = self.vp.set_registers(&HV_EVENTS, &[0; HV_EVENTS.len()]) {
                     return Poll::Ready(Err(dev.fatal_error(Error::Hv(error).into())));
                 }
                 // `x86_init` resets the VP's registers and APIC, and makes an AP wait for a SIPI
@@ -437,7 +437,7 @@ impl HvProcessor<'_> {
     /// or in hv ([`HV_EVENTS`]), needs hv's VP state, which comes with save and restore, so the
     /// activity of a VP that holds one can't be saved yet.
     pub(crate) fn save_activity(&mut self) -> Result<vp::Activity, Error> {
-        let mut events = [0; 3];
+        let mut events = [0; HV_EVENTS.len()];
         self.vp.get_registers(&HV_EVENTS, &mut events)?;
         let [interruption, exception, debug] = events;
         let page = self.vp.run_page();
