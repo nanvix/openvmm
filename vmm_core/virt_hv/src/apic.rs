@@ -377,12 +377,16 @@ impl HvProcessor<'_> {
     /// the guest's handlers still run in service. Reading the ISR selects it for the guest's
     /// reads of the primary's command port, so the IRR is selected again afterwards.
     ///
-    /// The dropped interrupt holds the PICs, from its acknowledge until it's ended here, so `dev`
-    /// must be the devices themselves, not [`PicPorts`].
-    pub(crate) async fn end_dropped_pic_interrupt(&mut self, dev: &impl CpuIo) -> bool {
+    /// The dropped interrupt holds the PICs, from its acknowledge until it's ended here, so this
+    /// reaches them through the run loop's `ports`' devices, which don't hold the PICs again.
+    pub(crate) async fn end_dropped_pic_interrupt<D: CpuIo>(
+        &mut self,
+        ports: &PicPorts<'_, D>,
+    ) -> bool {
         let Some(dropped) = self.apic.dropped_pic.take() else {
             return false;
         };
+        let dev = ports.dev;
         let vp = self.vp_index();
         let line = dropped.vector & PIC_LINE_MASK;
         let mut isr = [0];

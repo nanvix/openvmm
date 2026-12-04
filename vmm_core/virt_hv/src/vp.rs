@@ -245,7 +245,7 @@ impl virt::Processor for HvProcessor<'_> {
                 self.scan(&pic_ports, cx, scan_requested)
             })
             .await?;
-            if self.end_dropped_pic_interrupt(dev).await {
+            if self.end_dropped_pic_interrupt(&pic_ports).await {
                 continue;
             }
             match kick::dispatch(self.vp) {

@@ -741,8 +741,8 @@ async fn leaves_the_other_pics_interrupt_in_service(driver: DefaultDriver) {
 }
 
 /// Raises IRQ `irq` of `dev`'s PIC on a new edge, which LINT0 brings to VP 0, scans the VP, and
-/// ends the PIC interrupt that the scan dropped, if any, as the run loop does. Says whether the
-/// scan dropped one.
+/// ends the PIC interrupt that the scan dropped, if any, through the partition's `PicPorts`, as
+/// the run loop does. Says whether the scan dropped one.
 async fn raise(
     partition: &HvPartition,
     processor: &mut HvProcessor<'_>,
@@ -753,14 +753,20 @@ async fn raise(
     dev.set_irq(irq, true);
     partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
     assert!(matches!(scan(processor, dev), Poll::Ready(Ok(()))));
-    processor.end_dropped_pic_interrupt(dev).await
+    let ports = PicPorts {
+        dev,
+        pics: &partition.inner.pics,
+    };
+    processor.end_dropped_pic_interrupt(&ports).await
 }
 
 // Test: With the primary PIC's vectors from 8, raise IRQ0 through LINT0, in ExtINT mode, to a VP
-//       that can take it, and scan it twice; then end the dropped interrupt, as the run loop does.
+//       that can take it, and scan it twice; then end the dropped interrupt through the
+//       partition's `PicPorts`, as the run loop does.
 // Expected: the first scan drops IRQ0's vector, and holds the partition's PICs, so that no other
 //       VP's access to them comes in between, until the interrupt ends. The second scan returns at
-//       once, without acknowledging again.
+//       once, without acknowledging again. Ending the interrupt doesn't wait for the PICs that it
+//       holds itself.
 #[async_test]
 async fn holds_the_pics_until_a_dropped_interrupt_ends(driver: DefaultDriver) {
     let (partition, mut binder) = one_vp(&driver).await;
@@ -775,7 +781,8 @@ async fn holds_the_pics_until_a_dropped_interrupt_ends(driver: DefaultDriver) {
     let pics = &partition.inner.pics;
     assert!(*pics.held.lock());
     assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
-    assert!(processor.end_dropped_pic_interrupt(&dev).await);
+    let ports = PicPorts { dev: &dev, pics };
+    assert!(processor.end_dropped_pic_interrupt(&ports).await);
     assert!(!*pics.held.lock());
     assert_eq!(*dev.vectors.borrow(), [8]);
 }
