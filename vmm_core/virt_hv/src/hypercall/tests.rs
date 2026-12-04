@@ -42,9 +42,11 @@ const SIGNAL_EVENT: u64 = 0x5d;
 const FAST: u64 = 1 << 16;
 /// A call code that the VMM doesn't serve.
 const UNKNOWN_CALL: u64 = 0x99;
-/// The statuses of an unknown call code and of a connection without a port, as the TLFS numbers
-/// them: `HV_STATUS_INVALID_HYPERCALL_CODE` and `HV_STATUS_INVALID_CONNECTION_ID`.
+/// The statuses of an unknown call code, of a control that the call doesn't take, and of a
+/// connection without a port, as the TLFS numbers them: `HV_STATUS_INVALID_HYPERCALL_CODE`,
+/// `HV_STATUS_INVALID_HYPERCALL_INPUT` and `HV_STATUS_INVALID_CONNECTION_ID`.
 const INVALID_HYPERCALL_CODE: u64 = 0x2;
+const INVALID_HYPERCALL_INPUT: u64 = 0x3;
 const INVALID_CONNECTION_ID: u64 = 0x12;
 /// A flat code segment's attributes: 64-bit (L), and 32-bit (D/B).
 const CS_64: u16 = 0xa09b;
@@ -228,6 +230,27 @@ async fn fails_unknown_calls_and_takes_the_32_bit_convention(driver: DefaultDriv
         assert_eq!(result, (0x1003, 0, 0));
     }
     assert_eq!(*flags.0.lock(), [5, 6]);
+}
+
+// Test: With the HV#1 interface, have VP 0 make a fast HvSignalEvent in compatibility mode, with
+//       VMCALL at 1000h, whose control's high half (EDX = 1) asks for a rep count, which a simple
+//       call doesn't take.
+// Expected: The call fails with HV_STATUS_INVALID_HYPERCALL_INPUT (3) in EDX:EAX: EDX takes the
+//       result's high half, 0 reps completed, in place of the control's 1. RIP moves past the
+//       VMCALL.
+#[async_test]
+async fn returns_32_bit_results_in_edx_and_eax(driver: DefaultDriver) {
+    let (_fake, _id, _partition, mut binder) = one_vp(&driver, true).await;
+    let mut processor = binder.bind().unwrap();
+    let registers = &mut processor.vp.run_page().registers;
+    registers.rip = 0x1000;
+    (registers.gp[RDX], registers.gp[RAX]) = (1, SIGNAL_EVENT | FAST);
+    let compatibility_mode = ExecutionState::CR0_PE | ExecutionState::EFER_LMA;
+    processor.vp.run_page().control.message = vmcall_in(compatibility_mode, CS_32);
+    processor.handle_exit(&Pic::default()).await.unwrap();
+    let registers = &processor.vp.run_page().registers;
+    let result = (registers.rip, registers.gp[RDX], registers.gp[RAX]);
+    assert_eq!(result, (0x1003, 0, INVALID_HYPERCALL_INPUT));
 }
 
 // Test: Have VP 0 make a hypercall without the HV#1 interface, and then from user mode with it.

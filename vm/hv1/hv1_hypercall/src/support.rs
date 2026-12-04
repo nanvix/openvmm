@@ -90,7 +90,8 @@ enum HypercallParseError {
 
 impl From<HypercallParseError> for HvError {
     fn from(err: HypercallParseError) -> Self {
-        tracing::warn!(
+        // The guest controls the input, so it can make every call fail to parse.
+        tracelimit::warn_ratelimited!(
             error = &err as &dyn std::error::Error,
             "hypercall parse failure"
         );
