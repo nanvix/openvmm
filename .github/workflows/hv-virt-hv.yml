@@ -86,7 +86,7 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-      # Also hv1_emulator's tests: virt_hv relies on changes to it, such as the floor on the periods
-      # of periodic synthetic timers.
+      # Also hv1_emulator's and hv1_hypercall's tests: virt_hv relies on changes to them, such as the
+      # floor on the periods of periodic synthetic timers, and the rate-limited parse warning.
       - name: Test
-        run: cargo test --locked -p virt_hv -p hv1_emulator
+        run: cargo test --locked -p virt_hv -p hv1_emulator -p hv1_hypercall
