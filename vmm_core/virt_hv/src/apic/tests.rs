@@ -794,7 +794,7 @@ async fn holds_the_pics_until_a_dropped_interrupt_ends(driver: DefaultDriver) {
     partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
     assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
     let pics = &partition.inner.pics;
-    assert!(pics.holder.lock().is_some());
+    assert_eq!(*pics.holder.lock(), Some(VpIndex::BSP));
     assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
     let ports = PicPorts { dev: &dev, pics };
     assert!(processor.end_dropped_pic_interrupt(&ports).await);
@@ -802,25 +802,26 @@ async fn holds_the_pics_until_a_dropped_interrupt_ends(driver: DefaultDriver) {
     assert_eq!(*dev.vectors.borrow(), [8]);
 }
 
-// Test: Hold the PICs, then hold them again on the same thread, as an access to the PICs through
-//       `PicPorts` would while a dropped interrupt holds them.
-// Expected: the second hold panics, rather than wait for its own thread forever.
+// Test: Hold the PICs for VP 0, then hold them again for VP 0, as an access to the PICs through
+//       `PicPorts` would while the VP's dropped interrupt holds them.
+// Expected: the second hold panics, rather than wait for its own VP forever.
 #[test]
-#[should_panic(expected = "a thread held the PICs twice")]
-fn holding_the_pics_twice_on_a_thread_panics() {
+#[should_panic(expected = "a VP held the PICs twice")]
+fn holding_the_pics_twice_for_a_vp_panics() {
     let pics = Arc::new(Pics::default());
-    let _held = pics.hold();
-    let _again = pics.hold();
+    let _held = pics.hold(VpIndex::BSP);
+    let _again = pics.hold(VpIndex::BSP);
 }
 
-// Test: Hold the PICs, as a dropped interrupt does, and have another thread write a port outside
-//       them, then the secondary PIC's command port, through `PicPorts`; then release the PICs.
+// Test: Hold the PICs for VP 1, as its dropped interrupt does, and have another thread write, for
+//       VP 0, a port outside them, then the secondary PIC's command port, through `PicPorts`;
+//       then release the PICs.
 // Expected: the write outside the PICs goes through at once, and the PIC's waits for the release.
 #[test]
 fn serializes_the_accesses_to_the_pics() {
     let pics = Arc::new(Pics::default());
     let ports = Arc::new(PortWrites::default());
-    let held = pics.hold();
+    let held = pics.hold(VpIndex::new(1));
     let writer = std::thread::spawn({
         let (pics, ports) = (pics.clone(), ports.clone());
         move || {
@@ -869,7 +870,7 @@ fn holds_the_pics_for_the_accesses_that_reach_their_ports() {
         (0xa2, 1, false),
     ];
     for (port, len, reaches) in accesses {
-        let held = dev.hold(port, len).is_some();
+        let held = dev.hold(VpIndex::BSP, port, len).is_some();
         assert_eq!(held, reaches, "{len} bytes at {port:#x}");
     }
 }
