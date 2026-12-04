@@ -130,6 +130,8 @@ impl Hv {
     /// partitions created from now on: a periodic timer that the guest programs with a shorter
     /// period expires at the floor instead, though its count register still reads the guest's
     /// period. Zero keeps the guest's periods. The default is [`DEFAULT_PERIODIC_TIMER_FLOOR`].
+    /// The floor counts in the reference time's 100 ns units, rounded up, and stops just short of
+    /// 2^63 of them (about 29,000 years), past which a timer's due time would wrap.
     ///
     /// The floor is a limitation of hv's v0, until the exits that hv forwards to the VMM get
     /// cheaper. UEFI's SynIC timer driver acknowledges each 10 ms tick before it handles it, and

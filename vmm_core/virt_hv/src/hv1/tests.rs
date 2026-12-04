@@ -3,6 +3,7 @@
 
 use crate::HvPartition;
 use crate::HvProcessorBinder;
+use crate::hv1::PartitionHv1;
 use crate::msr::MsrFault;
 use crate::tests::Pic;
 use crate::tests::ROOT_TSC;
@@ -33,6 +34,7 @@ use virt::x86::vp::AccessVpState;
 use vm_topology::processor::TopologyBuilder;
 use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeKeeper;
+use x86defs::cpuid::Vendor;
 
 const GUEST_OS_ID: u32 = 0x4000_0000;
 const HYPERCALL: u32 = 0x4000_0001;
@@ -332,4 +334,20 @@ async fn fires_periodic_timers_no_faster_than_the_floor(driver: DefaultDriver) {
         let count = processor.read_msr(&dev, STIMER0_COUNT);
         assert!(matches!(count, Ok(100_000)));
     }
+}
+
+// Test: Make the interface with floors that aren't whole 100 ns units, and with the longest
+//       `Duration`.
+// Expected: A floor rounds up to the next unit, so it's never shorter than asked, and the longest
+//       stops just short of 2^63 units, past which a timer's due time would wrap.
+#[test]
+fn rounds_the_floor_up_to_reference_time_units() {
+    let floor = |floor| {
+        let hv = PartitionHv1::new(1, Vendor::INTEL, 1_000_000_000, 0, || 0, floor);
+        hv.periodic_timer_floor
+    };
+    assert_eq!(floor(Duration::from_nanos(1)), 1);
+    assert_eq!(floor(Duration::from_nanos(150)), 2);
+    assert_eq!(floor(Duration::from_millis(50)), 500_000);
+    assert_eq!(floor(Duration::MAX), i64::MAX as u64);
 }

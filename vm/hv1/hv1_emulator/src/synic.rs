@@ -458,7 +458,9 @@ impl ProcessorSynic {
     /// Sets the shortest period, in 100 ns units, at which a periodic timer
     /// expires: one whose count is shorter expires at this period instead,
     /// while its count register keeps the guest's value. Zero, the default,
-    /// keeps every timer's own period. Resets keep the setting.
+    /// keeps every timer's own period. A timer takes the setting when it next
+    /// arms: at a write of its count or configuration, or when it expires and
+    /// rearms. So a backend sets it before the guest runs. Resets keep it.
     ///
     /// A backend whose guest exits are slow can use this to keep a guest's
     /// periodic timer interrupts from coming faster than the guest handles

@@ -137,9 +137,13 @@ impl PartitionHv1 {
             is_ref_time_backed_by_tsc: true,
         });
         let queues = (0..vp_count).map(|_| MessageQueues::new()).collect();
+        // The floor rounds up to the reference time's units, so it's never shorter than asked.
         // Due times wrap around 2^64, so a floor of 2^63 units (29,000 years) or more would make
         // a periodic timer look due at once.
-        let periodic_timer_floor = (periodic_timer_floor.as_nanos() / 100).min(i64::MAX as u128);
+        let periodic_timer_floor = periodic_timer_floor
+            .as_nanos()
+            .div_ceil(100)
+            .min(i64::MAX as u128);
         Self {
             global,
             queues,
