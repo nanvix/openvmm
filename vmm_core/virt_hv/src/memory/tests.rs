@@ -94,8 +94,9 @@ async fn unmaps_only_after_the_views_of_the_mappings(driver: DefaultDriver) {
     let (unmapped_tx, unmapped) = mpsc::channel();
     let unmapper = std::thread::spawn(move || {
         started_tx.send(()).unwrap();
+        let result = mapper.unmap_range(0x10_0000, 0x1000);
         unmapped_tx
-            .send(mapper.unmap_range(0x10_0000, 0x1000).is_ok())
+            .send(result.map_err(|error| format!("{error:#}")))
             .unwrap();
     });
     started.recv().unwrap();
@@ -107,7 +108,9 @@ async fn unmaps_only_after_the_views_of_the_mappings(driver: DefaultDriver) {
     assert_eq!(fake.mappings(id).len(), 1);
     drop(view);
     let result = unmapped.recv_timeout(Duration::from_secs(10));
-    assert_eq!(result, Ok(true), "the unmap still blocks without the view");
+    result
+        .expect("the unmap still blocks without the view")
+        .unwrap();
     unmapper.join().unwrap();
     assert!(fake.mappings(id).is_empty());
     assert_eq!(partition.inner.mappings.view().writable(0x10_0000), None);

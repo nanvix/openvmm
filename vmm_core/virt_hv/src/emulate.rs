@@ -9,8 +9,8 @@
 //! The emulator checks whether the partition maps an address before it accesses guest memory
 //! there. It holds the partition's mappings from that check until it calls the devices, finds an
 //! address unmapped, or ends, so that a concurrent map or unmap call comes before both the check
-//! and the access, or after both. Every call to the devices first drops them, since a device may
-//! map or unmap memory, which waits for them.
+//! and the access, or after both. Every call that reaches a device first drops the emulator's
+//! view of the mappings, since a device may map or unmap memory, which waits for the view.
 
 use crate::memory::MappingsView;
 use crate::vp::HvProcessor;
@@ -106,8 +106,8 @@ struct Emulation<'a, 'b, D> {
     held: &'a RefCell<Option<MappingsView<'b>>>,
 }
 
-/// The devices, for the emulator: each call that reaches a device first drops the mappings that the
-/// emulator holds, since a device may map or unmap memory, which waits for them.
+/// The devices, for the emulator: each call that reaches a device first drops the emulator's view
+/// of the mappings, since a device may map or unmap memory, which waits for the view.
 struct Devices<'a, 'b, D> {
     dev: &'a D,
     held: &'a RefCell<Option<MappingsView<'b>>>,

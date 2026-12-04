@@ -629,10 +629,14 @@ async fn lets_a_device_unmap_memory_during_an_emulation(driver: DefaultDriver) {
         let (unmapped_tx, unmapped_rx) = mpsc::channel();
         let unmapper = std::thread::spawn(move || {
             let result = mapper.unmap_range(VGA.start, VGA.end - VGA.start);
-            unmapped_tx.send(result.is_ok()).unwrap();
+            unmapped_tx
+                .send(result.map_err(|error| format!("{error:#}")))
+                .unwrap();
         });
         let unmapped = unmapped_rx.recv_timeout(Duration::from_secs(10));
-        assert_eq!(unmapped, Ok(true), "the unmap waited for the emulator");
+        unmapped
+            .expect("the unmap still waits for the emulator")
+            .unwrap();
         unmapper.join().unwrap();
     };
     let dev = Devices {
