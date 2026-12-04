@@ -245,8 +245,9 @@ async fn returns_32_bit_results_in_edx_and_eax(driver: DefaultDriver) {
     let registers = &mut processor.vp.run_page().registers;
     registers.rip = 0x1000;
     (registers.gp[RDX], registers.gp[RAX]) = (1, SIGNAL_EVENT | FAST);
-    let compatibility_mode = ExecutionState::CR0_PE | ExecutionState::EFER_LMA;
-    processor.vp.run_page().control.message = vmcall_in(compatibility_mode, CS_32);
+    // Long mode, with a 32-bit code segment: compatibility mode.
+    let long_mode = ExecutionState::CR0_PE | ExecutionState::EFER_LMA;
+    processor.vp.run_page().control.message = vmcall_in(long_mode, CS_32);
     processor.handle_exit(&Pic::default()).await.unwrap();
     let registers = &processor.vp.run_page().registers;
     let result = (registers.rip, registers.gp[RDX], registers.gp[RAX]);
