@@ -34,8 +34,11 @@ use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
+use std::task::Wake;
 use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
@@ -965,8 +968,9 @@ async fn asks_for_windows_while_the_run_page_holds_an_event(driver: DefaultDrive
 
 // Test: With the time running, program VP 0's APIC timer as periodic, with a 5 ns period, shorter
 //       than a scan, then scan the VP while it runs, and while it halts with interrupts off.
-// Expected: every scan returns: it dispatches the running VP, with the timer's interrupt, and the
-//       halted one waits.
+// Expected: every scan returns: it dispatches the running VP, with the timer's interrupt and with
+//       the VP's wake armed, though the scan's poll of the timer used up its timeout, and the wake
+//       comes; and the halted one waits.
 #[async_test]
 async fn a_timer_shorter_than_a_scan_doesnt_hold_it(driver: DefaultDriver) {
     let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
@@ -995,6 +999,19 @@ async fn a_timer_shorter_than_a_scan_doesnt_hold_it(driver: DefaultDriver) {
 
     for _ in 0..100 {
         assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
+        assert!(processor.apic.vmtime.get_timeout().is_some());
+    }
+    // The wake comes, as the kick that ends a running VP's dispatch would.
+    let woken = Arc::new(Woken::default());
+    let waker = Waker::from(woken.clone());
+    let ready = processor.scan(&dev, &mut Context::from_waker(&waker), true);
+    assert!(matches!(ready, Poll::Ready(Ok(()))));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !woken.0.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "the VP's wake didn't come");
+        PolledTimer::new(&driver)
+            .sleep(Duration::from_millis(1))
+            .await;
     }
     assert_eq!(processor.vp.run_page().control.injection, interrupt(0x40));
     processor.vp.run_page().control.injection = PendingInterruption::default();
@@ -1002,6 +1019,16 @@ async fn a_timer_shorter_than_a_scan_doesnt_hold_it(driver: DefaultDriver) {
     processor.apic.halt();
     for _ in 0..100 {
         assert!(scan(&mut processor, &dev).is_pending());
+    }
+}
+
+/// A waker that records that it was woken.
+#[derive(Default)]
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
