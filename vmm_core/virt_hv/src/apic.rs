@@ -43,6 +43,7 @@ use vm_topology::processor::x86::X86VpInfo;
 use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeAccess;
 use x86defs::RFlags;
+use x86defs::apic::ApicRegister;
 
 /// CS's index in the register page's segments.
 const CS: usize = 1;
@@ -451,13 +452,18 @@ impl HvProcessor<'_> {
         apic.access(&mut client).msr_read(msr)
     }
 
-    /// Writes one of the APIC's MSRs.
+    /// Writes one of the APIC's MSRs. The x2APIC's TPR reserves its bits from 8 on, and a write
+    /// that sets any raises #GP, as on hardware, rather than reach CR8, which hv takes only below
+    /// 16.
     pub(crate) fn apic_msr_write(
         &mut self,
         dev: &impl CpuIo,
         msr: u32,
         value: u64,
     ) -> Result<(), MsrError> {
+        if msr == ApicRegister::TPR.x2apic_msr() && value > 0xff {
+            return Err(MsrError::InvalidAccess);
+        }
         let (apic, mut client) = self.apic_client(dev);
         apic.access(&mut client).msr_write(msr, value)
     }
@@ -573,10 +579,13 @@ impl<T: CpuIo> ApicClient for HvApicClient<'_, T> {
     }
 
     // CR8 has no dirty bit in the register page, so it goes through hv's registers; hv then
-    // rewrites the page, where `cr8` and the scan read it. The first failure is the one that the
-    // scan reports.
+    // rewrites the page, where `cr8` and the scan read it. The APIC passes on the TPR's reserved
+    // bits from 8 on, which an xAPIC page write may set and hardware ignores, but hv takes only a
+    // CR8 below 16: CR8 gets the priority class alone. The first failure is the one that the scan
+    // reports.
     fn set_cr8(&mut self, value: u32) {
-        if let Err(error) = (self.vp).set_registers(&[RegisterName::CR8], &[value.into()]) {
+        let class = value & 0xf;
+        if let Err(error) = (self.vp).set_registers(&[RegisterName::CR8], &[class.into()]) {
             self.cr8_error.get_or_insert(error);
         }
     }
