@@ -996,10 +996,189 @@ impl OpenedSnapshotDirectory {
     }
 }
 
+/// An instance-owned file's identity. Writes may change either timestamp.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct InstanceFileIdentity {
+    device: u64,
+    inode: u64,
+    length: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl InstanceFileIdentity {
+    pub(super) fn read(
+        file: &std::fs::File,
+        length: u64,
+        links: u64,
+        description: &str,
+    ) -> anyhow::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("failed to inspect {description}"))?;
+        anyhow::ensure!(
+            metadata.is_file() && metadata.uid() == pal::unix::credentials::effective_user_id(),
+            "{description} must be an owned regular file"
+        );
+        anyhow::ensure!(
+            metadata.len() == length,
+            "{description} length does not match the instance ({length} bytes)"
+        );
+        anyhow::ensure!(
+            metadata.nlink() == links,
+            "{description} requires nlink == {links}, found {}",
+            metadata.nlink()
+        );
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length,
+        })
+    }
+
+    pub(super) fn validate(
+        self,
+        file: &std::fs::File,
+        links: u64,
+        description: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Self::read(file, self.length, links, description)? == self,
+            "{description} instance identity changed"
+        );
+        Ok(())
+    }
+}
+
+/// Retained directories for an exact, no-fallback instance RAM publication.
+pub(super) struct ExactFilePublication {
+    #[cfg(target_os = "linux")]
+    _source_directory: std::fs::File,
+    #[cfg(target_os = "linux")]
+    destination_parent: OpenedSnapshotDirectory,
+}
+
+impl ExactFilePublication {
+    pub(super) fn probe(
+        source: &OpenedSnapshotDirectory,
+        memory: &std::fs::File,
+        destination: &Path,
+    ) -> anyhow::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use nix::fcntl::OFlag;
+            use nix::sys::stat::Mode;
+            use std::os::unix::fs::MetadataExt;
+            use std::sync::atomic::AtomicU64;
+            use std::sync::atomic::Ordering;
+
+            static PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+            let destination_parent = OpenedSnapshotDirectory::open(snapshot_parent(destination))?;
+            let temporary = std::fs::File::from(
+                nix::fcntl::openat(
+                    &source.file,
+                    ".",
+                    OFlag::O_RDWR | OFlag::O_TMPFILE | OFlag::O_CLOEXEC,
+                    Mode::S_IRUSR | Mode::S_IWUSR,
+                )
+                .map_err(nix_error)
+                .context(
+                    "instance publication requires O_TMPFILE in the retained source directory",
+                )?,
+            );
+            anyhow::ensure!(
+                temporary.metadata()?.dev() == memory.metadata()?.dev()
+                    && pal::unix::fs::file_mount_id(&temporary)?
+                        == pal::unix::fs::file_mount_id(memory)?,
+                "instance RAM and link probe are on different devices or mounts"
+            );
+            let name = format!(
+                ".openvmm-instance-link-probe-{}-{}",
+                std::process::id(),
+                PROBE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            );
+            probe_exact_link(
+                &temporary,
+                &destination_parent,
+                &name,
+                create_hard_link_from_handle,
+            )?;
+            Ok(Self {
+                _source_directory: source.file.try_clone()?,
+                destination_parent,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (source, memory, destination);
+            anyhow::bail!("direct-claimed RAM is unsupported on this platform")
+        }
+    }
+
+    pub(super) fn validate_destination(&self, destination: &Path) -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let current = OpenedSnapshotDirectory::open(snapshot_parent(destination))?;
+            let expected = self.destination_parent.file.metadata()?;
+            let actual = current.file.metadata()?;
+            anyhow::ensure!(
+                (expected.dev(), expected.ino()) == (actual.dev(), actual.ino())
+                    && pal::unix::fs::file_mount_id(&self.destination_parent.file)?
+                        == pal::unix::fs::file_mount_id(&current.file)?,
+                "instance publication parent changed after the link probe"
+            );
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = destination;
+            anyhow::bail!("direct-claimed RAM is unsupported on this platform")
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_exact_link(
+    temporary: &std::fs::File,
+    parent: &OpenedSnapshotDirectory,
+    name: &str,
+    link: impl FnOnce(&std::fs::File, &std::fs::File, &str) -> std::io::Result<&'static str>,
+) -> anyhow::Result<()> {
+    tracing::info!(path = %parent.display_path(name).display(), "probing exact instance publication");
+    link(temporary, &parent.file, name).with_context(|| {
+        format!(
+            "instance publication requires exact linkat at {}",
+            parent.display_path(name).display()
+        )
+    })?;
+    let result = parent
+        .open_regular_file(name, "instance link probe")
+        .and_then(|linked| verify_hard_link_identity(temporary, &linked, 0));
+    // The basename was installed exclusively by this probe, outside the source.
+    nix::unistd::unlinkat(&parent.file, name, nix::unistd::UnlinkatFlags::NoRemoveDir)
+        .map_err(nix_error)
+        .with_context(|| {
+            format!(
+                "failed to remove owned instance link probe {}",
+                parent.display_path(name).display()
+            )
+        })?;
+    parent
+        .sync()
+        .context("failed to sync instance link probe cleanup")?;
+    result
+}
+
 #[cfg(target_os = "linux")]
 fn nix_error(error: nix::errno::Errno) -> std::io::Error {
     std::io::Error::from_raw_os_error(error as i32)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod instance_tests;
 
 pub(super) fn open_regular_file(path: &Path, description: &str) -> anyhow::Result<std::fs::File> {
     open_regular_file_impl(path, description, false)

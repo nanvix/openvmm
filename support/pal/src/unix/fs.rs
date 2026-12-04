@@ -5,6 +5,36 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
+/// Returns the Linux mount ID of this exact open descriptor.
+#[cfg(target_os = "linux")]
+pub fn file_mount_id(file: &File) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: All-zero bytes are a valid initial statx output buffer.
+    let mut metadata: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: The descriptor and empty C string are live; statx only writes
+    // the supplied output buffer and retains none of its arguments.
+    let result = unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_MNT_ID,
+            &mut metadata,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if metadata.stx_mask & libc::STATX_MNT_ID == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "STATX_MNT_ID is unavailable",
+        ));
+    }
+    Ok(metadata.stx_mnt_id)
+}
+
 /// Renames `from`, relative to the directory `from_directory`, to `to`,
 /// relative to `to_directory`, in one step, unless something exists at `to`.
 ///
@@ -141,6 +171,23 @@ mod tests {
     use std::io::Seek;
     use std::io::SeekFrom;
     use std::io::Write;
+    #[cfg(target_os = "linux")]
+    use test_with_tracing::test;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_id_is_descriptor_based_across_unlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        let file = File::create_new(&path).unwrap();
+        let mount = file_mount_id(&file).unwrap();
+        assert_eq!(
+            mount,
+            file_mount_id(&File::open(directory.path()).unwrap()).unwrap()
+        );
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(mount, file_mount_id(&file).unwrap());
+    }
 
     fn has_raw_error(error: &io::Error, errors: &[i32]) -> bool {
         error

@@ -33,6 +33,7 @@ use super::fs::validate_directory;
 use super::fs::verify_hard_link_identity;
 use super::fs::write_bytes;
 use super::microvm;
+use super::restore::ClaimedSnapshot;
 use anyhow::Context;
 use std::path::Path;
 use std::path::PathBuf;
@@ -225,11 +226,66 @@ pub fn write_snapshot_from_synced_memory_and_scratch_files(
     )
 }
 
+/// Publishes claimed shared RAM by exact link, never by export or copy.
+///
+/// The lease must have probed this parent before its durable claim. All
+/// writers must be stopped and shared mappings flushed. As for owned RAM,
+/// only a rollback-safe error permits the source to continue.
+pub fn write_snapshot_from_claimed_memory_and_scratch_files(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    saved_state_bytes: &[u8],
+    lease: &ClaimedSnapshot,
+    scratch_file: Option<&std::fs::File>,
+    options: SnapshotPublicationOptions<'_>,
+) -> Result<(), SnapshotWriteError> {
+    let memory = lease.memory_for_capture(dir)?;
+    let flush = openvmm_defs::profile::ProfileSpan::start();
+    memory
+        .sync_all()
+        .context("failed to flush claimed RAM handle")?;
+    flush.complete(
+        "capture",
+        "memory_handle_flush",
+        openvmm_defs::profile::ProfileCounters {
+            logical_bytes: Some(manifest.memory_size_bytes),
+            ..Default::default()
+        },
+    );
+    let result = write_snapshot_with_memory_publication(
+        dir,
+        manifest,
+        saved_state_bytes,
+        memory,
+        scratch_file,
+        MemoryPublication::ClaimedExactFile,
+        options,
+    );
+    match result {
+        Err(SnapshotWriteError::BeforeCommit(error)) => match lease.validate_memory_links(1) {
+            Ok(()) => Err(SnapshotWriteError::BeforeCommit(error)),
+            Err(cleanup_error) => Err(SnapshotWriteError::CleanupUncertain {
+                path: dir.to_owned(),
+                error,
+                cleanup_error,
+            }),
+        },
+        Ok(()) => lease
+            .validate_memory_links(2)
+            .map_err(|error| SnapshotWriteError::Committed {
+                path: dir.to_owned(),
+                error,
+            }),
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MemoryPublication {
     IndependentCopy,
     OwnedExactFile,
     SyncedOwnedExactFile,
+    ClaimedExactFile,
 }
 
 fn write_snapshot_with_memory_publication(
@@ -638,7 +694,10 @@ fn publish_owned_memory_file(
 
     // The caller has stopped all writers. An exported file is already durable;
     // ordinary automatic backing still needs its exact handle flushed here.
-    if memory_publication != MemoryPublication::SyncedOwnedExactFile {
+    if !matches!(
+        memory_publication,
+        MemoryPublication::SyncedOwnedExactFile | MemoryPublication::ClaimedExactFile
+    ) {
         source
             .sync_all()
             .context("failed to flush automatic snapshot RAM handle")?;
@@ -651,7 +710,10 @@ fn publish_owned_memory_file(
     staging.mark_source_memory_alias();
     let method = match create_hard_link_from_handle(source, &directory.file, MEMORY_FILE_NAME) {
         Ok(method) => method,
-        Err(error) if hard_link_is_unsupported(&error) => {
+        Err(error)
+            if memory_publication != MemoryPublication::ClaimedExactFile
+                && hard_link_is_unsupported(&error) =>
+        {
             tracing::info!(
                 error = &error as &dyn std::error::Error,
                 "exact-file snapshot RAM publication is unavailable; using independent copy"
@@ -672,6 +734,11 @@ fn publish_owned_memory_file(
     let linked =
         directory.open_regular_file_for_identity(MEMORY_FILE_NAME, "linked snapshot memory")?;
     verify_hard_link_identity(source, &linked, expected_length)?;
+    #[cfg(target_os = "linux")]
+    if memory_publication == MemoryPublication::ClaimedExactFile {
+        super::fs::InstanceFileIdentity::read(source, expected_length, 2, MEMORY_FILE_NAME)?
+            .validate(&linked, 2, MEMORY_FILE_NAME)?;
+    }
     tracing::info!(
         method,
         logical_bytes = expected_length,
@@ -679,6 +746,9 @@ fn publish_owned_memory_file(
     );
     Ok(())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod claimed_tests;
 
 #[cfg(test)]
 mod tests {
@@ -722,6 +792,7 @@ mod tests {
             while !marker.exists() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(1));
             }
+
             assert!(marker.exists(), "publication did not reach its pause");
             let staging = fs_err::read_dir(directory.path())
                 .unwrap()
