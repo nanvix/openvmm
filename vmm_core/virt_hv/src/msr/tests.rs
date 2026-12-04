@@ -82,11 +82,10 @@ async fn fails_mtrr_writes_that_hv_refuses(driver: DefaultDriver) {
 }
 
 // Test: Read the MSRs that the VMM answers for the CPUID policy and for Linux, write the values
-//       that the CPU takes, and write values that it refuses; then read the APIC base MSR, which
-//       no APIC answers yet.
+//       that the CPU takes, and write values that it refuses.
 // Expected: IA32_MISC_ENABLE has fast strings and no BTS or PEBS, IA32_FEATURE_CONTROL is locked,
 //       and the others read as zero. The CPU's writes succeed. Writes to read-only or locked
-//       MSRs, of a reserved bit, or of a microcode revision, raise #GP, as do the accesses to an
+//       MSRs, of a reserved bit, or of a microcode revision, raise #GP, as does a read of an
 //       unknown MSR.
 #[async_test]
 async fn answers_the_msrs_that_linux_reads(driver: DefaultDriver) {
@@ -115,10 +114,8 @@ async fn answers_the_msrs_that_linux_reads(driver: DefaultDriver) {
             Err(MsrFault::Gp(MsrError::InvalidAccess))
         ));
     }
-    for msr in [0x79, 0x1b] {
-        assert!(matches!(
-            processor.read_msr(&dev, msr),
-            Err(MsrFault::Gp(MsrError::Unknown))
-        ));
-    }
+    assert!(matches!(
+        processor.read_msr(&dev, 0x79),
+        Err(MsrFault::Gp(MsrError::Unknown))
+    ));
 }

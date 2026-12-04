@@ -11,12 +11,17 @@
 #[cfg(test)]
 mod tests;
 
+use crate::Error;
 use crate::HvPartition;
 use crate::HvPartitionInner;
 use crate::vp::HvProcessor;
 use hvdef::Vtl;
 use libhv::hv_abi::register::InterruptState;
+use libhv::hv_abi::register::PendingException;
 use libhv::hv_abi::register::PendingInterruption;
+use libhv::hv_abi::register::RegisterName;
+use libhv::hv_abi::register::SegmentRegister;
+use libhv::hv_abi::run_page::RegisterPage;
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::task::Context;
@@ -26,12 +31,26 @@ use virt::VpIndex;
 use virt::io::CpuIo;
 use virt::irqcon::IoApicRouting;
 use virt::irqcon::MsiRequest;
+use virt::state::StateElement;
+use virt::x86::MsrError;
+use virt::x86::vp;
+use virt_support_apic::ApicClient;
 use virt_support_apic::LocalApic;
 use virt_support_apic::LocalApicSet;
 use vm_topology::processor::x86::X86VpInfo;
+use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeAccess;
 use x86defs::RFlags;
+use x86defs::apic::ApicRegister;
 
+/// CS's index in the register page's segments.
+const CS: usize = 1;
+/// The events that hv delivers at the VP's next entry: one whose delivery an exit interrupted,
+/// and an exception that an exit's handler raised.
+const HV_EVENTS: [RegisterName; 2] = [
+    RegisterName::PENDING_INTERRUPTION,
+    RegisterName::PENDING_EVENT0,
+];
 /// The lowest vector that hv injects as an external interrupt: lower ones are exceptions'.
 const MIN_EXTERNAL_VECTOR: u8 = 16;
 /// The PICs' command ports, which take their EOIs.
@@ -51,6 +70,7 @@ const PIC_CASCADE_LINE: u8 = 2;
 /// A VP's APIC, and the VP's activity that goes with it.
 pub(crate) struct ApicState {
     apic: LocalApic,
+    vp_info: X86VpInfo,
     /// The time, for the APIC's timer.
     vmtime: VmTimeAccess,
     /// HLT halted the VP, which waits for an event.
@@ -62,19 +82,36 @@ pub(crate) struct ApicState {
     /// The vector of a PIC interrupt that the scan dropped, which the run loop then ends in the
     /// PIC.
     dropped_pic_vector: Option<u8>,
+    /// Why hv didn't take the CR8 that a TPR write set, which fails the VP's next scan: the
+    /// APIC's accesses can't fail, and the VP mustn't run with a CR8 that its TPR doesn't match.
+    cr8_error: Option<libhv::Error>,
 }
 
 impl ApicState {
-    pub(crate) fn new(apics: &LocalApicSet, vp: &X86VpInfo, vmtime: VmTimeAccess) -> Self {
-        Self {
-            apic: apics.add_apic(vp, false),
+    /// The APIC of VP `vp`, at reset: in x2APIC mode if the partition's capabilities enable it
+    /// at reset.
+    pub(crate) fn new(
+        apics: &LocalApicSet,
+        vp: &X86VpInfo,
+        vmtime: VmTimeAccess,
+        caps: &virt::PartitionCapabilities,
+    ) -> Result<Self, Error> {
+        let mut apic = apics.add_apic(vp, false);
+        if caps.x2apic_enabled {
+            let base = vp::Apic::at_reset(caps, vp).apic_base;
+            apic.set_apic_base(base).map_err(Error::InvalidApicBase)?;
+        }
+        Ok(Self {
+            apic,
+            vp_info: *vp,
             vmtime,
             halted: false,
             startup_suspend: !vp.base.is_bsp(),
             nmi_pending: false,
             extint_pending: false,
             dropped_pic_vector: None,
-        }
+            cr8_error: None,
+        })
     }
 
     /// Halts the VP, as HLT does, until it has an event.
@@ -130,7 +167,8 @@ impl HvProcessor<'_> {
     /// Prepares the VP's next dispatch with an event from its APIC, and says whether to dispatch:
     /// `Ready(Ok(()))` dispatches the VP, once the run loop has ended the PIC interrupt that the
     /// scan dropped, if any ([`Self::end_dropped_pic_interrupt`]); `Pending` waits for a wake, as
-    /// a halted VP or one that waits for a SIPI does, or for the APIC's timer, through `cx`.
+    /// a halted VP or one that waits for a SIPI does, or for the APIC's timer, through `cx`; and
+    /// `Ready(Err(_))` halts the VP, whose INIT failed, or whose CR8 hv didn't take.
     /// `scan_requested` says whether [`HvVpInner::wake`](crate::vp::HvVpInner::wake) asked for a
     /// scan since the last one.
     pub(crate) fn scan(
@@ -139,6 +177,9 @@ impl HvProcessor<'_> {
         cx: &mut Context<'_>,
         scan_requested: bool,
     ) -> Poll<Result<(), VpHaltReason>> {
+        if let Some(error) = self.apic.cr8_error.take() {
+            return Poll::Ready(Err(dev.fatal_error(Error::SetCr8(error).into())));
+        }
         // `LocalApic::scan`'s `scan_irr`: the first round takes the interrupts that devices and
         // other VPs requested, which the wake reported; later ones wake the VP for another scan.
         let mut scan_irr = scan_requested;
@@ -149,11 +190,30 @@ impl HvProcessor<'_> {
             scan_irr = false;
             state.nmi_pending |= work.nmi;
             state.extint_pending |= work.extint;
-            if work.init || work.sipi.is_some() {
-                let vp = self.vp.index().0;
-                tracelimit::warn_ratelimited!(vp, "INIT and SIPI aren't supported yet");
+            if work.init {
+                // INIT drops a pending NMI or ExtINT, as a reset does, the event that waits in the
+                // run page, and those that hv would deliver at the VP's next entry.
+                (state.nmi_pending, state.extint_pending) = (false, false);
+                self.vp.run_page().control.injection = PendingInterruption::default();
+                if let Err(error) = self.vp.set_registers(&HV_EVENTS, &[0, 0]) {
+                    return Poll::Ready(Err(dev.fatal_error(Error::Hv(error).into())));
+                }
+                // `x86_init` resets the VP's registers and APIC, and makes an AP wait for a SIPI
+                // through its activity, whether it ran before or not; the BSP runs from the reset
+                // vector. It takes the VP's state access, which `&mut HvProcessor` implements, by
+                // reference.
+                let vp_info = self.apic.vp_info;
+                let mut access = &mut *self;
+                if let Err(error) = vp::x86_init(&mut access, &vp_info) {
+                    return Poll::Ready(Err(dev.fatal_error(error.into())));
+                }
+                self.apic.halted = false;
+            }
+            if let Some(vector) = work.sipi {
+                self.sipi(vector);
             }
 
+            let state = &mut *self.apic;
             let page = self.vp.run_page();
             let registers = &page.registers;
             let can_interrupt = !registers.pending_interruption.is_pending()
@@ -290,5 +350,206 @@ impl HvProcessor<'_> {
                 .await;
         }
         true
+    }
+
+    /// Starts a VP that waits for a SIPI in real mode, at the start-up page that `vector` names.
+    /// CS and RIP go to the register page: hv rewrote it when INIT's state went to its registers,
+    /// so the segments that a dirty CS makes hv take with it are INIT's.
+    fn sipi(&mut self, vector: u8) {
+        if !self.apic.startup_suspend {
+            return;
+        }
+        let registers = &mut self.vp.run_page().registers;
+        registers.segments[CS] = SegmentRegister {
+            base: u64::from(vector) << 12,
+            limit: 0xffff,
+            selector: u16::from(vector) << 8,
+            attributes: 0x9b,
+        };
+        registers.rip = 0;
+        registers.dirty |= RegisterPage::DIRTY_SEGMENTS | RegisterPage::DIRTY_INSTRUCTION_POINTER;
+        self.apic.startup_suspend = false;
+        self.apic.halted = false;
+    }
+
+    /// The APIC page's base, while the APIC is enabled in xAPIC mode: the instruction emulator
+    /// sends the VP's accesses to it to the APIC.
+    pub(crate) fn apic_base(&self) -> Option<u64> {
+        self.apic.apic.base_address()
+    }
+
+    /// Reads the APIC page at `address`.
+    pub(crate) fn apic_read(&mut self, dev: &impl CpuIo, address: u64, data: &mut [u8]) {
+        let (apic, mut client) = self.apic_client(dev);
+        apic.access(&mut client).mmio_read(address, data);
+    }
+
+    /// Writes the APIC page at `address`.
+    pub(crate) fn apic_write(&mut self, dev: &impl CpuIo, address: u64, data: &[u8]) {
+        let (apic, mut client) = self.apic_client(dev);
+        apic.access(&mut client).mmio_write(address, data);
+    }
+
+    /// Reads one of the APIC's MSRs: `IA32_APIC_BASE`, or an x2APIC register.
+    pub(crate) fn apic_msr_read(&mut self, dev: &impl CpuIo, msr: u32) -> Result<u64, MsrError> {
+        let (apic, mut client) = self.apic_client(dev);
+        apic.access(&mut client).msr_read(msr)
+    }
+
+    /// Writes one of the APIC's MSRs. The x2APIC's TPR reserves its bits from 8 on, and a write
+    /// that sets any raises #GP, as on hardware, rather than reach CR8, which hv takes only below
+    /// 16.
+    pub(crate) fn apic_msr_write(
+        &mut self,
+        dev: &impl CpuIo,
+        msr: u32,
+        value: u64,
+    ) -> Result<(), MsrError> {
+        if msr == ApicRegister::TPR.x2apic_msr() && value > 0xff {
+            return Err(MsrError::InvalidAccess);
+        }
+        let (apic, mut client) = self.apic_client(dev);
+        apic.access(&mut client).msr_write(msr, value)
+    }
+
+    /// The VP's APIC, and its view of the VP and the partition, for a register access.
+    fn apic_client<'b, T>(&'b mut self, dev: &'b T) -> (&'b mut LocalApic, HvApicClient<'b, T>) {
+        let ApicState {
+            apic,
+            vmtime,
+            cr8_error,
+            ..
+        } = &mut *self.apic;
+        let client = HvApicClient {
+            partition: self.partition,
+            vp: &mut *self.vp,
+            vmtime,
+            cr8_error,
+            dev,
+        };
+        (apic, client)
+    }
+
+    /// The VP's activity: the VMM keeps its run state and pending NMI with its APIC, and hv its
+    /// interrupt state. Saving an event that waits for its delivery, in the run page's injection
+    /// or in hv ([`HV_EVENTS`]), needs hv's VP state, which comes with save and restore, so the
+    /// activity of a VP that holds one can't be saved yet.
+    pub(crate) fn save_activity(&mut self) -> Result<vp::Activity, Error> {
+        let mut events = [0; 2];
+        self.vp.get_registers(&HV_EVENTS, &mut events)?;
+        let [interruption, exception] = events;
+        let page = self.vp.run_page();
+        if page.control.injection.is_pending()
+            || PendingInterruption(interruption as u64).is_pending()
+            || exception & PendingException::PENDING != 0
+        {
+            return Err(Error::NotSupported);
+        }
+        let interrupt_state = page.registers.interrupt_state.0;
+        let state = &*self.apic;
+        Ok(vp::Activity {
+            mp_state: if state.startup_suspend {
+                vp::MpState::WaitForSipi
+            } else if state.halted {
+                vp::MpState::Halted
+            } else {
+                vp::MpState::Running
+            },
+            nmi_pending: state.nmi_pending,
+            nmi_masked: interrupt_state & InterruptState::NMI_MASKED != 0,
+            interrupt_shadow: interrupt_state & InterruptState::INTERRUPT_SHADOW != 0,
+            pending_event: None,
+            pending_interruption: None,
+        })
+    }
+
+    /// Sets the VP's activity, which can't hold pending events, as [`Self::save_activity`] says:
+    /// the events that the VP held, in the run page or in hv, are dropped, as the activity
+    /// replaces them.
+    pub(crate) fn restore_activity(&mut self, value: &vp::Activity) -> Result<(), Error> {
+        if value.pending_event.is_some() || value.pending_interruption.is_some() {
+            return Err(Error::NotSupported);
+        }
+        let (startup_suspend, halted) = match value.mp_state {
+            vp::MpState::Running => (false, false),
+            vp::MpState::WaitForSipi => (true, false),
+            vp::MpState::Halted => (false, true),
+            vp::MpState::Idle => return Err(Error::NotSupported),
+        };
+        let mut interrupt_state = 0;
+        if value.nmi_masked {
+            interrupt_state |= InterruptState::NMI_MASKED;
+        }
+        if value.interrupt_shadow {
+            interrupt_state |= InterruptState::INTERRUPT_SHADOW;
+        }
+        let [interruption, exception] = HV_EVENTS;
+        let names = [RegisterName::INTERRUPT_STATE, interruption, exception];
+        let values = [u128::from(interrupt_state), 0, 0];
+        self.vp.set_registers(&names, &values)?;
+        self.vp.run_page().control.injection = PendingInterruption::default();
+        let state = &mut *self.apic;
+        (state.startup_suspend, state.halted) = (startup_suspend, halted);
+        state.nmi_pending = value.nmi_pending;
+        Ok(())
+    }
+
+    /// The APIC's registers.
+    pub(crate) fn save_apic(&mut self) -> vp::Apic {
+        self.apic.apic.save()
+    }
+
+    /// Sets the APIC's registers.
+    pub(crate) fn restore_apic(&mut self, value: &vp::Apic) -> Result<(), Error> {
+        self.apic
+            .apic
+            .restore(value)
+            .map_err(Error::InvalidApicBase)
+    }
+}
+
+/// The APIC's view of its VP and the partition, for its register accesses.
+struct HvApicClient<'a, T> {
+    partition: &'a HvPartitionInner,
+    vp: &'a mut libhv::Vp,
+    vmtime: &'a VmTimeAccess,
+    cr8_error: &'a mut Option<libhv::Error>,
+    dev: &'a T,
+}
+
+impl<T: CpuIo> ApicClient for HvApicClient<'_, T> {
+    fn cr8(&mut self) -> u32 {
+        self.vp.run_page().registers.cr8 as u32
+    }
+
+    // CR8 has no dirty bit in the register page, so it goes through hv's registers; hv then
+    // rewrites the page, where `cr8` and the scan read it. The APIC passes on the TPR's reserved
+    // bits from 8 on, which an xAPIC page write may set and hardware ignores, but hv takes only a
+    // CR8 below 16: CR8 gets the priority class alone. The first failure is the one that the scan
+    // reports.
+    fn set_cr8(&mut self, value: u32) {
+        let class = value & 0xf;
+        if let Err(error) = (self.vp).set_registers(&[RegisterName::CR8], &[class.into()]) {
+            self.cr8_error.get_or_insert(error);
+        }
+    }
+
+    // hv keeps no APIC base in stage A: the APIC answers the MSR.
+    fn set_apic_base(&mut self, _value: u64) {}
+
+    fn wake(&mut self, vp_index: VpIndex) {
+        self.partition.wake(vp_index);
+    }
+
+    fn eoi(&mut self, vector: u8) {
+        self.dev.handle_eoi(vector.into());
+    }
+
+    fn now(&mut self) -> VmTime {
+        self.vmtime.now()
+    }
+
+    fn pull_offload(&mut self) -> ([u32; 8], [u32; 8]) {
+        unreachable!("hv's stage A offloads no APIC")
     }
 }

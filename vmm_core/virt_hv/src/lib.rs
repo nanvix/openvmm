@@ -76,6 +76,12 @@ pub enum Error {
     /// The backend doesn't support the operation.
     #[error("operation not supported by the hv backend")]
     NotSupported,
+    /// The APIC state names an APIC base that the APIC can't take.
+    #[error("invalid APIC base")]
+    InvalidApicBase(#[source] virt_support_apic::InvalidApicBase),
+    /// hv didn't take the CR8 that a write of the APIC's task priority set.
+    #[error("failed to set CR8 to the APIC's task priority")]
+    SetCr8(#[source] libhv::Error),
 }
 
 /// The hv backend: an open `/dev/hv`, through which the VMM creates and runs its child
@@ -195,7 +201,8 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             let vp = self.partition.create_vp(index)?;
             vp.set_cpuid(&cpuid::vp_entries(&cpuid, &vp_info))?;
             let vmtime = self.config.vmtime.access(format!("vp-{index}"));
-            vps.push((vp, apic::ApicState::new(&apics, &vp_info, vmtime)));
+            let apic = apic::ApicState::new(&apics, &vp_info, vmtime, &caps)?;
+            vps.push((vp, apic));
         }
         self.partition.finalize()?;
 

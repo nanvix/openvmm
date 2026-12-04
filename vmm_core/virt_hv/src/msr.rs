@@ -4,13 +4,14 @@
 //! A child's MSRs outside its partition's MSR policy, which exit to the VMM. hv answers the MSRs
 //! whose state it switches itself (hv-abi's `HANDLEABLE_MSRS`), which a new child's policy holds,
 //! so these are the others:
+//! - the APIC's, which the VMM's APIC answers;
 //! - the MTRRs, which hv keeps in the VP's registers;
 //! - those of the features that the CPUID policy offers but hv doesn't answer, and those that
 //!   Linux reads on any Intel CPU, which the VMM answers as OpenHCL does for its guests:
 //!   `IA32_MISC_ENABLE`, a locked `IA32_FEATURE_CONTROL`, machine checks without banks, microcode
 //!   revision 0, and zero for the platform's MSRs, whose writes it ignores;
-//! - and #GP for the others, as for an MSR that the CPU doesn't implement. Those include the
-//!   APIC's until the VMM has its APIC, and the HV#1 interface's until the VMM emulates it.
+//! - and #GP for the others, as for an MSR that the CPU doesn't implement. Those include the HV#1
+//!   interface's until the VMM emulates it.
 
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,7 @@ use x86defs::X86X_IA32_MSR_PLATFORM_ID;
 use x86defs::X86X_IA32_MSR_PP0_ENERGY_STATUS;
 use x86defs::X86X_IA32_MSR_RAPL_POWER_UNIT;
 use x86defs::X86X_IA32_MSR_SMI_COUNT;
+use x86defs::X86X_MSR_APIC_BASE;
 use x86defs::X86X_MSR_BIOS_UPDT_TRIG;
 use x86defs::X86X_MSR_MC_UPDATE_PATCH_LEVEL;
 use x86defs::X86X_MSR_MCG_CAP;
@@ -46,6 +48,8 @@ use x86defs::X86X_MSR_PLATFORM_INFO;
 use x86defs::X86X_MSR_PPIN_CTL;
 use x86defs::X86X_MSR_UMWAIT_CONTROL;
 use x86defs::X86xMcgStatusRegister;
+use x86defs::apic::X2APIC_MSR_BASE;
+use x86defs::apic::X2APIC_MSR_END;
 use x86defs::vmx::Ia32FeatureControl;
 
 /// The variable-range MTRRs that hv keeps.
@@ -119,7 +123,7 @@ fn mtrr_register(msr: u32) -> Option<RegisterName> {
 
 impl HvProcessor<'_> {
     /// Reads MSR `msr` for the VP.
-    pub(crate) fn read_msr(&mut self, _dev: &impl CpuIo, msr: u32) -> Result<u64, MsrFault> {
+    pub(crate) fn read_msr(&mut self, dev: &impl CpuIo, msr: u32) -> Result<u64, MsrFault> {
         if let Some(register) = mtrr_register(msr) {
             let mut value = [0];
             (self.vp)
@@ -128,6 +132,9 @@ impl HvProcessor<'_> {
             return Ok(value[0] as u64);
         }
         let value = match msr {
+            X86X_MSR_APIC_BASE | X2APIC_MSR_BASE..=X2APIC_MSR_END => {
+                self.apic_msr_read(dev, msr)?
+            }
             X86X_MSR_MTRR_CAP => MTRR_CAP,
             X86X_IA32_MSR_MISC_ENABLE => MISC_ENABLE.into(),
             X86X_IA32_MSR_FEATURE_CONTROL => Ia32FeatureControl::new().with_locked(true).into(),
@@ -143,7 +150,7 @@ impl HvProcessor<'_> {
     /// Writes `value` to MSR `msr` for the VP.
     pub(crate) fn write_msr(
         &mut self,
-        _dev: &impl CpuIo,
+        dev: &impl CpuIo,
         msr: u32,
         value: u64,
     ) -> Result<(), MsrFault> {
@@ -157,6 +164,9 @@ impl HvProcessor<'_> {
             };
         }
         match msr {
+            X86X_MSR_APIC_BASE | X2APIC_MSR_BASE..=X2APIC_MSR_END => {
+                self.apic_msr_write(dev, msr, value)?
+            }
             // Linux clears the microcode revision before it reads it.
             X86X_MSR_MC_UPDATE_PATCH_LEVEL if value == 0 => {}
             X86X_MSR_MCG_STATUS if X86xMcgStatusRegister::from(value).reserved0() == 0 => {}
