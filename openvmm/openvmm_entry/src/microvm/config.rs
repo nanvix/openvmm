@@ -414,7 +414,13 @@ impl<'a> MicrovmConfigBuilder<'a> {
             let file = file
                 .try_clone()
                 .context("failed to duplicate the claimed scratch handle")?;
-            storage.add_microvm_claimed_scratch(file, path)?;
+            let observer = self
+                .restore
+                .claimed_scratch_observer
+                .as_ref()
+                .map(std::fs::File::try_clone)
+                .transpose()?;
+            storage.add_microvm_claimed_scratch(file, path, observer)?;
         }
         if let Some(geometry) = self.restore.absent_scratch {
             storage.add_microvm_absent_scratch(geometry);

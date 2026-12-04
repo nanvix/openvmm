@@ -130,6 +130,8 @@ pub(crate) struct MicrovmRestore {
     /// only after [`OpenedSnapshot::claim_for_restore`] has made the claim
     /// durable.
     pub(crate) claimed_scratch: Option<(std::fs::File, PathBuf)>,
+    /// A separate open description which observes errors the device may consume.
+    pub(crate) claimed_scratch_observer: Option<std::fs::File>,
     /// The captured geometry of a platform snapshot's `distro` block, which
     /// the restore presents over an image that may be shorter.
     pub(crate) distro_capacity: Option<MicrovmSandboxBlockGeometry>,
@@ -254,6 +256,7 @@ pub(crate) fn prepare_restore(
     let mut recapture = None;
     let mut private_scratch_dir = None;
     let mut claimed_scratch = None;
+    let mut claimed_scratch_observer = None;
     let mut distro_capacity = None;
     let mut absent_scratch = None;
     let mut restore_gate_required = false;
@@ -385,6 +388,16 @@ pub(crate) fn prepare_restore(
         )?;
         distro_capacity = blocks.distro_capacity;
         absent_scratch = blocks.absent_scratch;
+        snapshot.lock_instance_files(
+            match opt.microvm.snapshot_memory_restore_mode.unwrap_or_default() {
+                cli_args::microvm::SnapshotMemoryRestoreModeCli::CopyOnWrite => {
+                    openvmm_helpers::snapshot::restore::SnapshotMemoryRestoreMode::CopyOnWrite
+                }
+                cli_args::microvm::SnapshotMemoryRestoreModeCli::DirectClaimed => {
+                    openvmm_helpers::snapshot::restore::SnapshotMemoryRestoreMode::DirectClaimed
+                }
+            },
+        )?;
         if let Some(scratch) = blocks.paired_scratch {
             let restore_mode = if scratch.restore_mode.is_empty() {
                 openvmm_helpers::snapshot::microvm::SNAPSHOT_SCRATCH_RESTORE_PRIVATE_COPY
@@ -398,6 +411,7 @@ pub(crate) fn prepare_restore(
                     snapshot.open_direct_claimed_scratch_file()?,
                     snapshot_dir.join(openvmm_helpers::snapshot::format::SCRATCH_FILE_NAME),
                 ));
+                claimed_scratch_observer = snapshot.duplicate_scratch_observer()?;
             } else {
                 let source = snapshot
                     .open_paired_scratch_file()?
@@ -470,6 +484,7 @@ pub(crate) fn prepare_restore(
         memory_ranges: restore_memory_ranges,
         private_scratch_dir,
         claimed_scratch,
+        claimed_scratch_observer,
         distro_capacity,
         absent_scratch,
     })
@@ -1478,6 +1493,7 @@ pub(crate) mod tests {
             }],
             private_scratch_dir: None,
             claimed_scratch: None,
+            claimed_scratch_observer: None,
             distro_capacity: None,
             absent_scratch: None,
         }

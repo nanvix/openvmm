@@ -9,6 +9,225 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use test_with_tracing::test;
 
+fn direct_scratch_instance(parent: &Path) -> (PathBuf, SnapshotManifest) {
+    let (a, _) = write_instance(parent, true);
+    let mut manifest = crate::snapshot::restore::read_snapshot_manifest(&a).unwrap();
+    manifest
+        .machine_contract
+        .as_mut()
+        .unwrap()
+        .microvm_sandbox_blocks
+        .last_mut()
+        .unwrap()
+        .restore_mode = microvm::SNAPSHOT_SCRATCH_RESTORE_DIRECT_CLAIMED.to_owned();
+    std::fs::write(
+        a.join(MANIFEST_FILE_NAME),
+        mesh::payload::encode(manifest.clone()),
+    )
+    .unwrap();
+    (a, manifest)
+}
+
+#[test]
+fn incoming_direct_scratch_links_with_cow_or_direct_ram_despite_successor_policy() {
+    for mode in [
+        SnapshotMemoryRestoreMode::CopyOnWrite,
+        SnapshotMemoryRestoreMode::DirectClaimed,
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (a, mut manifest) = direct_scratch_instance(directory.path());
+        let b = directory.path().join("B");
+        let opened = OpenedSnapshot::open(&a).unwrap();
+        opened.lock_instance_files(mode).unwrap();
+        let scratch = opened.open_direct_claimed_scratch_file().unwrap();
+        let lease = opened.claim_instance(mode, Some(&b)).unwrap();
+        scratch.write_all_at(&[0x5c; 512], 0).unwrap();
+        scratch.set_modified(std::time::UNIX_EPOCH).unwrap();
+        lease.validate_scratch_links(1).unwrap();
+        for block in &mut manifest
+            .machine_contract
+            .as_mut()
+            .unwrap()
+            .microvm_sandbox_blocks
+        {
+            block.identity = vec![0x22; 16];
+        }
+        manifest
+            .machine_contract
+            .as_mut()
+            .unwrap()
+            .microvm_sandbox_blocks
+            .last_mut()
+            .unwrap()
+            .restore_mode = microvm::SNAPSHOT_SCRATCH_RESTORE_PRIVATE_COPY.to_owned();
+        if mode == SnapshotMemoryRestoreMode::DirectClaimed {
+            write_snapshot_from_claimed_memory_and_scratch_files(
+                &b,
+                &manifest,
+                b"successor",
+                &lease,
+                Some(&scratch),
+                Default::default(),
+            )
+            .unwrap();
+        } else {
+            let export = tempfile::tempfile_in(directory.path()).unwrap();
+            export.set_len(manifest.memory_size_bytes).unwrap();
+            export.sync_all().unwrap();
+            write_snapshot_from_claimed_scratch_and_synced_memory_files(
+                &b,
+                &manifest,
+                b"successor",
+                &export,
+                &lease,
+                Some(&scratch),
+                Default::default(),
+            )
+            .unwrap();
+            assert_ne!(
+                std::fs::metadata(a.join(MEMORY_FILE_NAME)).unwrap().ino(),
+                std::fs::metadata(b.join(MEMORY_FILE_NAME)).unwrap().ino()
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(a.join(SCRATCH_FILE_NAME)).unwrap().ino(),
+            std::fs::metadata(b.join(SCRATCH_FILE_NAME)).unwrap().ino()
+        );
+        assert_eq!(
+            std::fs::read(b.join(SCRATCH_FILE_NAME)).unwrap(),
+            vec![0x5c; 512]
+        );
+        lease.validate_scratch_links(2).unwrap();
+        let error = OpenedSnapshot::open(&b)
+            .unwrap()
+            .lock_instance_files(mode)
+            .unwrap_err();
+        assert!(error.to_string().contains("nlink == 1"), "{error:#}");
+    }
+}
+
+#[test]
+fn scratch_only_alias_cleanup_uncertainty_is_terminal() {
+    let directory = tempfile::tempdir().unwrap();
+    let (a, manifest) = direct_scratch_instance(directory.path());
+    let b = directory.path().join("B");
+    let opened = OpenedSnapshot::open(&a).unwrap();
+    let attached = opened.open_direct_claimed_scratch_file().unwrap();
+    let lease = opened
+        .claim_instance(SnapshotMemoryRestoreMode::CopyOnWrite, Some(&b))
+        .unwrap();
+    let scratch = lease
+        .scratch_for_capture(&b, Some(&attached))
+        .unwrap()
+        .unwrap();
+    let memory = tempfile::tempfile_in(directory.path()).unwrap();
+    memory.set_len(manifest.memory_size_bytes).unwrap();
+    let mut staging = stage_snapshot(
+        &b,
+        &manifest,
+        b"state",
+        &memory,
+        Some(scratch),
+        Some(scratch),
+        MemoryPublication::IndependentCopy,
+    )
+    .unwrap();
+    assert!(!staging.source_memory_alias && staging.source_scratch_alias);
+    staging.inject_directory_removal_failure = true;
+    let error = staging.rollback(anyhow::anyhow!("injected scratch-only alias failure"));
+    assert!(matches!(error, SnapshotWriteError::CleanupUncertain { .. }));
+    assert!(!error.is_rollback_safe());
+}
+
+#[test]
+fn cold_external_scratch_is_copied_even_when_successor_policy_is_direct() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, manifest) = direct_scratch_instance(directory.path());
+    let memory = tempfile::tempfile_in(directory.path()).unwrap();
+    memory.set_len(manifest.memory_size_bytes).unwrap();
+    let scratch = tempfile::tempfile_in(directory.path()).unwrap();
+    scratch.set_len(512).unwrap();
+    write_snapshot_from_owned_memory_and_scratch_files(
+        &directory.path().join("B"),
+        &manifest,
+        b"state",
+        &memory,
+        Some(&scratch),
+        Default::default(),
+    )
+    .unwrap();
+    assert_ne!(
+        scratch.metadata().unwrap().ino(),
+        std::fs::metadata(directory.path().join("B").join(SCRATCH_FILE_NAME))
+            .unwrap()
+            .ino()
+    );
+}
+
+#[test]
+fn source_loss_at_staging_rolls_back_both_aliases_and_after_rename_preserves_b() {
+    for committed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, manifest) = direct_scratch_instance(dir.path());
+        let b = dir.path().join("B");
+        let marker = dir.path().join("pause");
+        let opened = OpenedSnapshot::open(&a).unwrap();
+        opened
+            .lock_instance_files(SnapshotMemoryRestoreMode::DirectClaimed)
+            .unwrap();
+        let attached = opened.open_direct_claimed_scratch_file().unwrap();
+        let lease = opened
+            .claim_instance(SnapshotMemoryRestoreMode::DirectClaimed, Some(&b))
+            .unwrap();
+        let alive = std::sync::atomic::AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            let publication = scope.spawn(|| {
+                let check = || {
+                    anyhow::ensure!(alive.load(Ordering::SeqCst), "lost writer");
+                    Ok(())
+                };
+                let options = if committed {
+                    SnapshotPublicationOptions {
+                        pause_after_commit: Some(&marker),
+                        check_source: Some(&check),
+                        ..Default::default()
+                    }
+                } else {
+                    SnapshotPublicationOptions {
+                        pause_before_commit: Some(&marker),
+                        check_source: Some(&check),
+                        ..Default::default()
+                    }
+                };
+                write_snapshot_from_claimed_memory_and_scratch_files(
+                    &b,
+                    &manifest,
+                    b"state",
+                    &lease,
+                    Some(&attached),
+                    options,
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !marker.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(marker.exists());
+            alive.store(false, Ordering::SeqCst);
+            let error = publication.join().unwrap().unwrap_err();
+            assert_eq!(error.is_committed(), committed);
+            assert_eq!(b.exists(), committed);
+            lease
+                .validate_memory_links(if committed { 2 } else { 1 })
+                .unwrap();
+            lease
+                .validate_scratch_links(if committed { 2 } else { 1 })
+                .unwrap();
+            assert_eq!(error.is_rollback_safe(), !committed);
+        });
+    }
+}
+
 #[test]
 fn shared_ram_and_scratch_sync_failures_stay_non_retryable_after_cleanup() {
     for artifact in ["RAM", "scratch"] {
@@ -86,6 +305,7 @@ fn unexpected_link_counts_reclassify_failed_and_committed_publication() {
                     None,
                     SnapshotPublicationOptions {
                         pause_before_commit: Some(&marker),
+                        ..Default::default()
                     },
                 )
             });
@@ -188,6 +408,7 @@ fn direct_ram_rollback_removes_and_syncs_staged_alias() {
         None,
         SnapshotPublicationOptions {
             pause_before_commit: Some(&marker),
+            ..Default::default()
         },
     )
     .unwrap_err();
@@ -251,6 +472,7 @@ fn uncertain_direct_alias_cleanup_is_terminal() {
         &manifest,
         b"successor",
         lease.memory_for_capture(&b).unwrap(),
+        None,
         None,
         MemoryPublication::ClaimedExactFile,
     )

@@ -17,6 +17,60 @@ pub(crate) const PARENT_GENERATION: [u8; 16] = [0x11; 16];
 pub(crate) const NEXT_GENERATION: [u8; 16] = [0x22; 16];
 pub(crate) const MEMORY_SIZE: u64 = 128 << 20;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn instance_scratch_checks_precede_private_copy_materialization() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for held in [false, true] {
+        let fixture = RecaptureFixture::new(Some(SnapshotTierCli::InstanceCheckpoint), false, None);
+        let scratch = fixture.source.join("scratch.img");
+        let holder = std::fs::File::open(&scratch).unwrap();
+        if held {
+            holder.try_lock().unwrap();
+        } else {
+            std::fs::hard_link(&scratch, fixture.directory.path().join("alias")).unwrap();
+        }
+        let mut opt = fixture.options();
+        let snapshot = fixture.opened();
+        let permissions = std::fs::metadata(fixture.directory.path())
+            .unwrap()
+            .permissions();
+        std::fs::set_permissions(
+            fixture.directory.path(),
+            std::fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        let result = prepare_restore(&mut opt, Some(&snapshot));
+        std::fs::set_permissions(fixture.directory.path(), permissions).unwrap();
+        let error = result.err().unwrap();
+        assert!(
+            error.to_string().contains(if held {
+                "locked by another holder"
+            } else {
+                "nlink == 1"
+            }),
+            "{error:#}"
+        );
+        assert!(!fixture.source.join("resume.claim").exists());
+        assert!(
+            !opt.microvm
+                .microvm_sandbox_block
+                .iter()
+                .any(|block| block.role == MicrovmSandboxBlockRole::Scratch)
+        );
+        assert!(
+            !std::fs::read_dir(fixture.directory.path())
+                .unwrap()
+                .any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".openvmm-private-scratch-"))
+        );
+    }
+}
+
 pub(crate) struct RecaptureFixture {
     pub(crate) directory: tempfile::TempDir,
     pub(crate) source: PathBuf,

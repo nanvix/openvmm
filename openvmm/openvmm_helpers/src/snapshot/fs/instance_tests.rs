@@ -8,6 +8,25 @@ use crate::snapshot::restore::claimed_tests::write_instance;
 use test_with_tracing::test;
 
 #[test]
+fn direct_scratch_probe_refuses_another_mount_without_naming_source_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, _) = write_instance(dir.path(), false);
+    let directory = OpenedSnapshotDirectory::open(&a).unwrap();
+    let memory = std::fs::File::open(a.join("memory.bin")).unwrap();
+    let scratch = std::fs::File::open("/proc/self/mountinfo").unwrap();
+    let error =
+        ExactFilePublication::probe(&directory, &memory, Some(&scratch), &dir.path().join("B"))
+            .err()
+            .unwrap();
+    assert!(
+        error.to_string().contains("scratch and link probe"),
+        "{error:#}"
+    );
+    assert_eq!(std::fs::read_dir(&a).unwrap().count(), 3);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn probe_creates_unnamed_file_through_retained_source_not_parent() {
     use std::os::unix::fs::PermissionsExt;
 

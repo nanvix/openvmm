@@ -50,6 +50,12 @@ pub struct SnapshotPublicationOptions<'a> {
     /// Testing only: create this marker after staging is synced, then wait
     /// for its removal or 60 seconds before committing the rename.
     pub pause_before_commit: Option<&'a Path>,
+    /// Testing only: pause after flush but before any staging is allocated.
+    pub pause_before_staging: Option<&'a Path>,
+    /// Testing only: pause after rename, before the final parent sync.
+    pub pause_after_commit: Option<&'a Path>,
+    /// Refuse publication once the execution owner is known to have failed.
+    pub check_source: Option<&'a dyn Fn() -> anyhow::Result<()>>,
 }
 
 /// Checks that `dir` can receive a new snapshot. The destination must not
@@ -187,9 +193,12 @@ pub fn write_snapshot_from_memory_and_scratch_files(
         dir,
         manifest,
         saved_state_bytes,
-        memory_file,
+        PublicationMemory {
+            file: memory_file,
+            mode: MemoryPublication::IndependentCopy,
+        },
         scratch_file,
-        MemoryPublication::IndependentCopy,
+        None,
         options,
     )
 }
@@ -216,9 +225,12 @@ pub fn write_snapshot_from_owned_memory_and_scratch_files(
         dir,
         manifest,
         saved_state_bytes,
-        memory_file,
+        PublicationMemory {
+            file: memory_file,
+            mode: MemoryPublication::OwnedExactFile,
+        },
         scratch_file,
-        MemoryPublication::OwnedExactFile,
+        None,
         options,
     )
 }
@@ -241,9 +253,12 @@ pub fn write_snapshot_from_synced_memory_and_scratch_files(
         dir,
         manifest,
         saved_state_bytes,
-        memory_file,
+        PublicationMemory {
+            file: memory_file,
+            mode: MemoryPublication::SyncedOwnedExactFile,
+        },
         scratch_file,
-        MemoryPublication::SyncedOwnedExactFile,
+        None,
         options,
     )
 }
@@ -262,27 +277,109 @@ pub fn write_snapshot_from_claimed_memory_and_scratch_files(
     options: SnapshotPublicationOptions<'_>,
 ) -> Result<(), SnapshotWriteError> {
     let memory = lease.memory_for_capture(dir)?;
-    let flush = openvmm_defs::profile::ProfileSpan::start();
-    sync_snapshot_artifact(memory, "RAM")?;
-    flush.complete(
-        "capture",
-        "memory_handle_flush",
-        openvmm_defs::profile::ProfileCounters {
-            logical_bytes: Some(manifest.memory_size_bytes),
-            ..Default::default()
+    write_claimed_snapshot(
+        dir,
+        manifest,
+        saved_state_bytes,
+        PublicationMemory {
+            file: memory,
+            mode: MemoryPublication::ClaimedExactFile,
         },
-    );
+        lease,
+        scratch_file,
+        options,
+    )
+}
+
+/// Publishes a fresh synced CoW RAM export alongside incoming direct scratch.
+pub fn write_snapshot_from_claimed_scratch_and_synced_memory_files(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    saved_state_bytes: &[u8],
+    memory: &std::fs::File,
+    lease: &ClaimedSnapshot,
+    scratch_file: Option<&std::fs::File>,
+    options: SnapshotPublicationOptions<'_>,
+) -> Result<(), SnapshotWriteError> {
+    if !lease.has_direct_scratch() {
+        return Err(anyhow::anyhow!(
+            "claimed scratch publication requires incoming direct scratch"
+        )
+        .into());
+    }
+    write_claimed_snapshot(
+        dir,
+        manifest,
+        saved_state_bytes,
+        PublicationMemory {
+            file: memory,
+            mode: MemoryPublication::SyncedOwnedExactFile,
+        },
+        lease,
+        scratch_file,
+        options,
+    )
+}
+
+fn write_claimed_snapshot(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    saved_state_bytes: &[u8],
+    memory: PublicationMemory<'_>,
+    lease: &ClaimedSnapshot,
+    scratch_file: Option<&std::fs::File>,
+    options: SnapshotPublicationOptions<'_>,
+) -> Result<(), SnapshotWriteError> {
+    let direct_scratch = lease.scratch_for_capture(dir, scratch_file)?;
+    if memory.mode == MemoryPublication::ClaimedExactFile {
+        let flush = openvmm_defs::profile::ProfileSpan::start();
+        sync_snapshot_artifact(memory.file, "RAM")?;
+        flush.complete(
+            "capture",
+            "memory_handle_flush",
+            openvmm_defs::profile::ProfileCounters {
+                logical_bytes: Some(manifest.memory_size_bytes),
+                ..Default::default()
+            },
+        );
+    }
+    if let Some(scratch) = direct_scratch {
+        let flush = openvmm_defs::profile::ProfileSpan::start();
+        sync_snapshot_artifact(scratch, "scratch")?;
+        flush.complete(
+            "capture",
+            "scratch_handle_flush",
+            openvmm_defs::profile::ProfileCounters {
+                logical_bytes: microvm::paired_scratch_block(manifest).map(|block| block.length),
+                ..Default::default()
+            },
+        );
+    }
     let result = write_snapshot_with_memory_publication(
         dir,
         manifest,
         saved_state_bytes,
         memory,
         scratch_file,
-        MemoryPublication::ClaimedExactFile,
+        direct_scratch,
         options,
     );
+    let validate = |committed: bool| {
+        lease.validate_memory_links(
+            if committed && memory.mode == MemoryPublication::ClaimedExactFile {
+                2
+            } else {
+                1
+            },
+        )?;
+        lease.validate_scratch_links(if committed && direct_scratch.is_some() {
+            2
+        } else {
+            1
+        })
+    };
     match result {
-        Err(SnapshotWriteError::BeforeCommit(error)) => match lease.validate_memory_links(1) {
+        Err(SnapshotWriteError::BeforeCommit(error)) => match validate(false) {
             Ok(()) => Err(SnapshotWriteError::BeforeCommit(error)),
             Err(cleanup_error) => Err(SnapshotWriteError::CleanupUncertain {
                 path: dir.to_owned(),
@@ -290,12 +387,10 @@ pub fn write_snapshot_from_claimed_memory_and_scratch_files(
                 cleanup_error,
             }),
         },
-        Ok(()) => lease
-            .validate_memory_links(2)
-            .map_err(|error| SnapshotWriteError::Committed {
-                path: dir.to_owned(),
-                error,
-            }),
+        Ok(()) => validate(true).map_err(|error| SnapshotWriteError::Committed {
+            path: dir.to_owned(),
+            error,
+        }),
         Err(error) => Err(error),
     }
 }
@@ -308,35 +403,62 @@ enum MemoryPublication {
     ClaimedExactFile,
 }
 
+#[derive(Clone, Copy)]
+struct PublicationMemory<'a> {
+    file: &'a std::fs::File,
+    mode: MemoryPublication,
+}
+
 fn write_snapshot_with_memory_publication(
     dir: &Path,
     manifest: &SnapshotManifest,
     saved_state_bytes: &[u8],
-    memory_file: &std::fs::File,
+    memory: PublicationMemory<'_>,
     scratch_file: Option<&std::fs::File>,
-    memory_publication: MemoryPublication,
+    direct_scratch: Option<&std::fs::File>,
     options: SnapshotPublicationOptions<'_>,
 ) -> Result<(), SnapshotWriteError> {
+    if let Some(check) = options.check_source {
+        check()?;
+    }
+    if let Some(marker) = options.pause_before_staging {
+        pause_snapshot_publication(marker, Duration::from_secs(60), options.check_source)?;
+    }
     let mut staging = stage_snapshot(
         dir,
         manifest,
         saved_state_bytes,
-        memory_file,
+        memory.file,
         scratch_file,
-        memory_publication,
+        direct_scratch,
+        memory.mode,
     )?;
     if let Some(marker) = options.pause_before_commit
-        && let Err(error) = pause_snapshot_publication(marker, Duration::from_secs(60))
+        && let Err(error) =
+            pause_snapshot_publication(marker, Duration::from_secs(60), options.check_source)
     {
         return Err(staging.rollback(error));
     }
     let commit = openvmm_defs::profile::ProfileSpan::start();
+    if let Some(check) = options.check_source
+        && let Err(error) = check()
+    {
+        return Err(staging.rollback(error));
+    }
     if let Err(error) =
         ensure_path_absent(dir, "snapshot destination").and_then(|()| staging.publish(dir))
     {
         return Err(staging.rollback(error));
     }
     commit.complete("capture", "publication_commit", Default::default());
+    if let Some(marker) = options.pause_after_commit {
+        pause_snapshot_publication(marker, Duration::from_secs(60), options.check_source).map_err(
+            |error| SnapshotWriteError::Committed {
+                path: dir.to_owned(),
+                error,
+            },
+        )?;
+    }
 
     let parent = snapshot_parent(dir);
     let parent_sync = openvmm_defs::profile::ProfileSpan::start();
@@ -348,11 +470,18 @@ fn write_snapshot_with_memory_publication(
     Ok(())
 }
 
-fn pause_snapshot_publication(marker: &Path, timeout: Duration) -> anyhow::Result<()> {
+fn pause_snapshot_publication(
+    marker: &Path,
+    timeout: Duration,
+    check_source: Option<&dyn Fn() -> anyhow::Result<()>>,
+) -> anyhow::Result<()> {
     fs_err::File::create_new(marker)
         .context("failed to create snapshot publication pause marker")?;
     let start = Instant::now();
     loop {
+        if let Some(check) = check_source {
+            check()?;
+        }
         match fs_err::symlink_metadata(marker) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -374,6 +503,7 @@ fn stage_snapshot(
     saved_state_bytes: &[u8],
     memory_file: &std::fs::File,
     scratch_file: Option<&std::fs::File>,
+    direct_scratch: Option<&std::fs::File>,
     memory_publication: MemoryPublication,
 ) -> Result<StagingDirectory, SnapshotWriteError> {
     validate_manifest_header(manifest)?;
@@ -429,13 +559,31 @@ fn stage_snapshot(
             (Some(scratch), Some(scratch_file)) => {
                 let scratch_path = staging.path().join(SCRATCH_FILE_NAME);
                 let scratch_publish = openvmm_defs::profile::ProfileSpan::start();
-                copy_exact(
-                    scratch_file,
-                    &scratch_path,
-                    scratch.length,
-                    "scratch backing file",
-                    "snapshot scratch",
-                )?;
+                if let Some(exact) = direct_scratch {
+                    let directory = OpenedSnapshotDirectory::open_for_publication(staging.path())?;
+                    staging.source_scratch_alias = true;
+                    create_hard_link_from_handle(exact, &directory.file, SCRATCH_FILE_NAME)
+                        .context("failed to exact-link directly claimed scratch")?;
+                    let linked = directory
+                        .open_regular_file_for_identity(SCRATCH_FILE_NAME, "linked scratch")?;
+                    verify_hard_link_identity(exact, &linked, scratch.length)?;
+                    #[cfg(target_os = "linux")]
+                    super::fs::InstanceFileIdentity::read(
+                        exact,
+                        scratch.length,
+                        2,
+                        SCRATCH_FILE_NAME,
+                    )?
+                    .validate(&linked, 2, SCRATCH_FILE_NAME)?;
+                } else {
+                    copy_exact(
+                        scratch_file,
+                        &scratch_path,
+                        scratch.length,
+                        "scratch backing file",
+                        "snapshot scratch",
+                    )?;
+                }
                 scratch_publish.complete(
                     "capture",
                     "publication_scratch",
@@ -497,6 +645,7 @@ fn stage_snapshot(
 struct StagingDirectory {
     path: Option<PathBuf>,
     source_memory_alias: bool,
+    source_scratch_alias: bool,
     /// Whether the staging directory may hold a manifest, which makes it a
     /// snapshot that restore can open.
     staged_manifest: bool,
@@ -524,6 +673,7 @@ impl StagingDirectory {
                     return Ok(Self {
                         path: Some(path),
                         source_memory_alias: false,
+                        source_scratch_alias: false,
                         staged_manifest: false,
                         #[cfg(test)]
                         inject_cleanup_failure: false,
@@ -577,8 +727,8 @@ impl StagingDirectory {
         };
         // What remains is safe to leave behind a resumed source only when it
         // is neither a snapshot that restore can open, which would start a
-        // second copy of the source, nor an alias to its live RAM.
-        if self.source_memory_alias || self.staged_manifest {
+        // second copy of the source, nor an alias to its live RAM or scratch.
+        if self.source_memory_alias || self.source_scratch_alias || self.staged_manifest {
             return SnapshotWriteError::CleanupUncertain {
                 path: self
                     .path
@@ -631,6 +781,7 @@ impl StagingDirectory {
         sync_directory(&parent).context("failed to flush snapshot staging cleanup")?;
         self.path = None;
         self.source_memory_alias = false;
+        self.source_scratch_alias = false;
         Ok(())
     }
 }
@@ -667,6 +818,7 @@ impl Drop for StagingDirectory {
                 tracing::error!(
                     error = &error as &dyn std::error::Error,
                     source_memory_alias = self.source_memory_alias,
+                    source_scratch_alias = self.source_scratch_alias,
                     staged_manifest = self.staged_manifest,
                     path = %path.display(),
                     "failed to remove dropped snapshot staging directory"
@@ -810,6 +962,7 @@ mod tests {
                     None,
                     SnapshotPublicationOptions {
                         pause_before_commit: Some(&marker),
+                        ..Default::default()
                     },
                 )
             });
@@ -840,7 +993,7 @@ mod tests {
         let marker = directory.path().join("pause");
         let timeout = Duration::from_millis(30);
         let start = Instant::now();
-        pause_snapshot_publication(&marker, timeout).unwrap();
+        pause_snapshot_publication(&marker, timeout, None).unwrap();
         assert!(start.elapsed() >= timeout);
         assert!(marker.is_file());
     }
@@ -861,6 +1014,7 @@ mod tests {
             None,
             SnapshotPublicationOptions {
                 pause_before_commit: Some(&marker),
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1264,6 +1418,7 @@ mod tests {
             b"state",
             &memory_file,
             None,
+            None,
             MemoryPublication::OwnedExactFile,
         )
         .unwrap();
@@ -1306,6 +1461,7 @@ mod tests {
             b"state",
             &memory_file,
             None,
+            None,
             MemoryPublication::IndependentCopy,
         )
         .unwrap();
@@ -1342,6 +1498,7 @@ mod tests {
             &test_manifest(),
             b"state",
             &memory_file,
+            None,
             None,
             MemoryPublication::IndependentCopy,
         )
@@ -1555,6 +1712,7 @@ mod tests {
             &test_manifest(),
             b"state",
             &memory_file,
+            None,
             None,
             MemoryPublication::IndependentCopy,
         )

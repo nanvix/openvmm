@@ -393,6 +393,14 @@ pub struct MicrovmCli {
         requires = "snapshot_destination"
     )]
     pub x_snapshot_publish_pause: Option<PathBuf>,
+    /// pause before staging a snapshot (testing only)
+    #[clap(long, value_name = "PATH", hide = true, requires = "snapshot_destination",
+        conflicts_with_all = ["x_snapshot_publish_pause", "x_snapshot_publish_pause_after_rename"])]
+    pub x_snapshot_publish_pause_before_staging: Option<PathBuf>,
+    /// pause after the snapshot rename (testing only)
+    #[clap(long, value_name = "PATH", hide = true, requires = "snapshot_destination",
+        conflicts_with_all = ["x_snapshot_publish_pause", "x_snapshot_publish_pause_before_staging"])]
+    pub x_snapshot_publish_pause_after_rename: Option<PathBuf>,
 
     /// select or verify the recapture RAM exporter (testing only)
     #[clap(
@@ -990,6 +998,11 @@ impl Options {
                     && self.microvm.microvm_lifecycle.is_none()
                     && self.microvm.microvm_report.is_none()
                     && self.microvm.x_snapshot_publish_pause.is_none()
+                    && self
+                        .microvm
+                        .x_snapshot_publish_pause_before_staging
+                        .is_none()
+                    && self.microvm.x_snapshot_publish_pause_after_rename.is_none()
                     && self.microvm.x_snapshot_memory_export.is_none()
                     && self.microvm.snapshot_memory_restore_mode.is_none()
                     && self.microvm.x_snapshot_restore_pause_after_claim.is_none()

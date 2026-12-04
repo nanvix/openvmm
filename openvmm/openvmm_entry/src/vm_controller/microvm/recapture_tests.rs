@@ -852,29 +852,44 @@ fn shared_ram_and_scratch_writeback_failures_terminate_without_rollback() {
             .unwrap_err();
             let (vm_rpc, mut requests) = mesh::channel();
             let mut microvm = MicrovmController::default();
-            let mut controller = SnapshotBoundaryController {
-                microvm: &mut microvm,
-                vm_rpc: &vm_rpc,
-                memory_backing_file: None,
-                memory: 4096,
-                processors: 1,
-            };
             let error = if nested {
                 anyhow::Error::new(SnapshotWriteError::Writeback(error))
             } else {
                 anyhow::Error::new(error)
             };
-            let action = controller
-                .finish_guest_snapshot_capture(Path::new("B"), Err(error))
-                .await;
+            let (action, rollbacks) = futures::join!(
+                async {
+                    let action = SnapshotBoundaryController {
+                        microvm: &mut microvm,
+                        vm_rpc: &vm_rpc,
+                        memory_backing_file: None,
+                        memory: 4096,
+                        processors: 1,
+                    }
+                    .finish_guest_snapshot_capture(Path::new("B"), Err(error))
+                    .await;
+                    drop(vm_rpc);
+                    action
+                },
+                async {
+                    let mut count = 0;
+                    while let Some(request) = requests.next().await {
+                        let VmRpc::ResumeAfterFailedSnapshot(rpc) = request else {
+                            panic!("unexpected writeback recovery RPC");
+                        };
+                        count += 1;
+                        rpc.complete(Err(mesh::error::RemoteError::new(anyhow::anyhow!(
+                            "unexpected rollback"
+                        ))));
+                    }
+                    count
+                }
+            );
             let GuestSnapshotAction::Failed { error } = action else {
                 panic!("writeback failure must terminate, not resume");
             };
             assert!(error.contains(artifact) && error.contains("cannot be retried safely"));
-            assert!(
-                requests.try_recv().is_err(),
-                "writeback must not request rollback"
-            );
+            assert_eq!(rollbacks, 0, "writeback must not request rollback");
         }
     });
 }

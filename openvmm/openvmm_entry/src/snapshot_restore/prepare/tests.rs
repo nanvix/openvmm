@@ -9,6 +9,50 @@ use test_with_tracing::test;
 
 #[cfg(target_os = "linux")]
 #[test]
+fn scratch_links_are_rechecked_after_claim_before_worker_handoff() {
+    let fixture = RecaptureFixture::new(Some(SnapshotTierCli::InstanceCheckpoint), false, None);
+    let marker = fixture.directory.path().join("after-claim");
+    let snapshot = OpenedSnapshot::open(&fixture.source).unwrap();
+    let memory = fixture.manifest.memory_size_bytes;
+    std::thread::scope(|scope| {
+        let prepared = scope.spawn(|| {
+            prepare_snapshot_restore_for_config(
+                snapshot,
+                memory,
+                memory,
+                1,
+                None,
+                MemoryRestoreOptions {
+                    mode: SnapshotMemoryRestoreMode::DirectClaimed,
+                    destination: None,
+                    pause_after_claim: Some(&marker),
+                },
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(marker.exists());
+        std::fs::hard_link(
+            fixture.source.join("scratch.img"),
+            fixture.directory.path().join("alias"),
+        )
+        .unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        let error = prepared.join().unwrap().err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("scratch.img requires nlink == 1"),
+            "{error:#}"
+        );
+        assert!(fixture.source.join("resume.claim").exists());
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn direct_ram_is_claimed_before_mapping_and_worker_guards_retain_the_lock() {
     let fixture = RecaptureFixture::new(Some(SnapshotTierCli::InstanceCheckpoint), true, None);
     let marker = fixture.directory.path().join("after-claim");

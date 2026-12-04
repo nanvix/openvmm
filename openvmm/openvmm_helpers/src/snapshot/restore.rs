@@ -48,6 +48,22 @@ pub struct OpenedSnapshot {
     state_bytes: Vec<u8>,
     #[cfg(target_os = "linux")]
     instance_scratch: Option<std::fs::File>,
+    #[cfg(target_os = "linux")]
+    instance_files: std::sync::OnceLock<InstanceFiles>,
+}
+
+#[cfg(target_os = "linux")]
+struct InstanceFiles {
+    memory: std::fs::File,
+    memory_identity: InstanceFileIdentity,
+    scratch: Option<(std::fs::File, InstanceFileIdentity)>,
+    memory_mode: SnapshotMemoryRestoreMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IncomingScratch {
+    Private,
+    DirectClaimed,
 }
 
 /// How a restore maps its exact RAM artifact.
@@ -70,6 +86,9 @@ pub struct ClaimedSnapshot {
     publication: Option<ExactFilePublication>,
     #[cfg(target_os = "linux")]
     memory_identity: InstanceFileIdentity,
+    #[cfg(target_os = "linux")]
+    scratch_identity: Option<InstanceFileIdentity>,
+    incoming_scratch: IncomingScratch,
 }
 
 impl ClaimedSnapshot {
@@ -104,6 +123,7 @@ impl ClaimedSnapshot {
     /// Duplicates the retained generation and lock descriptions for the worker.
     pub fn duplicate_guards(&self) -> anyhow::Result<openvmm_defs::worker::SnapshotRestoreGuards> {
         self.validate_memory_for_mapping()?;
+        self.validate_scratch_links(1)?;
         Ok(openvmm_defs::worker::SnapshotRestoreGuards {
             directory: self.snapshot.directory.file.try_clone()?,
             manifest: self.snapshot.manifest_file.try_clone()?,
@@ -133,6 +153,62 @@ impl ClaimedSnapshot {
             .validate_destination(destination)?;
         self.validate_memory_links(1)?;
         Ok(&self.snapshot.memory_file)
+    }
+
+    /// Whether the incoming artifact, not the successor policy, owns scratch in place.
+    pub fn has_direct_scratch(&self) -> bool {
+        self.incoming_scratch == IncomingScratch::DirectClaimed
+    }
+
+    /// Revalidates exact scratch ownership without comparing timestamps.
+    pub fn validate_scratch_links(&self, links: u64) -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(identity) = self.scratch_identity {
+            identity.validate(
+                self.snapshot
+                    .instance_scratch
+                    .as_ref()
+                    .context("claimed scratch handle is missing")?,
+                links,
+                SCRATCH_FILE_NAME,
+            )?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = links;
+        Ok(())
+    }
+
+    /// Returns only explicitly incoming direct scratch and checks the attached FD.
+    pub fn scratch_for_capture(
+        &self,
+        destination: &Path,
+        attached: Option<&std::fs::File>,
+    ) -> anyhow::Result<Option<&std::fs::File>> {
+        if !self.has_direct_scratch() {
+            return Ok(None);
+        }
+        self.publication
+            .as_ref()
+            .context("scratch publication was not probed before claim")?
+            .validate_destination(destination)?;
+        #[cfg(target_os = "linux")]
+        {
+            self.validate_scratch_links(1)?;
+            let identity = self
+                .scratch_identity
+                .context("direct scratch identity is missing")?;
+            identity.validate(
+                attached.context("direct scratch attachment is missing")?,
+                1,
+                SCRATCH_FILE_NAME,
+            )?;
+            Ok(self.snapshot.instance_scratch.as_ref())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = attached;
+            anyhow::bail!("exact direct scratch publication is unsupported on this platform")
+        }
     }
 }
 
@@ -190,6 +266,8 @@ impl OpenedSnapshot {
             state_bytes,
             #[cfg(target_os = "linux")]
             instance_scratch,
+            #[cfg(target_os = "linux")]
+            instance_files: std::sync::OnceLock::new(),
         })
     }
 
@@ -225,6 +303,14 @@ impl OpenedSnapshot {
 
     /// Opens the paired scratch artifact relative to this snapshot generation.
     pub fn open_paired_scratch_file(&self) -> anyhow::Result<Option<std::fs::File>> {
+        #[cfg(target_os = "linux")]
+        if let Some(files) = self.instance_files.get() {
+            return files
+                .scratch
+                .as_ref()
+                .map(|(file, _)| file.try_clone().map_err(anyhow::Error::from))
+                .transpose();
+        }
         open_paired_scratch_file_in_directory(&self.directory, &self.manifest)
     }
 
@@ -243,6 +329,21 @@ impl OpenedSnapshot {
         );
         let scratch = microvm::paired_scratch_block(&self.manifest)
             .context("paired snapshot is missing scratch.img")?;
+        #[cfg(target_os = "linux")]
+        if let Some(files) = self.instance_files.get() {
+            anyhow::ensure!(
+                self.incoming_scratch() == IncomingScratch::DirectClaimed,
+                "incoming scratch is not direct-claimed"
+            );
+            let (file, identity) = files
+                .scratch
+                .as_ref()
+                .context("instance scratch handle is missing")?;
+            identity.validate(file, 1, SCRATCH_FILE_NAME)?;
+            return file
+                .try_clone()
+                .context("failed to duplicate locked direct scratch");
+        }
         let file = self.directory.open_file_with_length_for_writing(
             SCRATCH_FILE_NAME,
             scratch.length,
@@ -261,6 +362,111 @@ impl OpenedSnapshot {
         Ok(file)
     }
 
+    fn incoming_scratch(&self) -> IncomingScratch {
+        if microvm::paired_scratch_block(&self.manifest).is_some_and(|scratch| {
+            scratch.restore_mode == microvm::SNAPSHOT_SCRATCH_RESTORE_DIRECT_CLAIMED
+        }) {
+            IncomingScratch::DirectClaimed
+        } else {
+            IncomingScratch::Private
+        }
+    }
+
+    /// Locks and validates instance files before any private scratch reads.
+    /// It does not claim or authorize a mapping/device.
+    pub fn lock_instance_files(&self, mode: SnapshotMemoryRestoreMode) -> anyhow::Result<()> {
+        if self.manifest.restore_policy != SNAPSHOT_RESTORE_POLICY_RESUME {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.instance_files.get().is_none() {
+                let identity = InstanceFileIdentity::read(
+                    &self.memory_file,
+                    self.manifest.memory_size_bytes,
+                    1,
+                    MEMORY_FILE_NAME,
+                )?;
+                let memory = if mode == SnapshotMemoryRestoreMode::DirectClaimed {
+                    self.directory.open_file_with_length_for_writing(
+                        MEMORY_FILE_NAME,
+                        self.manifest.memory_size_bytes,
+                        MEMORY_FILE_NAME,
+                    )?
+                } else {
+                    self.directory
+                        .open_regular_file(MEMORY_FILE_NAME, MEMORY_FILE_NAME)?
+                };
+                identity.validate(&memory, 1, MEMORY_FILE_NAME)?;
+                memory
+                    .try_lock()
+                    .context("instance memory.bin is locked by another holder")?;
+                let scratch = if let Some(original) = &self.instance_scratch {
+                    let length = microvm::paired_scratch_block(&self.manifest)
+                        .context("scratch contract is missing")?
+                        .length;
+                    let identity =
+                        InstanceFileIdentity::read(original, length, 1, SCRATCH_FILE_NAME)?;
+                    original
+                        .try_lock()
+                        .context("instance scratch.img is locked by another holder")?;
+                    let file = if self.incoming_scratch() == IncomingScratch::DirectClaimed {
+                        self.directory.open_file_with_length_for_writing(
+                            SCRATCH_FILE_NAME,
+                            length,
+                            SCRATCH_FILE_NAME,
+                        )?
+                    } else {
+                        self.directory.open_file_with_length(
+                            SCRATCH_FILE_NAME,
+                            length,
+                            SCRATCH_FILE_NAME,
+                        )?
+                    };
+                    identity.validate(&file, 1, SCRATCH_FILE_NAME)?;
+                    Some((file, identity))
+                } else {
+                    None
+                };
+                self.instance_files
+                    .set(InstanceFiles {
+                        memory,
+                        memory_identity: identity,
+                        scratch,
+                        memory_mode: mode,
+                    })
+                    .map_err(|_| anyhow::anyhow!("instance ownership was prepared concurrently"))?;
+            }
+            let files = self
+                .instance_files
+                .get()
+                .context("instance ownership is missing")?;
+            anyhow::ensure!(
+                files.memory_mode == mode,
+                "incoming RAM mode changed after ownership preparation"
+            );
+            files
+                .memory_identity
+                .validate(&files.memory, 1, MEMORY_FILE_NAME)?;
+            let current = self
+                .directory
+                .open_regular_file(MEMORY_FILE_NAME, MEMORY_FILE_NAME)?;
+            files
+                .memory_identity
+                .validate(&current, 1, MEMORY_FILE_NAME)?;
+            if let Some((file, identity)) = &files.scratch {
+                identity.validate(file, 1, SCRATCH_FILE_NAME)?;
+                let current = self
+                    .directory
+                    .open_regular_file(SCRATCH_FILE_NAME, SCRATCH_FILE_NAME)?;
+                identity.validate(&current, 1, SCRATCH_FILE_NAME)?;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = mode;
+        Ok(())
+    }
+
     /// Locks owned instance files RAM first, probes exact publication if
     /// requested, and only then durably claims this opened generation.
     pub fn claim_instance(
@@ -277,71 +483,72 @@ impl OpenedSnapshot {
             mode == SnapshotMemoryRestoreMode::CopyOnWrite,
             "direct-claimed RAM is unsupported on this platform"
         );
+        self.lock_instance_files(mode)?;
+        let incoming_scratch = self.incoming_scratch();
         #[cfg(target_os = "linux")]
-        let memory_identity = {
-            let identity = InstanceFileIdentity::read(
-                &self.memory_file,
-                self.manifest.memory_size_bytes,
-                1,
-                MEMORY_FILE_NAME,
-            )?;
-            let memory = if mode == SnapshotMemoryRestoreMode::DirectClaimed {
-                self.directory.open_file_with_length_for_writing(
-                    MEMORY_FILE_NAME,
-                    self.manifest.memory_size_bytes,
-                    MEMORY_FILE_NAME,
-                )?
-            } else {
-                self.directory
-                    .open_regular_file(MEMORY_FILE_NAME, MEMORY_FILE_NAME)?
-            };
-            identity.validate(&memory, 1, MEMORY_FILE_NAME)?;
-            memory
-                .try_lock()
-                .context("instance memory.bin is locked by another holder")?;
-            identity.validate(&memory, 1, MEMORY_FILE_NAME)?;
-            self.memory_file = memory;
-            if let Some(scratch) = &self.instance_scratch {
-                let length = microvm::paired_scratch_block(&self.manifest)
-                    .context("instance scratch contract is missing")?
-                    .length;
-                let identity = InstanceFileIdentity::read(scratch, length, 1, SCRATCH_FILE_NAME)?;
-                scratch
-                    .try_lock()
-                    .context("instance scratch.img is locked by another holder")?;
-                let current = self.directory.open_file_with_length(
-                    SCRATCH_FILE_NAME,
-                    length,
-                    SCRATCH_FILE_NAME,
-                )?;
-                identity.validate(&current, 1, SCRATCH_FILE_NAME)?;
-                identity.validate(scratch, 1, SCRATCH_FILE_NAME)?;
-            }
-            identity.validate(&self.memory_file, 1, MEMORY_FILE_NAME)?;
-            identity
+        let (memory_identity, scratch_identity) = {
+            let files = self
+                .instance_files
+                .get()
+                .context("instance ownership is missing")?;
+            self.memory_file = files.memory.try_clone()?;
+            (
+                files.memory_identity,
+                files.scratch.as_ref().map(|(_, identity)| *identity),
+            )
         };
-        let publication = if mode == SnapshotMemoryRestoreMode::DirectClaimed {
+        let publication = if mode == SnapshotMemoryRestoreMode::DirectClaimed
+            || incoming_scratch == IncomingScratch::DirectClaimed
+        {
             destination
                 .map(|destination| {
-                    ExactFilePublication::probe(&self.directory, &self.memory_file, destination)
+                    #[cfg(target_os = "linux")]
+                    let scratch = (incoming_scratch == IncomingScratch::DirectClaimed)
+                        .then_some(self.instance_scratch.as_ref())
+                        .flatten();
+                    #[cfg(not(target_os = "linux"))]
+                    let scratch = None;
+                    ExactFilePublication::probe(
+                        &self.directory,
+                        &self.memory_file,
+                        scratch,
+                        destination,
+                    )
                 })
                 .transpose()?
         } else {
             None
         };
         self.claim_for_restore()?;
+        self.lock_instance_files(mode)?;
         Ok(ClaimedSnapshot {
             snapshot: self,
             mode,
             publication,
             #[cfg(target_os = "linux")]
             memory_identity,
+            #[cfg(target_os = "linux")]
+            scratch_identity,
+            incoming_scratch,
         })
     }
 
     /// Claims this exact opened generation for a single-use resume.
     pub fn claim_for_restore(&self) -> anyhow::Result<()> {
         claim_snapshot_for_restore_in_directory(&self.directory, &self.manifest)
+    }
+
+    /// Duplicates the independent writeback observer, never the device description.
+    pub fn duplicate_scratch_observer(&self) -> anyhow::Result<Option<std::fs::File>> {
+        #[cfg(target_os = "linux")]
+        return self
+            .instance_scratch
+            .as_ref()
+            .map(std::fs::File::try_clone)
+            .transpose()
+            .map_err(Into::into);
+        #[cfg(not(target_os = "linux"))]
+        Ok(None)
     }
 
     /// Duplicates the exact memory handle used to create a private mapping.

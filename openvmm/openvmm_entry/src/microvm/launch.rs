@@ -409,6 +409,14 @@ impl MicrovmLaunch {
             snapshot_requests,
             snapshot_destination: self.snapshot_destination,
             snapshot_publish_pause: opt.microvm.x_snapshot_publish_pause.clone(),
+            snapshot_publish_pause_before_staging: opt
+                .microvm
+                .x_snapshot_publish_pause_before_staging
+                .clone(),
+            snapshot_publish_pause_after_rename: opt
+                .microvm
+                .x_snapshot_publish_pause_after_rename
+                .clone(),
             snapshot_memory_export: opt.microvm.x_snapshot_memory_export.unwrap_or_default(),
             snapshot_tier: self.snapshot_tier,
             snapshot_generation_id: self.snapshot_generation_id,

@@ -13,6 +13,41 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use test_with_tracing::test;
 
+#[test]
+fn scratch_observer_is_separate_from_device_and_times_are_not_identity() {
+    use std::io::{Seek, SeekFrom};
+    let dir = tempfile::tempdir().unwrap();
+    let (a, _) = write_instance(dir.path(), true);
+    let mut manifest = read_snapshot_manifest(&a).unwrap();
+    manifest
+        .machine_contract
+        .as_mut()
+        .unwrap()
+        .microvm_sandbox_blocks
+        .last_mut()
+        .unwrap()
+        .restore_mode = microvm::SNAPSHOT_SCRATCH_RESTORE_DIRECT_CLAIMED.to_owned();
+    std::fs::write(a.join(MANIFEST_FILE_NAME), mesh::payload::encode(manifest)).unwrap();
+    let snapshot = OpenedSnapshot::open(&a).unwrap();
+    snapshot
+        .lock_instance_files(SnapshotMemoryRestoreMode::DirectClaimed)
+        .unwrap();
+    let mut observer = snapshot.duplicate_scratch_observer().unwrap().unwrap();
+    let mut device = snapshot.open_direct_claimed_scratch_file().unwrap();
+    device.seek(SeekFrom::Start(17)).unwrap();
+    assert_eq!(observer.stream_position().unwrap(), 0);
+    let lease = snapshot
+        .claim_instance(SnapshotMemoryRestoreMode::DirectClaimed, None)
+        .unwrap();
+    let mut guards = lease.duplicate_guards().unwrap();
+    assert_eq!(
+        guards.scratch.as_mut().unwrap().stream_position().unwrap(),
+        0
+    );
+    device.set_modified(std::time::UNIX_EPOCH).unwrap();
+    lease.validate_scratch_links(1).unwrap();
+    lease.duplicate_guards().unwrap();
+}
 pub(crate) fn write_instance(
     parent: &Path,
     scratch: bool,

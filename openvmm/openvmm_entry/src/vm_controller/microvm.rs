@@ -34,6 +34,8 @@ pub(crate) struct MicrovmController {
     pub(crate) snapshot_destination: Option<PathBuf>,
     /// Testing-only marker at which publication waits before its final rename.
     pub(crate) snapshot_publish_pause: Option<PathBuf>,
+    pub(crate) snapshot_publish_pause_before_staging: Option<PathBuf>,
+    pub(crate) snapshot_publish_pause_after_rename: Option<PathBuf>,
     /// Testing-only exporter selection and same-paused-memory verification.
     pub(crate) snapshot_memory_export: crate::cli_args::microvm::SnapshotMemoryExportCli,
     /// Sandbox capture tier of a guest-requested snapshot.
@@ -493,14 +495,28 @@ impl SnapshotBoundaryController<'_> {
                 &destination, capture_memory.source_directory(),
             )?;
             let publication = openvmm_defs::profile::ProfileSpan::start();
+            let vm_rpc = self.vm_rpc;
+            let check_source = || {
+                anyhow::ensure!(!vm_rpc.is_closed(), "VM worker was lost before snapshot publication completed");
+                Ok(())
+            };
             let publication_options = openvmm_helpers::snapshot::publish::SnapshotPublicationOptions {
                 pause_before_commit: self.microvm.snapshot_publish_pause.as_deref(),
+                pause_before_staging: self.microvm.snapshot_publish_pause_before_staging.as_deref(),
+                pause_after_commit: self.microvm.snapshot_publish_pause_after_rename.as_deref(),
+                check_source: Some(&check_source),
             };
             let write_result = if matches!(capture_memory, CaptureMemory::RestoredClaimedShared(_)) {
                 openvmm_helpers::snapshot::publish::write_snapshot_from_claimed_memory_and_scratch_files(
                     &destination, &manifest, &saved_state_bytes,
                     self.microvm.claimed_snapshot.as_ref().context("direct capture lost its claimed RAM lease")?,
                     scratch_file, publication_options,
+                )
+            } else if let Some(lease) = &self.microvm.claimed_snapshot
+                && lease.has_direct_scratch() {
+                openvmm_helpers::snapshot::publish::write_snapshot_from_claimed_scratch_and_synced_memory_files(
+                    &destination, &manifest, &saved_state_bytes, memory_file,
+                    lease, scratch_file, publication_options,
                 )
             } else if exported_memory.is_some() {
                 openvmm_helpers::snapshot::publish::write_snapshot_from_synced_memory_and_scratch_files(

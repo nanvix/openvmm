@@ -1064,6 +1064,7 @@ impl ExactFilePublication {
     pub(super) fn probe(
         source: &OpenedSnapshotDirectory,
         memory: &std::fs::File,
+        scratch: Option<&std::fs::File>,
         destination: &Path,
     ) -> anyhow::Result<Self> {
         #[cfg(target_os = "linux")]
@@ -1101,6 +1102,14 @@ impl ExactFilePublication {
                             == pal::unix::fs::file_mount_id(memory)?,
                     "instance RAM and link probe are on different devices or mounts"
                 );
+                if let Some(scratch) = scratch {
+                    anyhow::ensure!(
+                        temporary.metadata()?.dev() == scratch.metadata()?.dev()
+                            && pal::unix::fs::file_mount_id(&temporary)?
+                                == pal::unix::fs::file_mount_id(scratch)?,
+                        "instance scratch and link probe are on different devices or mounts"
+                    );
+                }
                 probe_exact_link(
                     &temporary,
                     &destination_parent,
@@ -1124,7 +1133,7 @@ impl ExactFilePublication {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (source, memory, destination);
+            let _ = (source, memory, scratch, destination);
             anyhow::bail!("direct-claimed RAM is unsupported on this platform")
         }
     }

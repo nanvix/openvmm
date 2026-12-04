@@ -700,8 +700,11 @@ describes the source definitions.
   destination filesystem cannot reflink. Direct-claimed is valid only for
   single-use instance checkpoints: the restore attaches the snapshot's own
   `scratch.img` in place, without copying it or giving it another name, and
-  the guest writes it only after the restore's claim. RAM-upper captures have
-  no scratch and refuse this option.
+  the guest writes it only after the restore's claim. A later capture
+  exact-links this incoming scratch, regardless of the successor's selected
+  materialization policy, with a fresh nonzero storage generation. Cold
+  external scratch is still copied. RAM-upper captures have no scratch and
+  refuse this option.
 
 A committed snapshot contains `manifest.bin`, `state.bin`, `memory.bin`, and
 optionally the manifest-declared `scratch.img`. Restore rejects unknown files,

@@ -130,9 +130,10 @@ pub(crate) fn capture_snapshot_block_contract(
                 && scratch_policy
                     == chipset_resources::microvm::MicrovmSnapshotScratchPolicy::Paired
             {
-                source.file()?.sync_all().with_context(|| {
-                    format!("failed to flush microVM {} block", source.role.as_str())
-                })?;
+                openvmm_helpers::snapshot::publish::sync_snapshot_artifact(
+                    source.file()?,
+                    "scratch",
+                )?;
             }
             let (identity_kind, identity, artifact) = if source.role
                 == MicrovmSandboxBlockRole::Scratch
@@ -246,6 +247,22 @@ pub(crate) fn restore_snapshot_block_contract(
         .collect()
 }
 
+/// Device flushes must not advance the capture observer's writeback error cursor.
+fn snapshot_device_file(file: &std::fs::File, read_only: bool) -> anyhow::Result<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    if !read_only {
+        use std::os::fd::AsRawFd;
+        return std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .context("failed to reopen an independent scratch device description");
+    }
+    let _ = read_only;
+    file.try_clone()
+        .context("failed to duplicate sandbox block handle")
+}
+
 impl StorageBuilder {
     /// Adds a fixed-role microVM sandbox block device.
     ///
@@ -343,6 +360,7 @@ impl StorageBuilder {
         &mut self,
         file: std::fs::File,
         path: &Path,
+        observer: Option<std::fs::File>,
     ) -> anyhow::Result<()> {
         self.add_snapshot_capable_block_file(
             MicrovmSandboxBlockRole::Scratch,
@@ -351,7 +369,21 @@ impl StorageBuilder {
             false,
             None,
             None,
-        )
+        )?;
+        #[cfg(target_os = "linux")]
+        anyhow::ensure!(
+            observer.is_some(),
+            "claimed scratch requires an independent writeback observer"
+        );
+        if let Some(observer) = observer {
+            self.vtl0_virtio_blk_disks
+                .last_mut()
+                .and_then(|disk| disk.microvm.as_mut())
+                .and_then(|block| block.snapshot_source.as_mut())
+                .context("claimed scratch snapshot source is missing")?
+                .file = Some(observer);
+        }
+        Ok(())
     }
 
     /// Adds a snapshot-capable sandbox block device of `role` over `file`, which
@@ -405,9 +437,7 @@ impl StorageBuilder {
         } else {
             image
         };
-        let disk_file = file
-            .try_clone()
-            .context("failed to duplicate microVM sandbox block handle")?;
+        let disk_file = snapshot_device_file(&file, read_only)?;
         #[cfg(target_os = "linux")]
         let disk = Resource::new(disk_backend_resources::BlockDeviceDiskHandle { file: disk_file });
         #[cfg(not(target_os = "linux"))]
@@ -603,6 +633,50 @@ mod tests {
                 "{err:#}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claimed_scratch_capture_uses_the_independent_observer_and_typed_sync() {
+        use std::io::{Seek, SeekFrom};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("scratch");
+        let mut device = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        device.set_len(4096).unwrap();
+        let mut observer = std::fs::File::open(&path).unwrap();
+        device.seek(SeekFrom::Start(17)).unwrap();
+        observer.seek(SeekFrom::Start(23)).unwrap();
+        let mut storage = StorageBuilder::new(None);
+        storage
+            .add_microvm_claimed_scratch(device, &path, Some(observer))
+            .unwrap();
+        let source = storage.vtl0_virtio_blk_disks[0]
+            .microvm
+            .as_mut()
+            .unwrap()
+            .snapshot_source
+            .as_mut()
+            .unwrap();
+        assert_eq!(source.file.as_mut().unwrap().stream_position().unwrap(), 23);
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd: std::os::fd::OwnedFd = socket.into();
+        source.file = Some(std::fs::File::from(fd));
+        let error = capture_snapshot_block_contract(
+            std::slice::from_ref(source),
+            chipset_resources::microvm::MicrovmSnapshotScratchPolicy::Paired,
+            Some([0x22; 16]),
+            "direct-claimed",
+        )
+        .unwrap_err();
+        assert!(
+            error.is::<openvmm_helpers::snapshot::publish::SnapshotWritebackError>(),
+            "{error:#}"
+        );
     }
 
     #[test]

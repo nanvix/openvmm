@@ -258,9 +258,18 @@ Direct RAM writes change the spent input in place. Recapture flushes shared
 RAM and links that exact inode into the successor, without memory export,
 pagemap scanning or a copy fallback. A real unnamed-file/link probe through the
 retained source directory into the destination parent must succeed before
-claim, with the probe and RAM on the same mount. Exporter debugging
-modes `m1` and `verify` are refused. Paired scratch still follows its separately
-recorded restore/publication policy.
+claim, with probe, RAM and incoming direct scratch on the same mount. Exporter debugging
+modes `m1` and `verify` are refused.
+
+An incoming paired scratch recorded as `direct-claimed` retains its inode at
+recapture, independently of RAM mode or B's selected scratch restore policy.
+The guest syncs and freezes it; the controller fsyncs a separately opened
+observer description which is never handed to the device, then exact-links it
+without copy fallback. A guest FLUSH cannot consume that observer's writeback
+error. Scratch sync failure is terminal. Both RAM and scratch are locked and
+link-checked before any private scratch materialization and rechecked after
+the durable claim. Cold external and private-copy scratch are not promoted.
+The successor always reserves a fresh nonzero scratch generation.
 
 Success publishes and terminates the producer. After producer exit, retire
 and sync the spent predecessor before restoring its successor: until then,
@@ -604,8 +613,9 @@ The storage-generation rules depend on the layout:
   scratch device or `scratch.img`.
 - **Scratch upper:** supply a new nonzero `--snapshot-generation-id`,
   different from the source's. Both successor block bindings use it, and
-  `scratch.img` comes from the running clone's private scratch, not the
-  source artifact. The successor's scratch restore mode defaults to
+  `scratch.img` comes from the active scratch. Incoming direct-claimed scratch
+  is exact-linked; cold/private scratch is independently copied. Incoming
+  ownership, not the successor policy, selects this behavior. The successor's scratch restore mode defaults to
   `private-copy`; an explicit mode must be valid for its tier, so a
   workload-start clone cannot use `direct-claimed`.
 
@@ -648,6 +658,14 @@ it never publishes the destination. A subsequent guest request establishes
 a new capture boundary. Successful publication terminates the source VM,
 rather than continuing it. A launch with a destination reports its operation
 as `capture`, even if it exits or fails without publishing.
+
+Testing-only publication markers may pause before staging
+(`--x-snapshot-publish-pause-before-staging`), after synced staging
+(`--x-snapshot-publish-pause`), or after rename but before parent sync
+(`--x-snapshot-publish-pause-after-rename`). Each waits at most 60 seconds;
+marker removal releases it. Known worker loss aborts before rename and rolls
+back both aliases; loss after rename preserves the canonical result and is
+reported as committed/uncertain, never rolled back.
 
 ## Time and CPU compatibility
 

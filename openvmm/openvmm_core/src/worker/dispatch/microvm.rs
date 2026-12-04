@@ -139,6 +139,8 @@ pub(super) struct SnapshotBoundary {
     transaction_complete: Option<Rpc<(), ()>>,
     /// Set only after every unit stopped and the capture state was saved.
     capture_quiesced: bool,
+    /// Irreversible within this VM; another sync cannot repair lost pages.
+    writeback_failed: bool,
 }
 
 fn snapshot_boundary_kind(input_gated: bool) -> MicrovmSnapshotBoundaryKind {
@@ -174,6 +176,11 @@ impl SnapshotBoundary {
         &self,
         running: &mut bool,
     ) -> Result<(), openvmm_defs::rpc::SnapshotQuiesceError> {
+        if self.writeback_failed {
+            return Err(openvmm_defs::rpc::SnapshotQuiesceError::Unrecoverable(
+                RemoteError::new(anyhow::anyhow!("shared RAM writeback previously failed")),
+            ));
+        }
         let rejection = match self.kind {
             Some(MicrovmSnapshotBoundaryKind::CaptureRequest) => None,
             Some(MicrovmSnapshotBoundaryKind::RestoreAck) => {
@@ -187,6 +194,32 @@ impl SnapshotBoundary {
             ));
         }
         *running = false;
+        Ok(())
+    }
+
+    /// Completes the quiesce call site: flush first, then expose saved state.
+    fn finish_quiesce<T>(
+        &mut self,
+        flush: impl FnOnce() -> anyhow::Result<()>,
+        finish: impl FnOnce() -> T,
+    ) -> Result<T, openvmm_defs::rpc::SnapshotQuiesceError> {
+        let profile = openvmm_defs::profile::ProfileSpan::start();
+        if let Err(error) = flush() {
+            self.writeback_failed = true;
+            return Err(openvmm_defs::rpc::SnapshotQuiesceError::Unrecoverable(
+                RemoteError::new(error),
+            ));
+        }
+        profile.complete("capture", "mapped_memory_flush", Default::default());
+        self.capture_quiesced = true;
+        Ok(finish())
+    }
+
+    fn require_retryable(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.writeback_failed,
+            "shared RAM writeback failed; capture rollback is forbidden"
+        );
         Ok(())
     }
 
@@ -460,14 +493,6 @@ impl LoadedVm {
             openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
         })?;
         save_state.complete("capture", "save_state", Default::default());
-        let mapped_memory_flush = openvmm_defs::profile::ProfileSpan::start();
-        require_shared_memory_writeback(
-            self.inner
-                .memory_manager
-                .flush_shared_file_backing()
-                .context("shared RAM writeback failed; capture cannot be retried safely"),
-        )?;
-        mapped_memory_flush.complete("capture", "mapped_memory_flush", Default::default());
         let effective_command_line = match &self.inner.load_mode {
             openvmm_defs::config::LoadMode::Linux {
                 cmdline,
@@ -482,13 +507,20 @@ impl LoadedVm {
                 ));
             }
         };
-        self.snapshot_boundary.capture_quiesced = true;
-        Ok(openvmm_defs::rpc::SnapshotSaveResponse {
-            state_unit_names: saved_state.inventory.clone(),
-            saved_state: ProtobufMessage::new(saved_state),
-            effective_command_line,
-            time,
-        })
+        let memory_manager = &self.inner.memory_manager;
+        self.snapshot_boundary.finish_quiesce(
+            || {
+                memory_manager
+                    .flush_shared_file_backing()
+                    .context("shared RAM writeback failed; capture cannot be retried safely")
+            },
+            || openvmm_defs::rpc::SnapshotSaveResponse {
+                state_unit_names: saved_state.inventory.clone(),
+                saved_state: ProtobufMessage::new(saved_state),
+                effective_command_line,
+                time,
+            },
+        )
     }
 
     pub(super) fn export_memory(
@@ -557,6 +589,7 @@ impl LoadedVm {
     /// on, or that does not answer its stop, stays running instead, and the
     /// worker then tears the VM down.
     pub(super) async fn resume_after_failed_snapshot(&mut self) -> anyhow::Result<()> {
+        self.snapshot_boundary.require_retryable()?;
         anyhow::ensure!(
             self.snapshot_boundary.transaction_complete.is_some(),
             "no active microVM snapshot boundary"
@@ -961,14 +994,6 @@ pub(super) fn x86_topology_builder(
     }
 }
 
-fn require_shared_memory_writeback(
-    result: anyhow::Result<()>,
-) -> Result<(), openvmm_defs::rpc::SnapshotQuiesceError> {
-    result.map_err(|error| {
-        openvmm_defs::rpc::SnapshotQuiesceError::Unrecoverable(RemoteError::new(error))
-    })
-}
-
 // The microVM runs on Linux and Windows hosts alone.
 #[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
@@ -1009,11 +1034,22 @@ mod tests {
 
     #[test]
     fn failed_shared_memory_writeback_is_not_rollback_safe() {
-        super::require_shared_memory_writeback(Ok(())).unwrap();
-        let error =
-            super::require_shared_memory_writeback(Err(anyhow::anyhow!("injected msync failure")))
-                .unwrap_err();
+        let mut boundary = SnapshotBoundary::default();
+        let _transaction =
+            hold_transaction(&mut boundary, MicrovmSnapshotBoundaryKind::CaptureRequest);
+        let mut running = true;
+        boundary.begin_capture(&mut running).unwrap();
+        let finished = std::cell::Cell::new(false);
+        let error = boundary
+            .finish_quiesce(
+                || Err(anyhow::anyhow!("injected msync failure")),
+                || finished.set(true),
+            )
+            .unwrap_err();
         assert!(matches!(error, SnapshotQuiesceError::Unrecoverable(_)));
+        assert!(!finished.get() && !boundary.capture_quiesced);
+        assert!(boundary.require_retryable().is_err());
+        assert!(boundary.begin_capture(&mut running).is_err());
     }
 
     fn hold_transaction(

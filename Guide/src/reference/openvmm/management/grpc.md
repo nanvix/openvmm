@@ -455,6 +455,10 @@ restore flow over both transports:
   and links exact RAM without export or copy fallback. After producer exit,
   retire the predecessor before restoring its successor as an instance.
   See [In-place instance RAM](../../../user_guide/openvmm/snapshots.md#in-place-instance-ram).
+  Independently, incoming paired scratch recorded as `direct-claimed` is
+  exact-linked on recapture, even with copy-on-write RAM or a different
+  successor scratch policy. Each scratch recapture requires a fresh nonzero
+  generation. Cold external scratch remains independently copied.
 * Every restore delivers the restore packet with fresh entropy, and every
   microVM process receives a fresh, non-serialized 16-byte generation ID
   through the fixed portb selector. On restore, the ID is the first 16 bytes
