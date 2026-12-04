@@ -74,6 +74,10 @@ const READ_IRR: u8 = 0x0a;
 const PIC_LINE_MASK: u8 = 0b111;
 /// The primary PIC's line from the secondary.
 const PIC_CASCADE_LINE: u8 = 2;
+/// How long a running VP whose timer expired again during its scan, as one shorter than a scan
+/// does, runs before it scans again: long enough for the VP to run, and short enough to keep the
+/// timer's ticks close to their time.
+const RESCAN_AFTER: Duration = Duration::from_millis(1);
 
 /// A VP's APIC, the VP's activity that goes with it, and the VP's HV#1 interface, if the
 /// partition has one.
@@ -363,9 +367,11 @@ impl HvProcessor<'_> {
             let waits = state.startup_suspend || (state.halted && !control.injection.is_pending());
             // Polling the timer also arms its wake, which kicks a running VP. A timer that expired
             // since the APIC's scan takes one more scan, which counts every tick that it missed as
-            // one. A timer shorter than a scan has expired again by then: the VP runs anyway, or,
-            // if it waits, its task yields once, as `virt_whp`'s does, so that the run loop can
-            // stop or yield before the next scan.
+            // one. A timer shorter than a scan has expired again by then. If the VP waits, its
+            // task yields once, as `virt_whp`'s does, so that the run loop can stop or yield
+            // before the next scan. Otherwise the VP runs anyway; the poll used up the timeout,
+            // which would leave the timer's work for the VP's next exit or kick, so the wake is
+            // armed `RESCAN_AFTER` from now instead.
             match state.vmtime.poll_timeout(cx) {
                 Poll::Pending if waits => return Poll::Pending,
                 Poll::Pending => return Poll::Ready(Ok(())),
@@ -374,7 +380,14 @@ impl HvProcessor<'_> {
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
-                Poll::Ready(_) => return Poll::Ready(Ok(())),
+                Poll::Ready(_) => loop {
+                    // The poll arms the wake, unless the thread stalled past the new timeout.
+                    let soon = state.vmtime.now().wrapping_add(RESCAN_AFTER);
+                    state.vmtime.set_timeout(soon);
+                    if state.vmtime.poll_timeout(cx).is_pending() {
+                        return Poll::Ready(Ok(()));
+                    }
+                },
             }
         }
     }
