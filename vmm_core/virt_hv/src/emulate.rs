@@ -350,9 +350,10 @@ impl<D: CpuIo> EmulatorSupport for Emulation<'_, '_, D> {
             return false;
         }
         // An unmapped range is MMIO, even where the memory layout has RAM, as when OpenVMM hides a
-        // range from the guest. The guest only reads a read-only range, such as ROM, which hv maps
-        // from a copy of guest memory: its writes go to the devices, as `virt_whp` sends them. The
-        // mappings stay held for a guest-memory access, and the devices drop them for theirs.
+        // range from the guest. The guest only reads a read-only range, such as RAM that the legacy
+        // chipset's PAM registers write-protect, which hv maps in place or from a copy
+        // (`memory.rs`): its writes go to the devices, as `virt_whp` sends them. The mappings stay
+        // held for a guest-memory access, and the devices drop them for theirs.
         let partition = self.processor.partition;
         let mappings = held.get_or_insert_with(|| partition.mappings.view());
         let mapped = mappings

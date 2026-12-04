@@ -54,7 +54,8 @@ use x86emu::Gp;
 /// An MMIO address: outside the tests' 1 MiB of RAM.
 const MMIO: u64 = 0xfed0_0000;
 
-/// A page of ROM, which OpenVMM maps read only over RAM, as for the PCAT BIOS.
+/// The BIOS area's first page, which OpenVMM maps as read-only RAM when the legacy chipset's PAM
+/// registers write-protect it, as for the PCAT BIOS.
 const ROM: u64 = 0xf_0000;
 
 /// The VGA window, RAM that OpenVMM's chipset may hide from the guest, which then reaches its MMIO.
@@ -520,20 +521,21 @@ async fn emulates_mmio(driver: DefaultDriver) {
     assert!(dev.errors.borrow().is_empty());
 }
 
-// Test: Map a read-only page over RAM, as OpenVMM maps ROM, and run a VP in 32-bit protected mode
-//       that writes to it (`mov [ebx], eax`), which hv's mapping denies, and triple faults.
+// Test: Map a read-only page over RAM, as OpenVMM maps RAM that the legacy chipset's PAM registers
+//       write-protect, and run a VP in 32-bit protected mode that writes to it (`mov [ebx], eax`),
+//       which hv's mapping denies, and triple faults.
 // Expected: The emulator gives the write to the devices, not to guest memory, and the instruction
 //       completes.
 #[async_test]
 async fn sends_writes_to_read_only_memory_to_the_devices(driver: DefaultDriver) {
-    let rom = SparseMapping::new(0x1000).unwrap();
-    rom.alloc(0, 0x1000).unwrap();
+    let page = SparseMapping::new(0x1000).unwrap();
+    page.alloc(0, 0x1000).unwrap();
     let (fake, id, partition, mut binder) = one_vp(&driver).await;
-    // SAFETY: The ROM stays mapped, and unchanged, while the partition maps it.
+    // SAFETY: The page stays mapped, and unchanged, while the partition maps it.
     unsafe {
         let mapper = partition.memory_mapper(Vtl::Vtl0);
         mapper
-            .map_range(rom.as_ptr().cast(), 0x1000, ROM, false, false)
+            .map_range(page.as_ptr().cast(), 0x1000, ROM, false, false)
             .unwrap();
     }
     let mut write = memory(AccessType::WRITE, 0x1000, ROM, &[0x89, 0x03]);
