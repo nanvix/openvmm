@@ -813,6 +813,34 @@ fn serializes_the_accesses_to_the_pics() {
     assert_eq!(*ports.0.lock(), [0x80, 0xa0]);
 }
 
+// Test: Ask `PicPorts` to hold the PICs for accesses of 1, 2, and 4 bytes around the PICs' ports.
+// Expected: it holds them for exactly the accesses that reach 20h, 21h, A0h, or A1h with any of
+//       their bytes.
+#[test]
+fn holds_the_pics_for_the_accesses_that_reach_their_ports() {
+    let pics = Arc::new(Pics::default());
+    let ports = PortWrites::default();
+    let dev = PicPorts {
+        dev: &ports,
+        pics: &pics,
+    };
+    let accesses = [
+        (0x1c, 4, false),
+        (0x1d, 4, true),
+        (0x21, 1, true),
+        (0x21, 2, true),
+        (0x22, 4, false),
+        (0x9f, 1, false),
+        (0x9f, 2, true),
+        (0xa1, 4, true),
+        (0xa2, 1, false),
+    ];
+    for (port, len, reaches) in accesses {
+        let held = dev.hold(port, len).is_some();
+        assert_eq!(held, reaches, "{len} bytes at {port:#x}");
+    }
+}
+
 /// Devices that record the ports that any thread writes.
 #[derive(Default)]
 struct PortWrites(Mutex<Vec<u16>>);

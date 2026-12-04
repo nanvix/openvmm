@@ -621,8 +621,9 @@ pub(crate) struct PicPorts<'a, D> {
 impl<D> PicPorts<'_, D> {
     /// Holds the PICs if an access of `len` bytes at `port` reaches one of their ports.
     fn hold(&self, port: u16, len: usize) -> Option<PicsHeld> {
-        let ports = u32::from(port)..u32::from(port) + len as u32;
-        let reaches = PIC_PORTS.iter().any(|&pic| ports.contains(&u32::from(pic)));
+        let reaches = PIC_PORTS
+            .iter()
+            .any(|&pic| pic >= port && usize::from(pic - port) < len);
         reaches.then(|| self.pics.hold())
     }
 }
