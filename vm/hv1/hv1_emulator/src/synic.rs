@@ -42,6 +42,8 @@ pub struct ProcessorSynic {
     shared: Arc<RwLock<SharedProcessorState>>,
     #[inspect(debug)]
     vina: HvRegisterVsmVina,
+    /// The shortest period of a periodic timer, in 100 ns units.
+    min_periodic_timer_period: u64,
 }
 
 #[derive(Inspect)]
@@ -140,6 +142,12 @@ fn sint_interrupt(request: &mut dyn RequestInterrupt, sint: hvdef::HvSynicSint) 
 }
 
 impl Timer {
+    /// The timer's period, when it's periodic: its count, but no shorter than
+    /// `min_period`.
+    fn period(&self, min_period: u64) -> u64 {
+        self.count.max(min_period)
+    }
+
     fn set_count(&mut self, v: u64) {
         self.count = v;
         if self.config.auto_enable() && self.count != 0 {
@@ -148,7 +156,7 @@ impl Timer {
         self.reevaluate = true;
     }
 
-    fn set_count_at(&mut self, v: u64, ref_time: u64) {
+    fn set_count_at(&mut self, v: u64, ref_time: u64, min_period: u64) {
         self.count = v;
         if self.config.auto_enable() && self.count != 0 {
             self.config.set_enabled(true);
@@ -156,7 +164,7 @@ impl Timer {
         self.reevaluate = false;
         self.due_time = if self.config.enabled() && self.count != 0 {
             Some(if self.config.periodic() {
-                ref_time.wrapping_add(self.count)
+                ref_time.wrapping_add(self.period(min_period))
             } else {
                 self.count
             })
@@ -170,13 +178,14 @@ impl Timer {
         timer_index: u32,
         sints: &mut SintState,
         ref_time_now: u64,
+        min_period: u64,
         interrupt: &mut dyn RequestInterrupt,
     ) -> Option<u64> {
         if self.reevaluate {
             self.reevaluate = false;
             self.due_time = if self.config.enabled() && self.count != 0 {
                 Some(if self.config.periodic() {
-                    ref_time_now.wrapping_add(self.count)
+                    ref_time_now.wrapping_add(self.period(min_period))
                 } else {
                     self.count
                 })
@@ -226,7 +235,7 @@ impl Timer {
         }
 
         self.due_time = if self.config.periodic() {
-            Some(ref_time_now.wrapping_add(self.count))
+            Some(ref_time_now.wrapping_add(self.period(min_period)))
         } else {
             None
         };
@@ -302,6 +311,7 @@ impl GlobalSynic {
             timers: array::from_fn(|_| Timer::default()),
             shared,
             vina: HvRegisterVsmVina::new(),
+            min_periodic_timer_period: 0,
         }
     }
 }
@@ -314,6 +324,7 @@ impl ProcessorSynic {
             timers,
             shared,
             vina,
+            min_periodic_timer_period: _,
         } = self;
 
         sints.reset(prot_access);
@@ -441,7 +452,19 @@ impl ProcessorSynic {
 
     /// Sets a synthetic timer count written at the given reference time.
     pub fn set_stimer_count_at(&mut self, n: usize, v: u64, ref_time: u64) {
-        self.timers[n].set_count_at(v, ref_time);
+        self.timers[n].set_count_at(v, ref_time, self.min_periodic_timer_period);
+    }
+
+    /// Sets the shortest period, in 100 ns units, at which a periodic timer
+    /// expires: one whose count is shorter expires at this period instead,
+    /// while its count register keeps the guest's value. Zero, the default,
+    /// keeps every timer's own period. Resets keep the setting.
+    ///
+    /// A backend whose guest exits are slow can use this to keep a guest's
+    /// periodic timer interrupts from coming faster than the guest handles
+    /// them.
+    pub fn set_min_periodic_timer_period(&mut self, period: u64) {
+        self.min_periodic_timer_period = period;
     }
 
     /// Requests a notification when any of the requested sints has a free
@@ -691,9 +714,13 @@ impl ProcessorSynic {
             .any(|t| t.reevaluate || t.due_time.is_some())
         {
             for (timer_index, timer) in self.timers.iter_mut().enumerate() {
-                if let Some(next) =
-                    timer.evaluate(timer_index as u32, &mut self.sints, ref_time_now, interrupt)
-                {
+                if let Some(next) = timer.evaluate(
+                    timer_index as u32,
+                    &mut self.sints,
+                    ref_time_now,
+                    self.min_periodic_timer_period,
+                    interrupt,
+                ) {
                     match next_ref_time.as_mut() {
                         Some(v) => *v = (*v).min(next),
                         None => next_ref_time = Some(next),
@@ -769,7 +796,7 @@ mod tests {
             ..Default::default()
         };
 
-        timer.set_count_at(100, 1000);
+        timer.set_count_at(100, 1000, 0);
 
         assert!(timer.config.enabled());
         assert_eq!(timer.due_time, Some(1100));
@@ -783,7 +810,7 @@ mod tests {
             ..Default::default()
         };
 
-        timer.set_count_at(2000, 1000);
+        timer.set_count_at(2000, 1000, 0);
 
         assert!(timer.config.enabled());
         assert_eq!(timer.due_time, Some(2000));
@@ -803,11 +830,59 @@ mod tests {
         let mut requested = None;
         let mut interrupt = |vector, auto_eoi| requested = Some((vector, auto_eoi));
 
-        timer.set_count_at(1000, 900);
-        timer.evaluate(0, &mut sints, 1001, &mut interrupt);
+        timer.set_count_at(1000, 900, 0);
+        timer.evaluate(0, &mut sints, 1001, 0, &mut interrupt);
 
         assert_eq!(requested, Some((0x40, false)));
         assert!(!timer.config.enabled());
         assert_eq!(timer.due_time, None);
+    }
+
+    #[test]
+    fn periodic_timers_expire_no_faster_than_the_min_period() {
+        let mut synic = GlobalSynic::new(1).add_vp(VpIndex::BSP);
+        synic.set_min_periodic_timer_period(500);
+        let direct = |vector| {
+            HvSynicStimerConfig::new()
+                .with_enabled(true)
+                .with_direct_mode(true)
+                .with_apic_vector(vector)
+        };
+        // Timer 0's period is shorter than the minimum and timer 1's longer;
+        // timer 2 is one-shot, with an absolute expiration time.
+        synic.set_stimer_config(0, direct(0x40).with_periodic(true).into());
+        synic.set_stimer_count(0, 100);
+        synic.set_stimer_config(1, direct(0x41).with_periodic(true).into());
+        synic.set_stimer_count(1, 800);
+        synic.set_stimer_config(2, direct(0x42).into());
+        synic.set_stimer_count(2, 1200);
+        let mut scan = |now| {
+            let mut vectors = Vec::new();
+            let (_, next) = synic.scan(now, &mut |vector, _| vectors.push(vector));
+            (vectors, next)
+        };
+
+        assert_eq!(scan(1000), (vec![], Some(1200)));
+        assert_eq!(scan(1100), (vec![], Some(1200)));
+        assert_eq!(scan(1200), (vec![0x42], Some(1500)));
+        assert_eq!(scan(1500), (vec![0x40], Some(1800)));
+        assert_eq!(scan(1800), (vec![0x41], Some(2000)));
+        assert_eq!(scan(2000), (vec![0x40], Some(2500)));
+        assert_eq!(synic.stimer_count(0), 100);
+    }
+
+    #[test]
+    fn restored_periodic_timer_keeps_the_min_period() {
+        let mut timer = Timer {
+            config: HvSynicStimerConfig::new()
+                .with_periodic(true)
+                .with_auto_enable(true),
+            ..Default::default()
+        };
+
+        timer.set_count_at(100, 1000, 500);
+
+        assert_eq!(timer.due_time, Some(1500));
+        assert_eq!(timer.count, 100);
     }
 }

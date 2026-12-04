@@ -1073,11 +1073,16 @@ flags:
     ///   user_mode_apic       - use user-mode APIC emulator
     ///   no_enlightenments    - disable in-hypervisor enlightenments
     ///
+    /// hv parameters (nanvix/hv's backend, `/dev/hv`):
+    ///   stimer_floor_ms=<n>  - shortest period of the guest's periodic synthetic
+    ///                          timers, in milliseconds (default 50; 0 disables)
+    ///
     /// Examples:
     ///   --hypervisor whp
     ///   --hypervisor whp:user_mode_apic
     ///   --hypervisor whp:user_mode_apic,no_enlightenments
     ///   --hypervisor kvm
+    ///   --hypervisor hv:stimer_floor_ms=20
     #[clap(long)]
     pub hypervisor: Option<String>,
 

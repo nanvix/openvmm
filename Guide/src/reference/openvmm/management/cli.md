@@ -80,7 +80,8 @@ describes the source definitions.
 * `--hypervisor <SPEC>`: Select a specific hypervisor backend, optionally with
   backend-specific parameters. The format is `name` or `name:key=val,key,...`.
   Available backends: `whp` (Windows), `kvm` (Linux), `mshv` (Linux,
-  `x86_64` guests only), `hvf` (macOS). When omitted, OpenVMM
+  `x86_64` guests only), `hv` (nanvix/hv's root partition, Linux, `x86_64`
+  guests only), `hvf` (macOS). When omitted, OpenVMM
   auto-detects the best available backend.
 
   WHP accepts the following parameters (x86_64 guests only):
@@ -88,12 +89,22 @@ describes the source definitions.
     in-hypervisor APIC
   * `no_enlightenments` — disable in-hypervisor Hyper-V enlightenment support
 
+  `hv` accepts the following parameter:
+  * `stimer_floor_ms=<n>` — the shortest period, in milliseconds, of the
+    guest's periodic synthetic timers (default 50; 0 disables the floor). A
+    timer that the guest programs with a shorter period expires at the floor
+    instead, and still reads back the guest's period. This is a limitation of
+    hv's v0, whose forwarded exits are slow enough that UEFI's 10 ms timer
+    ticks would nest until the firmware's stack overflows; the firmware
+    measures the time between ticks, so its clock stays right.
+
   Examples:
   ```bash
   --hypervisor whp
   --hypervisor whp:user_mode_apic
   --hypervisor whp:user_mode_apic,no_enlightenments
   --hypervisor kvm
+  --hypervisor hv:stimer_floor_ms=20
   ```
 * `--isolation <MODE>`: Enable a confidential or isolated VM mode.
   Supported modes include `vbs` and, for `x86_64` guests on KVM or MSHV,

@@ -109,11 +109,26 @@ pub(crate) fn build_on(
     leaves: &[CpuidLeaf],
     hv_config: Option<HvConfig>,
 ) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
-    let mut hv = Hv {
-        hv: libhv::Hv::with_device(fake.clone()),
+    build_from(test_hv(fake), vmtime, topology, leaves, hv_config)
+}
+
+/// The backend on `fake`, for `host`'s root, whose time stands still.
+pub(crate) fn test_hv(fake: &FakeHv) -> Hv {
+    Hv {
         cpuid: host,
         rdtsc: root_tsc,
-    };
+        ..Hv::from_libhv(libhv::Hv::with_device(fake.clone()))
+    }
+}
+
+/// Builds a partition as [`build_on`] does, with the backend `hv`.
+pub(crate) fn build_from(
+    mut hv: Hv,
+    vmtime: &VmTimeSource,
+    topology: &ProcessorTopology,
+    leaves: &[CpuidLeaf],
+    hv_config: Option<HvConfig>,
+) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
     let proto = hv.new_partition(ProtoPartitionConfig {
         processor_topology: topology,
         hv_config,

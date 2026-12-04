@@ -17,6 +17,9 @@
 //! guest reads it from the page without an exit, and the reference counter, which reads through
 //! an exit, and the synthetic timers agree with the page.
 //!
+//! A periodic synthetic timer expires no faster than the backend's floor (50 ms unless the VMM
+//! sets another), a limitation of hv's v0 that `Hv::set_periodic_timer_floor` explains.
+//!
 //! The VMM posts a message to a VP's queue, and the VP's thread moves it to the message page when
 //! the slot is free, before a dispatch; it signals an event from any thread. Either way, the SINT's
 //! interrupt goes to the VP's APIC.
@@ -28,6 +31,7 @@ use crate::HvPartitionInner;
 use guestmem::GuestMemory;
 use hv1_emulator::hv::GlobalHv;
 use hv1_emulator::hv::GlobalHvParams;
+use hv1_emulator::hv::ProcessorVtlHv;
 use hv1_emulator::message_queues::MessageQueues;
 use hvdef::HvEnlightenmentInformation;
 use hvdef::HvFeatures;
@@ -41,6 +45,7 @@ use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use virt::CpuidLeaf;
 use virt::VpIndex;
 use vmcore::interrupt::Interrupt;
@@ -102,17 +107,21 @@ pub(crate) struct PartitionHv1 {
     /// The partition's TSC offset, which the reference time adds to the root's TSC. A write of a
     /// VP's TSC sets it, so the backend reads it from hv again then.
     pub(crate) tsc_offset: Arc<AtomicU64>,
+    /// The shortest period of a periodic synthetic timer, in the reference time's 100 ns units.
+    periodic_timer_floor: u64,
 }
 
 impl PartitionHv1 {
     /// The interface for `vp_count` VPs of `vendor`'s, whose TSC counts at `tsc_frequency`, with
-    /// the guest's TSC at the root's, from `rdtsc`, plus `tsc_offset`.
+    /// the guest's TSC at the root's, from `rdtsc`, plus `tsc_offset`, and whose periodic
+    /// synthetic timers expire at most once per `periodic_timer_floor`.
     pub(crate) fn new(
         vp_count: u32,
         vendor: Vendor,
         tsc_frequency: u64,
         tsc_offset: u64,
         rdtsc: fn() -> u64,
+        periodic_timer_floor: Duration,
     ) -> Self {
         let tsc_offset = Arc::new(AtomicU64::new(tsc_offset));
         let ref_time = TscReferenceTime {
@@ -128,11 +137,23 @@ impl PartitionHv1 {
             is_ref_time_backed_by_tsc: true,
         });
         let queues = (0..vp_count).map(|_| MessageQueues::new()).collect();
+        // Due times wrap around 2^64, so a floor of 2^63 units (29,000 years) or more would make
+        // a periodic timer look due at once.
+        let periodic_timer_floor = (periodic_timer_floor.as_nanos() / 100).min(i64::MAX as u128);
         Self {
             global,
             queues,
             tsc_offset,
+            periodic_timer_floor: periodic_timer_floor as u64,
         }
+    }
+
+    /// The interface's state for VP `vp`, whose periodic synthetic timers keep the floor.
+    pub(crate) fn add_vp(&self, vp: VpIndex) -> ProcessorVtlHv {
+        let mut hv = self.global.add_vp(vp, Vtl::Vtl0);
+        hv.synic
+            .set_min_periodic_timer_period(self.periodic_timer_floor);
+        hv
     }
 }
 

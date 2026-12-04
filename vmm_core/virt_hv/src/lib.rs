@@ -35,6 +35,7 @@ use hvdef::Vtl;
 use inspect::Inspect;
 use libhv::hv_abi::partition::Property;
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use virt::PartitionConfig;
 use virt::ProtoPartitionConfig;
@@ -95,7 +96,13 @@ pub struct Hv {
     cpuid: cpuid::CpuidFn,
     /// Reads the root's TSC, which a child's HV#1 reference time follows.
     rdtsc: fn() -> u64,
+    /// The shortest period of a child's periodic synthetic timers.
+    periodic_timer_floor: Duration,
 }
+
+/// The floor on the periods of a child's periodic synthetic timers, unless
+/// [`Hv::set_periodic_timer_floor`] sets another.
+pub const DEFAULT_PERIODIC_TIMER_FLOOR: Duration = Duration::from_millis(50);
 
 impl Hv {
     /// Opens `/dev/hv`, which exists while hv runs with hvdrv loaded, and which only root may
@@ -115,7 +122,23 @@ impl Hv {
             hv,
             cpuid: cpuid::native,
             rdtsc: safe_intrinsics::rdtsc,
+            periodic_timer_floor: DEFAULT_PERIODIC_TIMER_FLOOR,
         }
+    }
+
+    /// Sets the floor on the periods of the HV#1 interface's periodic synthetic timers, for the
+    /// partitions created from now on: a periodic timer that the guest programs with a shorter
+    /// period expires at the floor instead, though its count register still reads the guest's
+    /// period. Zero keeps the guest's periods. The default is [`DEFAULT_PERIODIC_TIMER_FLOOR`].
+    ///
+    /// The floor is a limitation of hv's v0, until the exits that hv forwards to the VMM get
+    /// cheaper. UEFI's SynIC timer driver acknowledges each 10 ms tick before it handles it, and
+    /// turns interrupts back on, so a tick whose exits outlast the period nests the next one,
+    /// until the firmware's stack overflows. The driver passes on the time that it measured
+    /// between ticks, so the firmware's time stays right with a longer period, and only its timer
+    /// events get coarser. Linux's synthetic timer is one-shot, which the floor leaves alone.
+    pub fn set_periodic_timer_floor(&mut self, floor: Duration) {
+        self.periodic_timer_floor = floor;
     }
 
     /// What hvdrv and hv report: their interface versions, and hv's limits.
@@ -161,6 +184,7 @@ impl virt::Hypervisor for Hv {
             supported,
             partition,
             rdtsc: self.rdtsc,
+            periodic_timer_floor: self.periodic_timer_floor,
         })
     }
 }
@@ -174,6 +198,8 @@ pub struct HvProtoPartition<'a> {
     partition: libhv::Partition,
     /// Reads the root's TSC.
     rdtsc: fn() -> u64,
+    /// The shortest period of the periodic synthetic timers.
+    periodic_timer_floor: Duration,
 }
 
 impl virt::ProtoPartition for HvProtoPartition<'_> {
@@ -213,6 +239,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
                 self.info.tsc_frequency,
                 tsc_offset,
                 self.rdtsc,
+                self.periodic_timer_floor,
             ))
         } else {
             None
@@ -230,9 +257,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             let vp = self.partition.create_vp(index)?;
             vp.set_cpuid(&cpuid::vp_entries(&cpuid, &vp_info))?;
             let vmtime = self.config.vmtime.access(format!("vp-{index}"));
-            let vp_hv = hv
-                .as_ref()
-                .map(|hv| hv.global.add_vp(vp_info.base.vp_index, Vtl::Vtl0));
+            let vp_hv = hv.as_ref().map(|hv| hv.add_vp(vp_info.base.vp_index));
             let apic = apic::ApicState::new(&apics, &vp_info, vmtime, &caps, vp_hv)?;
             vps.push((vp, apic));
         }
