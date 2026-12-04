@@ -5,12 +5,13 @@
 //! (OpenVMM's `--hv`): its CPUID leaves, its synthetic MSRs, its reference time, and its
 //! synthetic interrupt controller (SynIC), with its message and event flag pages and its timers.
 //!
-//! The interface offers what the VMM emulates so far: the hypercall page, the VP index, the
-//! reference counter, the TSC's and the APIC timer's frequencies, the SynIC and its timers in
-//! direct mode, and the invariant-TSC control. With the frequencies, Linux takes the TSC's and the
-//! APIC timer's without calibrating them against the PIT or the PM timer, whose reads exit; with
-//! the invariant-TSC control, it keeps the TSC as its clock source, rather than the reference
-//! counter, which reads through an exit too. The reference TSC page and the hypercalls come later.
+//! The interface offers what the VMM emulates so far: the hypercall page, with `HvPostMessage`
+//! and `HvSignalEvent`, the VP index, the reference counter, the TSC's and the APIC timer's
+//! frequencies, the SynIC and its timers in direct mode, and the invariant-TSC control. With the
+//! frequencies, Linux takes the TSC's and the APIC timer's without calibrating them against the
+//! PIT or the PM timer, whose reads exit; with the invariant-TSC control, it keeps the TSC as its
+//! clock source, rather than the reference counter, which reads through an exit too. The
+//! reference TSC page comes later.
 //!
 //! The VMM posts a message to a VP's queue, and the VP's thread moves it to the message page when
 //! the slot is free, before a dispatch; it signals an event from any thread. Either way, the SINT's
@@ -67,7 +68,9 @@ const FEATURES: HvFeatures = HvFeatures::new()
             .with_access_synic_msrs(true)
             .with_access_synthetic_timer_msrs(true)
             .with_access_frequency_msrs(true)
-            .with_access_tsc_invariant_controls(true),
+            .with_access_tsc_invariant_controls(true)
+            .with_post_messages(true)
+            .with_signal_events(true),
     )
     .with_frequency_regs_available(true)
     .with_direct_synthetic_timers(true);

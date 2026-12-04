@@ -354,24 +354,22 @@ async fn request_yield_kicks_the_vps_thread(driver: DefaultDriver) {
     assert_eq!(processor.vp.immediate_exit().load(Ordering::Relaxed), 1);
 }
 
-// Test: Run VPs whose dispatches end with the exits that the backend doesn't handle yet, with an
-//       invalid register value, and with a message type that hv-abi v0 doesn't define.
+// Test: Run VPs whose dispatches end with an invalid register value, and with a message type that
+//       hv-abi v0 doesn't define.
 // Expected: Each VP halts with a fatal error that names its exit.
 #[async_test]
 async fn fails_cleanly_at_other_exits(driver: DefaultDriver) {
-    let unhandled = [(MessageType::HYPERCALL_INTERCEPT, "hypercall")]
-        .map(|(kind, exit)| (kind, format!("unhandled {exit} exit")));
     let others = [
         (
             MessageType::INVALID_VP_REGISTER_VALUE,
-            "VP 0 has an invalid register value".to_owned(),
+            "VP 0 has an invalid register value",
         ),
         (
             MessageType(0x8000_0002),
-            "unknown exit message type 0x80000002".to_owned(),
+            "unknown exit message type 0x80000002",
         ),
     ];
-    for (kind, error) in unhandled.into_iter().chain(others) {
+    for (kind, error) in others {
         let (fake, id, _partition, mut binder) = one_vp(&driver).await;
         fake.on_run(id, 0, move |run| *run.message = zeros(kind));
         let dev = Devices::default();

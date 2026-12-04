@@ -10226,6 +10226,7 @@ dependencies = [
  "chipset_device",
  "guestmem",
  "hv1_emulator",
+ "hv1_hypercall",
  "hvdef",
  "inspect",
  "libc",

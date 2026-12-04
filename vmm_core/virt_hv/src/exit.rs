@@ -11,6 +11,7 @@ use crate::vp::HvProcessor;
 use hvdef::Vtl;
 use libhv::Exit;
 use libhv::hv_abi::message::AccessType;
+use libhv::hv_abi::message::ExecutionState;
 use libhv::hv_abi::message::HypercallIntercept;
 use libhv::hv_abi::message::InterceptHeader;
 use libhv::hv_abi::message::InterruptionDeliverable;
@@ -34,6 +35,8 @@ const RAX: usize = 0;
 const RDX: usize = 2;
 /// The general-protection exception's vector.
 const GP: u8 = 13;
+/// The invalid-opcode exception's vector.
+const UD: u8 = 6;
 
 impl HvProcessor<'_> {
     /// Handles the exit that ended the last dispatch.
@@ -104,8 +107,6 @@ impl HvProcessor<'_> {
         Ok(())
     }
 
-    // Hypercall exits fail cleanly until the VMM's hypercalls fill them in.
-
     /// `RDMSR` or `WRMSR` of an MSR outside the partition's policy, which the VMM answers, or
     /// fails with #GP.
     async fn handle_msr(
@@ -151,13 +152,20 @@ impl HvProcessor<'_> {
         Ok(())
     }
 
-    /// A Hyper-V hypercall.
+    /// A hypercall: through the HV#1 interface, if the partition has it and the VP is in kernel
+    /// mode; else VMCALL raises #UD, as the interface specifies.
     async fn handle_hypercall(
         &mut self,
         dev: &impl CpuIo,
-        _exit: &HypercallIntercept,
+        exit: &HypercallIntercept,
     ) -> Result<(), VpHaltReason> {
-        Err(unhandled(dev, "hypercall"))
+        let cpl = exit.header.execution_state.0 & ExecutionState::CPL;
+        if self.partition.hv.is_some() && cpl == 0 {
+            self.hypercall(&exit.header);
+        } else {
+            (self.inject_exception(UD, None)).map_err(|e| dev.fatal_error(e.into()))?;
+        }
+        Ok(())
     }
 
     /// `HLT`, which hv completed.
@@ -179,9 +187,4 @@ impl HvProcessor<'_> {
         // The next scan injects the event that waited for the window.
         Ok(())
     }
-}
-
-/// Halts the VP at an exit that the backend doesn't handle yet.
-fn unhandled(dev: &impl CpuIo, exit: &'static str) -> VpHaltReason {
-    dev.fatal_error(Error::UnhandledExit(exit).into())
 }
