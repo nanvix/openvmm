@@ -157,6 +157,35 @@ async fn posts_messages_to_the_message_page(driver: DefaultDriver) {
     assert_eq!(slot[16..19], [1, 2, 3]);
 }
 
+// Test: Post a message to SINT 16, past the last SINT, as a guest can ask VMBus to.
+// Expected: The VMM drops it, without panicking, and queues nothing.
+#[async_test]
+async fn drops_messages_to_sints_past_the_last(driver: DefaultDriver) {
+    let (_fake, _id, partition, _binder) = one_vp(&driver, true).await;
+    let inner = partition.inner.as_ref();
+    Synic::post_message(inner, Vtl::Vtl0, VpIndex::BSP, 16, 0x1234, &[]);
+    let queues = inner.hv1_queues(VpIndex::BSP).unwrap();
+    assert_eq!(queues.pending_sints(), 0);
+}
+
+// Test: Post one message more than a queue holds to SINT 2 of VP 0, which doesn't take them, each
+//       carrying its number.
+// Expected: SINT 2's queue holds the first `MAX_QUEUED_MESSAGES`, and the VMM drops the last.
+#[async_test]
+async fn drops_messages_to_a_full_queue(driver: DefaultDriver) {
+    let (_fake, _id, partition, _binder) = one_vp(&driver, true).await;
+    let inner = partition.inner.as_ref();
+    let max = super::MAX_QUEUED_MESSAGES;
+    for i in 0..=max {
+        Synic::post_message(inner, Vtl::Vtl0, VpIndex::BSP, 2, 0x1234, &i.to_le_bytes());
+    }
+    let saved = inner.hv1_queues(VpIndex::BSP).unwrap().save();
+    let queue = &saved.queues[2];
+    assert_eq!(queue.len(), max);
+    // A message's payload follows its 16-byte header.
+    assert_eq!(queue[max - 1][16..24], (max - 1).to_le_bytes());
+}
+
 // Test: Enable VP 0's SynIC, with SINT 3 on vector 41h, signal flag 5 of SINT 3 through an event
 //       port, and scan the VP.
 // Expected: The flag is set in the event flags page, and the scan injects 41h.
