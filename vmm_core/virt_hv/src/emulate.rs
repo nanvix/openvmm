@@ -5,7 +5,14 @@
 //! string and REP port I/O, and memory intercepts such as MMIO (hv's
 //! `docs/openvmm-integration.md`, §8 and §10). It runs on the run page's registers, walks the
 //! guest's page tables in its memory, and raises its faults through hv's `PENDING_EVENT0` register.
+//!
+//! The emulator checks whether the partition maps an address before it accesses guest memory
+//! there. It holds the partition's mappings from that check until it calls the devices, finds an
+//! address unmapped, or ends, so that a concurrent map or unmap call comes before both the check
+//! and the access, or after both. Every call that reaches a device first drops the emulator's
+//! view of the mappings, since a device may map or unmap memory, which waits for the view.
 
+use crate::memory::MappingsView;
 use crate::vp::HvProcessor;
 use guestmem::GuestMemory;
 use hvdef::HV_PAGE_SIZE;
@@ -17,6 +24,7 @@ use libhv::hv_abi::message::MemoryIntercept;
 use libhv::hv_abi::message::MessageType;
 use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::run_page::RegisterPage;
+use std::cell::RefCell;
 use virt::VpHaltReason;
 use virt::VpIndex;
 use virt::io::CpuIo;
@@ -73,13 +81,16 @@ impl HvProcessor<'_> {
             kx_gm: &partition.gm,
             ux_gm: &partition.gm,
         };
+        let held = RefCell::new(None);
+        let dev = Devices { dev, held: &held };
         let mut emulation = Emulation {
             vp_index: self.vp_index(),
             processor: self,
-            dev,
+            dev: &dev,
             intercept,
+            held: &held,
         };
-        virt_support_x86emu::emulate::emulate(&mut emulation, &memory, dev).await
+        virt_support_x86emu::emulate::emulate(&mut emulation, &memory, &dev).await
     }
 }
 
@@ -89,6 +100,65 @@ struct Emulation<'a, 'b, D> {
     processor: &'a mut HvProcessor<'b>,
     dev: &'a D,
     intercept: Intercept<'a>,
+    /// The mappings that the emulator's checks of addresses saw, held from the first check until
+    /// a call to the devices, a check that finds its address unmapped, or the emulation's end: the
+    /// guest-memory accesses that follow the checks come before any change of them.
+    held: &'a RefCell<Option<MappingsView<'b>>>,
+}
+
+/// The devices, for the emulator: each call that reaches a device first drops the emulator's view
+/// of the mappings, since a device may map or unmap memory, which waits for the view.
+struct Devices<'a, 'b, D> {
+    dev: &'a D,
+    held: &'a RefCell<Option<MappingsView<'b>>>,
+}
+
+impl<D> Devices<'_, '_, D> {
+    fn release(&self) {
+        self.held.borrow_mut().take();
+    }
+}
+
+impl<D: CpuIo> CpuIo for Devices<'_, '_, D> {
+    // A lookup in the chipset's MMIO ranges, which reaches no device, so the mappings stay held.
+    fn is_mmio(&self, address: u64) -> bool {
+        self.dev.is_mmio(address)
+    }
+
+    fn acknowledge_pic_interrupt(&self) -> Option<u8> {
+        self.release();
+        self.dev.acknowledge_pic_interrupt()
+    }
+
+    fn handle_eoi(&self, irq: u32) {
+        self.release();
+        self.dev.handle_eoi(irq);
+    }
+
+    async fn read_mmio(&self, vp: VpIndex, address: u64, data: &mut [u8]) {
+        self.release();
+        self.dev.read_mmio(vp, address, data).await;
+    }
+
+    async fn write_mmio(&self, vp: VpIndex, address: u64, data: &[u8]) {
+        self.release();
+        self.dev.write_mmio(vp, address, data).await;
+    }
+
+    async fn read_io(&self, vp: VpIndex, port: u16, data: &mut [u8]) {
+        self.release();
+        self.dev.read_io(vp, port, data).await;
+    }
+
+    async fn write_io(&self, vp: VpIndex, port: u16, data: &[u8]) {
+        self.release();
+        self.dev.write_io(vp, port, data).await;
+    }
+
+    fn fatal_error(&self, error: Box<dyn std::error::Error + Send + Sync>) -> VpHaltReason {
+        self.release();
+        self.dev.fatal_error(error)
+    }
 }
 
 impl<D> Emulation<'_, '_, D> {
@@ -269,19 +339,29 @@ impl<D: CpuIo> EmulatorSupport for Emulation<'_, '_, D> {
     }
 
     fn is_gpa_mapped(&self, gpa: u64, write: bool) -> bool {
+        let mut held = self.held.borrow_mut();
         // hv's exit is authoritative for the page that it found unmapped, whatever the mappings
         // say now.
         if let Intercept::Memory(kind, memory) = self.intercept
             && kind == MessageType::UNMAPPED_GPA
             && gpa / HV_PAGE_SIZE == memory.gpa / HV_PAGE_SIZE
         {
+            *held = None;
             return false;
         }
         // An unmapped range is MMIO, even where the memory layout has RAM, as when OpenVMM hides a
         // range from the guest. The guest only reads a read-only range, such as ROM, which hv maps
-        // from a copy of guest memory: its writes go to the devices, as `virt_whp` sends them.
-        let writable = self.processor.partition.mappings.writable(gpa);
-        writable.is_some_and(|writable| writable || !write)
+        // from a copy of guest memory: its writes go to the devices, as `virt_whp` sends them. The
+        // mappings stay held for a guest-memory access, and the devices drop them for theirs.
+        let partition = self.processor.partition;
+        let mappings = held.get_or_insert_with(|| partition.mappings.view());
+        let mapped = mappings
+            .writable(gpa)
+            .is_some_and(|writable| writable || !write);
+        if !mapped {
+            *held = None;
+        }
+        mapped
     }
 
     fn lapic_base_address(&self) -> Option<u64> {
