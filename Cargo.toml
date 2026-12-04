@@ -675,8 +675,8 @@ kvm-bindings = "0.14.0"
 # hv's API over hvdrv's /dev/hv, for virt_hv, and its fake of /dev/hv for virt_hv's tests:
 # nanvix/hv's root/libhv, at a reviewed commit. Cargo also fetches nanvix/hv's submodules, which
 # libhv doesn't use: it can't skip them for a git dependency (rust-lang/cargo#4247).
-libhv = { git = "https://github.com/nanvix/hv", rev = "332800085d841fe54baf991b373e61c7c1d875ee" }
-libhv-fake = { git = "https://github.com/nanvix/hv", rev = "332800085d841fe54baf991b373e61c7c1d875ee" }
+libhv = { git = "https://github.com/nanvix/hv", rev = "6235ca840202e71897fdddcd34f3bfe3d54bead0" }
+libhv-fake = { git = "https://github.com/nanvix/hv", rev = "6235ca840202e71897fdddcd34f3bfe3d54bead0" }
 mshv-bindings = "0.7.1"
 mshv-ioctls = "0.7.1"
 uart_16550 = "0.9.0"

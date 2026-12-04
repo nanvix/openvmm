@@ -18,6 +18,7 @@ use chipset_device::pio::PortIoIntercept;
 use hvdef::Vtl;
 use libhv::hv_abi::hypercall::Status;
 use libhv::hv_abi::register::InterruptState;
+use libhv::hv_abi::register::PendingDebugException;
 use libhv::hv_abi::register::PendingInterruption;
 use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::register::SegmentRegister;
@@ -333,9 +334,10 @@ fn segment(base: u64, limit: u32, selector: u16, attributes: u16) -> SegmentRegi
 }
 
 // Test: Start VP 1 with INIT and SIPI, and let it run until it halts at an exit that leaves hv an
-//       interrupt to deliver again, and the exception that an exit's handler raised (hv holds only
-//       one of them at a time; the test checks that INIT drops each). Then have VP 0 send it INIT
-//       and a SIPI for page 10h, and scan VP 1 after each.
+//       interrupt to deliver again, the exception that an exit's handler raised, and a single step
+//       that an interrupt shadow held back (hv holds only one of the first two at a time; the test
+//       checks that INIT drops each). Then have VP 0 send it INIT and a SIPI for page 10h, and
+//       scan VP 1 after each.
 // Expected: INIT makes the running VP 1 wait for a SIPI again, and drops the events that hv held;
 //       the SIPI starts it at 1000:0000.
 #[async_test]
@@ -355,9 +357,14 @@ async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
     let events = [
         RegisterName::PENDING_INTERRUPTION,
         RegisterName::PENDING_EVENT0,
+        RegisterName::PENDING_DEBUG_EXCEPTION,
     ];
     let interrupted = interrupt(0x30).0.into();
-    ap.vp.set_registers(&events[..1], &[interrupted]).unwrap();
+    let single_step = PendingDebugException::SINGLE_STEP.into();
+    let names = [events[0], events[2]];
+    ap.vp
+        .set_registers(&names, &[interrupted, single_step])
+        .unwrap();
     ap.inject_exception(13, Some(0)).unwrap();
     ap.apic.halt();
 
@@ -367,9 +374,9 @@ async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
         ap.save_activity().unwrap().mp_state,
         vp::MpState::WaitForSipi
     );
-    let mut held = [1; 2];
+    let mut held = [1; 3];
     ap.vp.get_registers(&events, &mut held).unwrap();
-    assert_eq!(held, [0; 2]);
+    assert_eq!(held, [0; 3]);
     send_ipi(&mut bsp, apic_id, sipi(0x10));
     assert!(matches!(
         scan(&mut ap, &Pic::default()),
@@ -615,16 +622,16 @@ async fn saves_and_restores_the_activity(driver: DefaultDriver) {
 }
 
 // Test: Leave VP 0 each event that waits for its delivery in turn: an interrupt in the run page,
-//       as a cancelled dispatch does, an interrupt in hv whose delivery an exit interrupted, and
-//       an exception that an exit's handler raised. Save the VP's activity, restore one without
-//       events, and save it again.
+//       as a cancelled dispatch does, an interrupt in hv whose delivery an exit interrupted, an
+//       exception that an exit's handler raised, and a single step that an interrupt shadow held
+//       back. Save the VP's activity, restore one without events, and save it again.
 // Expected: The first save fails, and the restore drops the event, so the second save gives the
 //       restored activity.
 #[async_test]
 async fn restores_an_activity_without_the_events_that_the_vp_held(driver: DefaultDriver) {
     let (_partition, mut binder) = one_vp(&driver).await;
     let mut processor = binder.bind().unwrap();
-    let holds: [fn(&mut HvProcessor<'_>); 3] = [
+    let holds: [fn(&mut HvProcessor<'_>); 4] = [
         |processor| processor.vp.run_page().control.injection = interrupt(0x40),
         |processor| {
             let name = [RegisterName::PENDING_INTERRUPTION];
@@ -632,6 +639,11 @@ async fn restores_an_activity_without_the_events_that_the_vp_held(driver: Defaul
             processor.vp.set_registers(&name, &[interrupted]).unwrap();
         },
         |processor| processor.inject_exception(13, Some(0)).unwrap(),
+        |processor| {
+            let name = [RegisterName::PENDING_DEBUG_EXCEPTION];
+            let single_step = PendingDebugException::SINGLE_STEP.into();
+            processor.vp.set_registers(&name, &[single_step]).unwrap();
+        },
     ];
     let activity = vp::Activity::default();
 
