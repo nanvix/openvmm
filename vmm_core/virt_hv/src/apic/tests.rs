@@ -1006,10 +1006,13 @@ async fn a_timer_shorter_than_a_scan_doesnt_hold_it(driver: DefaultDriver) {
     let waker = Waker::from(woken.clone());
     let ready = processor.scan(&dev, &mut Context::from_waker(&waker), true);
     assert!(matches!(ready, Poll::Ready(Ok(()))));
-    PolledTimer::new(&driver)
-        .sleep(Duration::from_millis(100))
-        .await;
-    assert!(woken.0.load(Ordering::Relaxed));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !woken.0.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "the VP's wake didn't come");
+        PolledTimer::new(&driver)
+            .sleep(Duration::from_millis(1))
+            .await;
+    }
     assert_eq!(processor.vp.run_page().control.injection, interrupt(0x40));
     processor.vp.run_page().control.injection = PendingInterruption::default();
     processor.vp.run_page().registers.rflags = IF_OFF;
@@ -1025,7 +1028,7 @@ struct Woken(AtomicBool);
 
 impl Wake for Woken {
     fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.store(true, Ordering::Release);
     }
 }
 
