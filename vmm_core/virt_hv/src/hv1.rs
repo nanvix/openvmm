@@ -58,6 +58,11 @@ use x86defs::cpuid::Vendor;
 /// The most VPs that the interface reports, as OpenVMM's other backends report it.
 const MAX_CPUS: u32 = 2048;
 
+/// The most messages that a VP's queue holds for a SINT, so that a guest that never frees the
+/// SINT's slot can't grow the VMM's memory without bound. The VMM's longest burst is VMBus's
+/// offers, one for each channel, of which there are at most 2047, and the message that ends them.
+pub(crate) const MAX_QUEUED_MESSAGES: usize = 4096;
+
 /// `HV_X64_MSR_TSC_INVARIANT_CONTROL`, whose bit 0 exposes the invariant TSC. The CPUID policy
 /// offers it already, so the MSR only takes the guest's request.
 pub(crate) const MSR_TSC_INVARIANT_CONTROL: u32 = 0x4000_0118;
@@ -185,14 +190,28 @@ impl virt::synic::Synic for HvPartitionInner {
 
     fn post_message(&self, vtl: Vtl, vp: VpIndex, sint: u8, typ: u32, payload: &[u8]) {
         assert_eq!(vtl, Vtl::Vtl0);
+        // The guest picks the VP and the SINT, through VMBus, so the VMM drops a message to one
+        // that isn't there, or to a full queue, and rate-limits the warnings.
         let Some(queues) = self.hv1_queues(vp) else {
-            tracing::warn!(vp = vp.index(), sint, "no SynIC to post a message to");
+            tracelimit::warn_ratelimited!(vp = vp.index(), sint, "no SynIC to post a message to");
             return;
         };
+        if sint as usize >= hvdef::NUM_SINTS {
+            tracelimit::warn_ratelimited!(vp = vp.index(), sint, "no SINT to post a message to");
+            return;
+        }
         let message = HvMessage::new(HvMessageType(typ), 0, payload);
         // The VP moves a SINT's first message to its slot.
-        if queues.enqueue_message(sint, &message) {
-            self.wake(vp);
+        match queues.try_enqueue_message(sint, &message, MAX_QUEUED_MESSAGES) {
+            Some(true) => self.wake(vp),
+            Some(false) => {}
+            None => {
+                tracelimit::warn_ratelimited!(
+                    vp = vp.index(),
+                    sint,
+                    "dropped a message to a full SINT queue"
+                );
+            }
         }
     }
 

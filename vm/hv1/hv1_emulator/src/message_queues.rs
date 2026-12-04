@@ -90,6 +90,27 @@ impl MessageQueues {
         self.pending.fetch_or(mask, Ordering::Relaxed) & mask == 0
     }
 
+    /// Enqueues a message to be posted to the guest, as `enqueue_message` does,
+    /// unless `sint`'s queue already holds `max_len` messages.
+    ///
+    /// Returns `None` if the queue is full, and drops the message; otherwise,
+    /// what `enqueue_message` returns.
+    pub fn try_enqueue_message(
+        &self,
+        sint: u8,
+        message: &HvMessage,
+        max_len: usize,
+    ) -> Option<bool> {
+        let mut queues = self.queues.lock();
+        let queue = &mut queues[sint as usize];
+        if queue.len() >= max_len {
+            return None;
+        }
+        queue.push_back(*message);
+        let mask = 1 << sint;
+        Some(self.pending.fetch_or(mask, Ordering::Relaxed) & mask == 0)
+    }
+
     /// Returns the bitmap of the sints that have pending messages.
     pub fn pending_sints(&self) -> u16 {
         self.pending.load(Ordering::Relaxed)

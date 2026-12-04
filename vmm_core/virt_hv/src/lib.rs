@@ -275,6 +275,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             gm: config.guest_memory.clone(),
             hv,
             synic_ports: Default::default(),
+            pics: Default::default(),
         });
         let binders = vps
             .into_iter()
@@ -325,6 +326,10 @@ struct HvPartitionInner {
     /// The SynIC's ports, for the HV#1 interface's hypercalls.
     #[inspect(skip)]
     synic_ports: virt::synic::SynicPortMap,
+    /// The PICs, which the VPs hold while they access them, and while a dropped PIC interrupt
+    /// waits to be ended (`apic::PicPorts`).
+    #[inspect(skip)]
+    pics: Arc<apic::Pics>,
 }
 
 impl virt::Partition for HvPartition {
