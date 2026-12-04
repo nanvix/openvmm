@@ -270,6 +270,20 @@ to permit retry. A precommit rollback may continue the same VM only after
 all staged aliases are removed and cleanup is synced; uncertain cleanup
 terminates it. A live shared RAM file alone is not a valid checkpoint.
 
+A shared-RAM mapping or handle writeback failure is terminal for both cold
+capture-capable and direct-restored VMs. The failed pages can become clean in
+the host cache even when their durable write failed, and a later sync may
+report success. OpenVMM therefore never resumes that source for another
+capture; its outcome is a VMM failure. CoW export still writes a fresh file
+and retains its existing rollback behavior.
+
+An interrupted probe can leave exactly
+`.openvmm-instance-link-probe-<PID>-<SEQ>` in the destination parent.
+Failures warn with the full basename/path. Cleanup inventory must retain that
+exact owned name and prove owner/file identity and writer exit before removal.
+Do not delete by pattern or a dead PID alone: PID reuse is not ownership proof.
+Automatic cleanup is deliberately left to the lifecycle inventory.
+
 Saved virtio-console listener attachments may be rebound to fresh restore-time
 listener paths. The replacement must retain the saved stable attachment ID,
 attachment kind, backend kind, reconnect policy, required flag, length, and

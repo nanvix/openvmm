@@ -838,6 +838,47 @@ fn losing_the_destination_parent_after_launch_rolls_back_after_quiesce() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn shared_ram_and_scratch_writeback_failures_terminate_without_rollback() {
+    block_on(async {
+        for (artifact, nested) in [("RAM", false), ("RAM", true), ("scratch", true)] {
+            let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let fd: std::os::fd::OwnedFd = socket.into();
+            let error = openvmm_helpers::snapshot::publish::sync_snapshot_artifact(
+                &std::fs::File::from(fd),
+                artifact,
+            )
+            .unwrap_err();
+            let (vm_rpc, mut requests) = mesh::channel();
+            let mut microvm = MicrovmController::default();
+            let mut controller = SnapshotBoundaryController {
+                microvm: &mut microvm,
+                vm_rpc: &vm_rpc,
+                memory_backing_file: None,
+                memory: 4096,
+                processors: 1,
+            };
+            let error = if nested {
+                anyhow::Error::new(SnapshotWriteError::Writeback(error))
+            } else {
+                anyhow::Error::new(error)
+            };
+            let action = controller
+                .finish_guest_snapshot_capture(Path::new("B"), Err(error))
+                .await;
+            let GuestSnapshotAction::Failed { error } = action else {
+                panic!("writeback failure must terminate, not resume");
+            };
+            assert!(error.contains(artifact) && error.contains("cannot be retried safely"));
+            assert!(
+                requests.try_recv().is_err(),
+                "writeback must not request rollback"
+            );
+        }
+    });
+}
+
 #[test]
 fn publication_errors_keep_termination_classification() {
     block_on(async {
@@ -889,6 +930,7 @@ fn publication_errors_keep_termination_classification() {
                         operations.push(Operation::Rollback);
                         rpc.complete(Ok(()));
                     }
+
                     operations
                 },
             );

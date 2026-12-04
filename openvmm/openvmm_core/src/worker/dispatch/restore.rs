@@ -64,21 +64,7 @@ impl RestoreParameters {
         Ok(Self {
             state: SnapshotRestore {
                 #[cfg(target_os = "linux")]
-                memory_export: guards
-                    .as_ref()
-                    .filter(|_| parameters.shared_memory_copy_on_write)
-                    .and_then(
-                        |guards| match membacking::MemoryExportSource::new(&guards.memory) {
-                            Ok(source) => Some(source),
-                            Err(error) => {
-                                tracing::debug!(
-                                    error = error.as_ref() as &dyn std::error::Error,
-                                    "worker-local memory export unavailable"
-                                );
-                                None
-                            }
-                        },
-                    ),
+                memory_export: memory_export_source(guards.as_ref(), file_mapping_mode),
                 time_abi,
                 vp_prefix,
                 ready_sink,
@@ -96,14 +82,30 @@ impl RestoreParameters {
     }
 }
 
-/// Returns the VP prefix that a restore instantiates, or `None` for the full
-/// VP capacity.
-///
-/// Only MSHV instantiates an explicit restore-time activation target: it
-/// creates application processors lazily while binding them, so discarding
-/// the suffix binders avoids creating VPs that the restore will not run.
-/// Other backends create their VPs with the partition and keep the full
-/// capacity.
+/// A shared restore must never construct an immutable-base exporter.
+#[cfg(target_os = "linux")]
+fn memory_export_source(
+    guards: Option<&SnapshotRestoreGuards>,
+    mode: FileMappingMode,
+) -> Option<membacking::MemoryExportSource> {
+    if !matches!(mode, FileMappingMode::CopyOnWrite) {
+        return None;
+    }
+    let guards = guards?;
+    match membacking::MemoryExportSource::new(&guards.memory) {
+        Ok(source) => Some(source),
+        Err(error) => {
+            tracing::debug!(
+                error = error.as_ref() as &dyn std::error::Error,
+                "worker-local memory export unavailable"
+            );
+            None
+        }
+    }
+}
+
+/// Returns the VP prefix instantiated only for an explicit MSHV activation
+/// target; other backends keep their full topology capacity.
 fn restore_vp_prefix(hypervisor: &str, restore_vp_count: Option<u32>) -> Option<u32> {
     restore_vp_count.filter(|_| hypervisor == <MshvHandle as ResourceId<HypervisorKind>>::ID)
 }
@@ -430,6 +432,23 @@ impl LoadedVm {
 mod tests {
     use super::*;
     use test_with_tracing::test;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_cow_restore_prepares_a_memory_exporter() {
+        let directory = tempfile::tempdir().unwrap();
+        let memory = tempfile::tempfile_in(directory.path()).unwrap();
+        memory.set_len(4096).unwrap();
+        let guards = SnapshotRestoreGuards {
+            directory: File::open(directory.path()).unwrap(),
+            manifest: tempfile::tempfile_in(directory.path()).unwrap(),
+            state: tempfile::tempfile_in(directory.path()).unwrap(),
+            memory,
+            scratch: None,
+        };
+        assert!(memory_export_source(Some(&guards), FileMappingMode::CopyOnWrite).is_some());
+        assert!(memory_export_source(Some(&guards), FileMappingMode::Shared).is_none());
+    }
 
     fn binders() -> Vec<u32> {
         (0..8).collect()

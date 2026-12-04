@@ -201,6 +201,7 @@ impl std::error::Error for MicrovmTeardownError {}
 pub(super) enum GuestSnapshotAction {
     Continue,
     Terminate { exit_code: i32 },
+    Failed { error: String },
 }
 
 struct SnapshotBoundaryController<'a> {
@@ -327,7 +328,9 @@ impl SnapshotBoundaryController<'_> {
                     error = &error as &dyn std::error::Error,
                     "microVM snapshot quiesce left the VM unable to run again; terminating source"
                 );
-                return GuestSnapshotAction::Terminate { exit_code: 1 };
+                return GuestSnapshotAction::Failed {
+                    error: format!("non-retryable snapshot quiesce failure: {error:#}"),
+                };
             }
             Err(error) => {
                 tracing::error!(
@@ -465,7 +468,7 @@ impl SnapshotBoundaryController<'_> {
             let (memory_file, owned_memory) = match capture_memory {
                 CaptureMemory::ColdSharedFile { handle, automatic_file } => {
                     let memory_handle_flush = openvmm_defs::profile::ProfileSpan::start();
-                    handle.sync_all().context("failed to flush snapshot RAM handle")?;
+                    openvmm_helpers::snapshot::publish::sync_snapshot_artifact(handle, "RAM")?;
                     memory_handle_flush.complete(
                         "capture", "memory_handle_flush",
                         openvmm_defs::profile::ProfileCounters {
@@ -578,7 +581,16 @@ impl SnapshotBoundaryController<'_> {
             Err(error) => {
                 let write_error =
                     error.downcast_ref::<openvmm_helpers::snapshot::publish::SnapshotWriteError>();
-                if write_error.is_some_and(|error| error.is_committed()) {
+                if error.is::<openvmm_helpers::snapshot::publish::SnapshotWritebackError>()
+                    || matches!(
+                        write_error,
+                        Some(openvmm_helpers::snapshot::publish::SnapshotWriteError::Writeback(_))
+                    )
+                {
+                    GuestSnapshotAction::Failed {
+                        error: format!("{error:#}"),
+                    }
+                } else if write_error.is_some_and(|error| error.is_committed()) {
                     if let Some(cleanup) = self.microvm.resources.console_socket_cleanup.take()
                         && let Err(cleanup_error) = cleanup.remove_if_owned()
                     {

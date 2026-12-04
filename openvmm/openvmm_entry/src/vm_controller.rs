@@ -353,9 +353,16 @@ impl VmController {
                 }
                 Event::SnapshotRequest(boundary) => {
                     let action = self.handle_guest_snapshot_request(boundary).await;
-                    if let GuestSnapshotAction::Terminate { exit_code } = action {
-                        event_send.send(VmControllerEvent::ExitRequested { code: exit_code });
-                        break;
+                    match action {
+                        GuestSnapshotAction::Continue => {}
+                        GuestSnapshotAction::Terminate { exit_code } => {
+                            event_send.send(VmControllerEvent::ExitRequested { code: exit_code });
+                            break;
+                        }
+                        GuestSnapshotAction::Failed { error } => {
+                            event_send.send(VmControllerEvent::ExitFailed { error });
+                            break;
+                        }
                     }
                 }
             }

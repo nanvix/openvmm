@@ -66,6 +66,10 @@ pub fn check_snapshot_destination(dir: &Path) -> anyhow::Result<()> {
 /// Error publishing a snapshot.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotWriteError {
+    /// A shared artifact's failed writeback may not be reported again.
+    /// Retrying capture could therefore publish bytes that were never durable.
+    #[error(transparent)]
+    Writeback(#[from] SnapshotWritebackError),
     /// Nothing was published at the final destination, and nothing that
     /// remains of the staging directory is a snapshot that restore can open or
     /// an alias to live source RAM.
@@ -99,6 +103,24 @@ pub enum SnapshotWriteError {
         #[source]
         error: anyhow::Error,
     },
+}
+
+/// Non-retryable writeback failure, reusable for RAM and directly owned scratch.
+#[derive(Debug, thiserror::Error)]
+#[error("{artifact} writeback failed; capture cannot be retried safely: {error}")]
+pub struct SnapshotWritebackError {
+    artifact: &'static str,
+    #[source]
+    error: std::io::Error,
+}
+
+/// Syncs a shared artifact. An error forbids resuming this capture source.
+pub fn sync_snapshot_artifact(
+    file: &std::fs::File,
+    artifact: &'static str,
+) -> Result<(), SnapshotWritebackError> {
+    file.sync_all()
+        .map_err(|error| SnapshotWritebackError { artifact, error })
 }
 
 impl SnapshotWriteError {
@@ -241,9 +263,7 @@ pub fn write_snapshot_from_claimed_memory_and_scratch_files(
 ) -> Result<(), SnapshotWriteError> {
     let memory = lease.memory_for_capture(dir)?;
     let flush = openvmm_defs::profile::ProfileSpan::start();
-    memory
-        .sync_all()
-        .context("failed to flush claimed RAM handle")?;
+    sync_snapshot_artifact(memory, "RAM")?;
     flush.complete(
         "capture",
         "memory_handle_flush",
@@ -553,7 +573,7 @@ impl StagingDirectory {
 
     fn rollback(mut self, error: anyhow::Error) -> SnapshotWriteError {
         let Err(cleanup_error) = self.remove_staging_directory() else {
-            return SnapshotWriteError::BeforeCommit(error);
+            return classify_cleaned_failure(error);
         };
         // What remains is safe to leave behind a resumed source only when it
         // is neither a snapshot that restore can open, which would start a
@@ -572,7 +592,7 @@ impl StagingDirectory {
             error = cleanup_error.as_ref() as &dyn std::error::Error,
             "failed to remove snapshot staging artifacts that restore cannot open"
         );
-        SnapshotWriteError::BeforeCommit(error)
+        classify_cleaned_failure(error)
     }
 
     fn remove_staging_directory(&mut self) -> anyhow::Result<()> {
@@ -656,6 +676,13 @@ impl Drop for StagingDirectory {
     }
 }
 
+fn classify_cleaned_failure(error: anyhow::Error) -> SnapshotWriteError {
+    match error.downcast::<SnapshotWritebackError>() {
+        Ok(error) => SnapshotWriteError::Writeback(error),
+        Err(error) => SnapshotWriteError::BeforeCommit(error),
+    }
+}
+
 fn profile_path_counters(
     path: &Path,
     logical_bytes: u64,
@@ -698,9 +725,7 @@ fn publish_owned_memory_file(
         memory_publication,
         MemoryPublication::SyncedOwnedExactFile | MemoryPublication::ClaimedExactFile
     ) {
-        source
-            .sync_all()
-            .context("failed to flush automatic snapshot RAM handle")?;
+        sync_snapshot_artifact(source, "RAM")?;
     }
 
     let memory_path = staging.path().join(MEMORY_FILE_NAME);

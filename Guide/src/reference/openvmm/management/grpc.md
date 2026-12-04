@@ -67,6 +67,11 @@ as not provided, so the ID isn't checked. The restored snapshot's
 ID is returned in `RestoreVMResponse.snapshot_id`. Set `resume` to start the
 restored VM immediately; otherwise it is created paused.
 
+`RestoreVM` accepts only standard-machine manifests without a machine
+contract or resume policy. It refuses microVM and resume artifacts before any
+writable RAM open; use `CreateVM.microvm_snapshot` for their validated,
+claimed restore path.
+
 ## Virtio-console file output
 
 `VmService` can write a virtio-console stream directly to a host file. Set the

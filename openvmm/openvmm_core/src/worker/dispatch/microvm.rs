@@ -391,8 +391,9 @@ impl LoadedVm {
     /// ends it, with nothing published and the source never resumed. A unit
     /// whose task does not answer fails the quiesce instead: it can never
     /// start again, so the VM can neither roll back nor run, and the worker
-    /// tears it down. Each error after the quiesce leaves every unit stopped,
-    /// so the VM can roll back with [`Self::resume_after_failed_snapshot`].
+    /// tears it down. Ordinary save errors after a complete quiesce allow
+    /// rollback with [`Self::resume_after_failed_snapshot`]. Shared writeback
+    /// errors are terminal: a later successful sync cannot repair lost pages.
     pub(super) async fn quiesce_for_snapshot(
         &mut self,
     ) -> Result<openvmm_defs::rpc::SnapshotSaveResponse, openvmm_defs::rpc::SnapshotQuiesceError>
@@ -460,13 +461,12 @@ impl LoadedVm {
         })?;
         save_state.complete("capture", "save_state", Default::default());
         let mapped_memory_flush = openvmm_defs::profile::ProfileSpan::start();
-        self.inner
-            .memory_manager
-            .flush_shared_file_backing()
-            .context("failed to flush mapped guest RAM")
-            .map_err(|error| {
-                openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
-            })?;
+        require_shared_memory_writeback(
+            self.inner
+                .memory_manager
+                .flush_shared_file_backing()
+                .context("shared RAM writeback failed; capture cannot be retried safely"),
+        )?;
         mapped_memory_flush.complete("capture", "mapped_memory_flush", Default::default());
         let effective_command_line = match &self.inner.load_mode {
             openvmm_defs::config::LoadMode::Linux {
@@ -961,6 +961,14 @@ pub(super) fn x86_topology_builder(
     }
 }
 
+fn require_shared_memory_writeback(
+    result: anyhow::Result<()>,
+) -> Result<(), openvmm_defs::rpc::SnapshotQuiesceError> {
+    result.map_err(|error| {
+        openvmm_defs::rpc::SnapshotQuiesceError::Unrecoverable(RemoteError::new(error))
+    })
+}
+
 // The microVM runs on Linux and Windows hosts alone.
 #[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
@@ -998,6 +1006,15 @@ mod tests {
     use vmcore::line_interrupt::LineInterrupt;
     use vmcore::vm_task::SingleDriverBackend;
     use vmcore::vm_task::VmTaskDriverSource;
+
+    #[test]
+    fn failed_shared_memory_writeback_is_not_rollback_safe() {
+        super::require_shared_memory_writeback(Ok(())).unwrap();
+        let error =
+            super::require_shared_memory_writeback(Err(anyhow::anyhow!("injected msync failure")))
+                .unwrap_err();
+        assert!(matches!(error, SnapshotQuiesceError::Unrecoverable(_)));
+    }
 
     fn hold_transaction(
         boundary: &mut SnapshotBoundary,

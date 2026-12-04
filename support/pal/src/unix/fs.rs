@@ -10,29 +10,44 @@ use std::path::Path;
 pub fn file_mount_id(file: &File) -> io::Result<u64> {
     use std::os::fd::AsRawFd;
 
-    // SAFETY: All-zero bytes are a valid initial statx output buffer.
-    let mut metadata: libc::statx = unsafe { std::mem::zeroed() };
+    const STATX_MNT_ID: u32 = 0x1000;
+    // The kernel ABI is 256 bytes on every Linux architecture. The opaque
+    // ranges retain its layout without depending on libc's statx exposure.
+    #[repr(C)]
+    struct Statx {
+        mask: u32,
+        _opaque: [u8; 140],
+        mount_id: u64,
+        _tail: [u64; 13],
+    }
+    let mut metadata = Statx {
+        mask: 0,
+        _opaque: [0; 140],
+        mount_id: 0,
+        _tail: [0; 13],
+    };
     // SAFETY: The descriptor and empty C string are live; statx only writes
     // the supplied output buffer and retains none of its arguments.
     let result = unsafe {
-        libc::statx(
+        libc::syscall(
+            libc::SYS_statx,
             file.as_raw_fd(),
             c"".as_ptr(),
             libc::AT_EMPTY_PATH,
-            libc::STATX_MNT_ID,
-            &mut metadata,
+            STATX_MNT_ID,
+            std::ptr::from_mut(&mut metadata),
         )
     };
     if result != 0 {
         return Err(io::Error::last_os_error());
     }
-    if metadata.stx_mask & libc::STATX_MNT_ID == 0 {
+    if metadata.mask & STATX_MNT_ID == 0 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "STATX_MNT_ID is unavailable",
         ));
     }
-    Ok(metadata.stx_mnt_id)
+    Ok(metadata.mount_id)
 }
 
 /// Renames `from`, relative to the directory `from_directory`, to `to`,
@@ -177,10 +192,21 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn mount_id_is_descriptor_based_across_unlink() {
+        use std::os::fd::AsRawFd;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("file");
         let file = File::create_new(&path).unwrap();
         let mount = file_mount_id(&file).unwrap();
+        let info =
+            std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).unwrap();
+        let expected = info
+            .lines()
+            .find_map(|line| line.strip_prefix("mnt_id:"))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap();
+        assert_eq!(mount, expected);
         assert_eq!(
             mount,
             file_mount_id(&File::open(directory.path()).unwrap()).unwrap()

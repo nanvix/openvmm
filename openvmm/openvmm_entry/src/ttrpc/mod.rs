@@ -806,6 +806,7 @@ fn prepare_snapshot_restore(
         manifest,
         state_bytes,
     } = restore;
+    validate_standard_restore_manifest(manifest)?;
     openvmm_helpers::snapshot::validate_manifest(
         manifest,
         crate::GUEST_ARCH,
@@ -836,6 +837,18 @@ fn prepare_snapshot_restore(
         saved_state,
         snapshot_id: manifest.snapshot_id,
     })
+}
+
+fn validate_standard_restore_manifest(
+    manifest: &openvmm_helpers::snapshot::SnapshotManifest,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        manifest.machine_contract.is_none()
+            && manifest.restore_policy
+                != openvmm_helpers::snapshot::format::SNAPSHOT_RESTORE_POLICY_RESUME,
+        "RestoreVM does not restore machine-contract or resume snapshots; use CreateVM's microvm_snapshot"
+    );
+    Ok(())
 }
 
 impl From<&VmLifecycle> for vmservice::VmState {
@@ -1124,6 +1137,7 @@ impl VmService {
         // expensive VM construction, so a wrong snapshot fails fast. The rest
         // of the manifest is validated against the VM configuration later.
         let snapshot = openvmm_helpers::snapshot::restore::OpenedSnapshot::open(&source_dir)?;
+        validate_standard_restore_manifest(snapshot.manifest())?;
         openvmm_helpers::snapshot::validate_expectations(
             snapshot.manifest(),
             &openvmm_helpers::snapshot::SnapshotExpectations {
@@ -3582,6 +3596,36 @@ mod tests {
     use vfio_assigned_device_resources::BarAddressConfig;
     #[cfg(target_os = "linux")]
     use vmservice::vfio_bar_address::Source;
+
+    #[test]
+    fn standard_restore_refuses_machine_contract_and_resume_before_writable_open() {
+        let fixture = crate::microvm::RecaptureFixture::new(
+            Some(crate::cli_args::microvm::SnapshotTierCli::InstanceCheckpoint),
+            true,
+            None,
+        );
+        let mut restore = RestoreParameters {
+            source_dir: fixture.directory.path().join("must-not-open"),
+            manifest: fixture.manifest.clone(),
+            state_bytes: Vec::new(),
+        };
+        for contract in [true, false] {
+            restore.manifest.restore_policy = if contract { "clone" } else { "resume" }.to_owned();
+            if !contract {
+                restore.manifest.machine_contract = None;
+            }
+            let error = prepare_snapshot_restore(&restore, fixture.manifest.memory_size_bytes, 1)
+                .err()
+                .unwrap();
+            assert!(
+                error.to_string().contains("RestoreVM does not restore"),
+                "{error:#}"
+            );
+            assert!(!fixture.source.join("resume.claim").exists());
+        }
+        restore.manifest.restore_policy.clear();
+        validate_standard_restore_manifest(&restore.manifest).unwrap();
+    }
 
     #[test]
     fn virtio_fs_windows_options() {

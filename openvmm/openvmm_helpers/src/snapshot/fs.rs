@@ -1075,40 +1075,52 @@ impl ExactFilePublication {
             use std::sync::atomic::Ordering;
 
             static PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-            let destination_parent = OpenedSnapshotDirectory::open(snapshot_parent(destination))?;
-            let temporary = std::fs::File::from(
-                nix::fcntl::openat(
-                    &source.file,
-                    ".",
-                    OFlag::O_RDWR | OFlag::O_TMPFILE | OFlag::O_CLOEXEC,
-                    Mode::S_IRUSR | Mode::S_IWUSR,
-                )
-                .map_err(nix_error)
-                .context(
-                    "instance publication requires O_TMPFILE in the retained source directory",
-                )?,
-            );
-            anyhow::ensure!(
-                temporary.metadata()?.dev() == memory.metadata()?.dev()
-                    && pal::unix::fs::file_mount_id(&temporary)?
-                        == pal::unix::fs::file_mount_id(memory)?,
-                "instance RAM and link probe are on different devices or mounts"
-            );
             let name = format!(
                 ".openvmm-instance-link-probe-{}-{}",
                 std::process::id(),
                 PROBE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
             );
-            probe_exact_link(
-                &temporary,
-                &destination_parent,
-                &name,
-                create_hard_link_from_handle,
-            )?;
-            Ok(Self {
-                _source_directory: source.file.try_clone()?,
-                destination_parent,
-            })
+            let result: anyhow::Result<Self> = (|| {
+                let destination_parent =
+                    OpenedSnapshotDirectory::open(snapshot_parent(destination))?;
+                let temporary = std::fs::File::from(
+                    nix::fcntl::openat(
+                        &source.file,
+                        ".",
+                        OFlag::O_RDWR | OFlag::O_TMPFILE | OFlag::O_CLOEXEC,
+                        Mode::S_IRUSR | Mode::S_IWUSR,
+                    )
+                    .map_err(nix_error)
+                    .context(
+                        "instance publication requires O_TMPFILE in the retained source directory",
+                    )?,
+                );
+                anyhow::ensure!(
+                    temporary.metadata()?.dev() == memory.metadata()?.dev()
+                        && pal::unix::fs::file_mount_id(&temporary)?
+                            == pal::unix::fs::file_mount_id(memory)?,
+                    "instance RAM and link probe are on different devices or mounts"
+                );
+                probe_exact_link(
+                    &temporary,
+                    &destination_parent,
+                    &name,
+                    create_hard_link_from_handle,
+                )?;
+                Ok(Self {
+                    _source_directory: source.file.try_clone()?,
+                    destination_parent,
+                })
+            })();
+            if let Err(error) = &result {
+                tracing::warn!(
+                    basename = name,
+                    parent = %snapshot_parent(destination).display(),
+                    error = error.as_ref() as &dyn std::error::Error,
+                    "instance publication probe failed; retain this owned basename for cleanup inventory"
+                );
+            }
+            result
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1148,27 +1160,38 @@ fn probe_exact_link(
     link: impl FnOnce(&std::fs::File, &std::fs::File, &str) -> std::io::Result<&'static str>,
 ) -> anyhow::Result<()> {
     tracing::info!(path = %parent.display_path(name).display(), "probing exact instance publication");
-    link(temporary, &parent.file, name).with_context(|| {
-        format!(
-            "instance publication requires exact linkat at {}",
-            parent.display_path(name).display()
-        )
-    })?;
-    let result = parent
-        .open_regular_file(name, "instance link probe")
-        .and_then(|linked| verify_hard_link_identity(temporary, &linked, 0));
-    // The basename was installed exclusively by this probe, outside the source.
-    nix::unistd::unlinkat(&parent.file, name, nix::unistd::UnlinkatFlags::NoRemoveDir)
-        .map_err(nix_error)
-        .with_context(|| {
+    let result = (|| {
+        link(temporary, &parent.file, name).with_context(|| {
             format!(
-                "failed to remove owned instance link probe {}",
+                "instance publication requires exact linkat at {}",
                 parent.display_path(name).display()
             )
         })?;
-    parent
-        .sync()
-        .context("failed to sync instance link probe cleanup")?;
+        let result = parent
+            .open_regular_file(name, "instance link probe")
+            .and_then(|linked| verify_hard_link_identity(temporary, &linked, 0));
+        // The basename was installed exclusively by this probe, outside the source.
+        nix::unistd::unlinkat(&parent.file, name, nix::unistd::UnlinkatFlags::NoRemoveDir)
+            .map_err(nix_error)
+            .with_context(|| {
+                format!(
+                    "failed to remove owned instance link probe {}",
+                    parent.display_path(name).display()
+                )
+            })?;
+        parent
+            .sync()
+            .context("failed to sync instance link probe cleanup")?;
+        result
+    })();
+    if let Err(error) = &result {
+        tracing::warn!(
+            basename = name,
+            path = %parent.display_path(name).display(),
+            error = error.as_ref() as &dyn std::error::Error,
+            "instance link probe failed; inspect this exact owned basename after writer exit"
+        );
+    }
     result
 }
 

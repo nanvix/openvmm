@@ -117,9 +117,9 @@ pub enum SnapshotQuiesceError {
     /// The VM quiesced completely; the controller may request rollback.
     #[error("snapshot failed after the VM quiesced")]
     RollbackSafe(#[source] RemoteError),
-    /// A state unit did not stop, so the VM can neither roll back nor run
-    /// again; the controller terminates the source.
-    #[error("snapshot quiesce left the VM unable to run again")]
+    /// A state unit did not stop, or shared writeback failed and cannot be
+    /// safely retried. The controller terminates the source.
+    #[error("snapshot quiesce left the VM unable to capture or run safely again")]
     Unrecoverable(#[source] RemoteError),
 }
 

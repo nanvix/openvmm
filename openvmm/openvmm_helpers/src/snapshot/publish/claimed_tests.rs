@@ -10,6 +10,115 @@ use std::os::unix::fs::MetadataExt;
 use test_with_tracing::test;
 
 #[test]
+fn shared_ram_and_scratch_sync_failures_stay_non_retryable_after_cleanup() {
+    for artifact in ["RAM", "scratch"] {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd: std::os::fd::OwnedFd = socket.into();
+        let error = sync_snapshot_artifact(&std::fs::File::from(fd), artifact).unwrap_err();
+        assert!(error.to_string().contains("cannot be retried safely"));
+        let directory = tempfile::tempdir().unwrap();
+        let staging =
+            StagingDirectory::create(directory.path(), &directory.path().join("B")).unwrap();
+        let error = staging.rollback(anyhow::Error::new(error));
+        assert!(matches!(error, SnapshotWriteError::Writeback(_)));
+        assert!(!error.is_rollback_safe());
+    }
+}
+
+#[test]
+fn direct_ram_and_paired_private_scratch_publish_the_correct_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, manifest) = write_instance(dir.path(), true);
+    let b = dir.path().join("B");
+    let lease = OpenedSnapshot::open(&a)
+        .unwrap()
+        .claim_instance(SnapshotMemoryRestoreMode::DirectClaimed, Some(&b))
+        .unwrap();
+    let scratch = tempfile::tempfile_in(dir.path()).unwrap();
+    scratch.set_len(512).unwrap();
+    scratch.write_all_at(&[0xa7; 512], 0).unwrap();
+    write_snapshot_from_claimed_memory_and_scratch_files(
+        &b,
+        &manifest,
+        b"successor",
+        &lease,
+        Some(&scratch),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::metadata(a.join(MEMORY_FILE_NAME)).unwrap().ino(),
+        std::fs::metadata(b.join(MEMORY_FILE_NAME)).unwrap().ino()
+    );
+    assert_ne!(
+        scratch.metadata().unwrap().ino(),
+        std::fs::metadata(b.join(SCRATCH_FILE_NAME)).unwrap().ino()
+    );
+    assert_eq!(
+        std::fs::read(b.join(SCRATCH_FILE_NAME)).unwrap(),
+        vec![0xa7; 512]
+    );
+    assert_eq!(
+        std::fs::read(a.join(SCRATCH_FILE_NAME)).unwrap(),
+        vec![0; 512]
+    );
+}
+
+#[test]
+fn unexpected_link_counts_reclassify_failed_and_committed_publication() {
+    for fail_commit in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, manifest) = write_instance(dir.path(), false);
+        let b = dir.path().join("B");
+        let marker = dir.path().join("pause");
+        let foreign = dir.path().join("unexpected-link");
+        let lease = OpenedSnapshot::open(&a)
+            .unwrap()
+            .claim_instance(SnapshotMemoryRestoreMode::DirectClaimed, Some(&b))
+            .unwrap();
+        std::thread::scope(|scope| {
+            let publication = scope.spawn(|| {
+                write_snapshot_from_claimed_memory_and_scratch_files(
+                    &b,
+                    &manifest,
+                    b"successor",
+                    &lease,
+                    None,
+                    SnapshotPublicationOptions {
+                        pause_before_commit: Some(&marker),
+                    },
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !marker.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(marker.exists());
+            std::fs::hard_link(a.join(MEMORY_FILE_NAME), &foreign).unwrap();
+            if fail_commit {
+                std::fs::create_dir(&b).unwrap();
+            }
+            std::fs::remove_file(&marker).unwrap();
+            let error = publication.join().unwrap().unwrap_err();
+            if fail_commit {
+                assert!(
+                    matches!(error, SnapshotWriteError::CleanupUncertain { .. }),
+                    "{error:#}"
+                );
+                assert!(!b.join(MANIFEST_FILE_NAME).exists());
+            } else {
+                assert!(
+                    matches!(error, SnapshotWriteError::Committed { .. }),
+                    "{error:#}"
+                );
+                assert!(b.join(MANIFEST_FILE_NAME).is_file());
+            }
+            assert!(!error.is_rollback_safe());
+        });
+    }
+}
+
+#[test]
 fn direct_ram_links_exact_inode_and_successor_refuses_predecessor_alias() {
     let dir = tempfile::tempdir().unwrap();
     let (a, manifest) = write_instance(dir.path(), false);
