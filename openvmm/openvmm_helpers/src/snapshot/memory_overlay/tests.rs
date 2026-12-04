@@ -45,3 +45,18 @@ fn overlay_receipt_rejects_another_or_modified_publication_file() {
     file.set_len(8192).unwrap();
     assert!(receipt.validate(&file).is_err());
 }
+
+#[test]
+fn private_memory_preflight_refuses_hugetlb_without_allocating_huge_pages() {
+    use nix::sys::memfd::MFdFlags;
+    let fd = nix::sys::memfd::memfd_create(
+        c"instance-preflight",
+        MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_HUGETLB,
+    )
+    .unwrap();
+    let file = File::from(fd);
+    assert!(matches!(
+        preflight_private_memory(&file, 4096),
+        Err(PrivateMemoryPreflightError::HugeTlb)
+    ));
+}

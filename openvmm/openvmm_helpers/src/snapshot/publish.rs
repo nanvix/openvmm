@@ -267,35 +267,6 @@ pub fn write_snapshot_from_synced_memory_and_scratch_files(
     )
 }
 
-/// Publishes claimed shared RAM by exact link, never by export or copy.
-///
-/// The lease must have probed this parent before its durable claim. All
-/// writers must be stopped and shared mappings flushed. As for owned RAM,
-/// only a rollback-safe error permits the source to continue.
-pub fn write_snapshot_from_claimed_memory_and_scratch_files(
-    dir: &Path,
-    manifest: &SnapshotManifest,
-    saved_state_bytes: &[u8],
-    lease: &ClaimedSnapshot,
-    scratch_file: Option<&std::fs::File>,
-    options: SnapshotPublicationOptions<'_>,
-) -> Result<(), SnapshotWriteError> {
-    let memory = lease.memory_for_capture(dir)?;
-    write_claimed_snapshot(
-        dir,
-        manifest,
-        saved_state_bytes,
-        PublicationMemory {
-            file: memory,
-            mode: MemoryPublication::ClaimedExactFile,
-        },
-        lease,
-        scratch_file,
-        options,
-        None,
-    )
-}
-
 /// Publishes a fresh synced CoW RAM export alongside incoming direct scratch.
 pub fn write_snapshot_from_claimed_scratch_and_synced_memory_files(
     dir: &Path,
@@ -312,6 +283,9 @@ pub fn write_snapshot_from_claimed_scratch_and_synced_memory_files(
         )
         .into());
     }
+    lease
+        .validate_independent_memory_for_capture(memory)
+        .map_err(SnapshotWriteError::Overlay)?;
     write_claimed_snapshot(
         dir,
         manifest,
@@ -389,19 +363,12 @@ fn write_claimed_snapshot(
     options: SnapshotPublicationOptions<'_>,
     overlay: Option<MemoryOverlayReceipt>,
 ) -> Result<(), SnapshotWriteError> {
-    let direct_scratch = lease.scratch_for_capture(dir, scratch_file)?;
     if memory.mode == MemoryPublication::ClaimedExactFile && overlay.is_none() {
-        let flush = openvmm_defs::profile::ProfileSpan::start();
-        sync_snapshot_artifact(lease.memory_observer_for_capture(dir)?, "RAM")?;
-        flush.complete(
-            "capture",
-            "memory_handle_flush",
-            openvmm_defs::profile::ProfileCounters {
-                logical_bytes: Some(manifest.memory_size_bytes),
-                ..Default::default()
-            },
-        );
+        return Err(SnapshotWriteError::Overlay(anyhow::anyhow!(
+            "claimed private RAM publication requires a completed overlay receipt"
+        )));
     }
+    let direct_scratch = lease.scratch_for_capture(dir, scratch_file)?;
     if let Some(scratch) = direct_scratch {
         let flush = openvmm_defs::profile::ProfileSpan::start();
         sync_snapshot_artifact(scratch, "scratch")?;

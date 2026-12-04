@@ -451,8 +451,9 @@ restore flow over both transports:
   requires Linux/KVM and applies recapture's resource/host-share refusals
   even without a destination. Owned, exact-length RAM and scratch require
   one link and nonblocking exclusive inode locks; the durable claim
-  precedes mapping and writable device instantiation. Recapture flushes
-  and links exact RAM without export or copy fallback. After producer exit,
+  precedes private mapping and writable device instantiation. Recapture overlays
+  private 4-KiB pages and independently checks writeback before it
+  links exact RAM without export or copy fallback. After producer exit,
   retire the predecessor before restoring its successor as an instance.
   See [In-place instance RAM](../../../user_guide/openvmm/snapshots.md#in-place-instance-ram).
   Independently, incoming paired scratch recorded as `direct-claimed` is

@@ -78,16 +78,18 @@ default values, forward/backward compatibility) apply.
 ## Memory (`memory.bin`)
 
 For automatically allocated microVM RAM, `memory.bin` is a hard link to the
-exact OpenVMM-owned backing handle. State and manifest are written and flushed
-first; OpenVMM then flushes the stopped guest's shared RAM mappings and exact
-backing handle, creates the link last, and verifies the linked handle's file
+exact OpenVMM-owned backing handle. Linux/KVM privately maps this sparse file
+and overlays private 4-KiB pages while all writers are stopped; it fsyncs the
+writer and an independently opened observer before publication. Other cold
+backends retain their shared mapped flush and handle sync. State and manifest
+are written and flushed before the link, which verifies the linked handle's file
 identity and EOF before the staging directory is renamed into place. Linux
 prefers `linkat(AT_EMPTY_PATH)` and can use a `/proc/self/fd` link with a
 device/inode proof. Windows uses handle-relative `FileLinkInformation` and
 verifies `FILE_ID_INFO`. Filesystems that cannot create the link fall back to
 an independent sparse-aware copy.
 
-A recapture of restored microVM RAM first materializes the worker's private
+A reusable CoW recapture of restored microVM RAM first materializes the worker's private
 copy-on-write mapping into a new owned file, after quiesce. Its publication
 uses the same exact-handle path. The successor contains full RAM, not a
 delta, and shares no RAM inode or lifetime dependency with its source.
@@ -98,6 +100,14 @@ chunks. These are capture implementations of the same complete artifact,
 not different formats.
 Base cloning/copying inherits allocated extents; zero private pages can punch
 holes in the successor without changing its logical length or byte contents.
+
+Direct-claimed instance RAM instead keeps its inode. Its durable claim precedes
+private mapping; worker-local pagemap selects private pages to overlay without
+a base copy. Only a completed overlay plus independent observer sync yields the
+non-cloneable publication receipt. Zero-page punches preserve live CoW pages.
+Overlay failure is terminal, not a reason to run the VM against a partly changed
+base. Fully successful overlays can be repeated after safe publication rollback.
+The artifact format, storage generation and exact-link retirement rules do not change.
 
 User-supplied RAM always uses the independent-copy path, never a hard link.
 Clone support is used when available, with allocated-range or zero-scan copying

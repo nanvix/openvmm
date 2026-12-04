@@ -38,12 +38,25 @@ in the `--memory` option when launching a standard VM. A cold-booted microVM
 launched with `--snapshot-destination` automatically creates temporary
 file-backed RAM in the destination's parent directory when no backing file
 was supplied. A recapturable restore defaults to the worker's private
-copy-on-write RAM mapping; explicit direct-claimed restores instead retain
-the instance's shared RAM file. Capture
+copy-on-write RAM mapping; explicit direct-claimed restores privately map
+the instance's claimed RAM file and overlay private pages at recapture. Capture
 with sandbox blocks additionally requires
 `--snapshot-tier platform|workload-start|instance-checkpoint`. Platform and
 workload-start snapshots are reusable clones; instance checkpoints are
 single-use resumes.
+
+Automatic cold backing is private on Linux/KVM, selected after backend
+resolution. All cold capture tiers use that path, including platform templates.
+Untouched RAM stays sparse; capture overlays private 4-KiB pages, syncs the writer
+and an independently opened observer, and publishes the owned file. Guest writes
+do not continuously dirty the RAM file. Transparent-huge-page policy is unchanged:
+large file-cache folios can coexist with anonymous 4-KiB CoW pages.
+The first overlay skips already-hole zero runs only on a verified fresh sparse
+cold file; owned retries and restored files still clear zero overwrites.
+Explicit `--memory file=` remains shared and independently copied on capture.
+MSHV and WHP retain shared automatic cold RAM and its mapped flush. Periodic
+RAM-file rewriting is a known Linux page-cache/THP limitation, expected on
+Linux/MSHV too; WHP runtime writeback is unmeasured.
 
 A workload-start or instance-checkpoint capture binds its read-only layers and
 any paired scratch to the storage generation that
@@ -246,7 +259,7 @@ requires an `instance-checkpoint`/resume microVM on Linux/KVM. It refuses
 resource targets or capacity overrides, activation, policy replacement, absent
 scratch and host shares, even when no successor destination is supplied.
 
-Before any shared RAM mapping or writable device is instantiated, OpenVMM
+Before any RAM mapping or writable device is instantiated, OpenVMM
 validates the artifacts, acquires nonblocking exclusive inode locks (RAM then
 scratch), and durably creates `resume.claim`. Instance RAM and scratch must be
 owned regular files of the recorded lengths with exactly one link; this
@@ -254,12 +267,21 @@ also applies to Linux instance restores using copy-on-write RAM. Reusable
 clone templates retain their ordinary hard-link behavior. The locks exclude
 cooperating holders, not arbitrary open descriptors.
 
-Direct RAM writes change the spent input in place. Recapture flushes shared
-RAM and links that exact inode into the successor, without memory export,
-pagemap scanning or a copy fallback. A real unnamed-file/link probe through the
+Direct guest writes remain private. Recapture scans worker-local pagemap and
+overlays only private 4-KiB pages into that same spent inode, punching private
+zero pages when supported. It fsyncs the writer, independently observes
+writeback errors, then exact-links the inode without a base copy or exporter
+fallback. Publication consumes a non-cloneable receipt for that overlay attempt.
+A real unnamed-file/link probe through the
 retained source directory into the destination parent must succeed before
 claim, with probe, RAM and incoming direct scratch on the same mount. Exporter debugging
 modes `m1` and `verify` are refused.
+
+Preclaim host refusals have stable codes: `E_IC_PAGEMAP_UNAVAILABLE`,
+`E_IC_HOST_PAGE_SIZE` and `E_IC_HUGETLB`. The worker repeats eligibility and
+original-private-mapping checks, refusing second RAM-inode views or live
+cross-process RAM sharing. Private guest RAM is excluded from fork inheritance
+with MADV_DONTFORK. Every RAM writer must be quiesced before overlay.
 
 An incoming paired scratch recorded as `direct-claimed` retains its inode at
 recapture, independently of RAM mode or B's selected scratch restore policy.
@@ -276,14 +298,17 @@ copying that direct upper.
 
 Success publishes and terminates the producer. After producer exit, retire
 and sync the spent predecessor before restoring its successor: until then,
-the shared RAM's two links make the successor ineligible as an instance.
+the RAM inode's two links make the successor ineligible as an instance.
 A failed startup, process loss, or failed claim attempt never removes a claim
 to permit retry. A precommit rollback may continue the same VM only after
 all staged aliases are removed and cleanup is synced; uncertain cleanup
-terminates it. A live shared RAM file alone is not a valid checkpoint.
+terminates it. A spent RAM file alone is not a valid checkpoint.
 
-A shared-RAM mapping or handle writeback failure is terminal for both cold
-capture-capable and direct-restored VMs. The failed pages can become clean in
+A private overlay failure is terminal, even before publication; discard must
+never expose a partially overlaid base to a resumed VM. Successful overlay and
+observation followed by a fully cleaned publication failure can still roll back
+and retry idempotently in the same VM. Shared-mapping or observer writeback
+failure is also terminal. The failed pages can become clean in
 the host cache even when their durable write failed, and a later sync may
 report success. OpenVMM therefore never resumes that source for another
 capture; its outcome is a VMM failure. CoW export still writes a fresh file
@@ -652,8 +677,8 @@ in bounded chunks and writes nonzero 4-KiB pages. Both paths sync before
 publication; their cost is on capture, not restore. The successor's
 `memory.bin` is self-contained and has a different inode from its ancestors,
 which may be deleted without breaking it.
-With explicit direct-claimed RAM, the shared file instead follows
-[in-place instance RAM](#in-place-instance-ram): flush and exact-link the
+With explicit direct-claimed RAM, the claimed file instead follows
+[in-place instance RAM](#in-place-instance-ram): private-page overlay and exact-link the
 same inode, then retire the spent predecessor after producer exit.
 
 The restore acknowledgement only releases its boundary and host-input gate;
@@ -984,7 +1009,7 @@ immediately with a clear error if any active device does not support it.
 - Restores default to private copy-on-write RAM, so a clone-policy snapshot can be
   restored repeatedly without copying it or modifying `memory.bin`.
   Instance-checkpoint snapshots permit one restore attempt and may explicitly
-  opt into shared/writable direct RAM on Linux/KVM.
+  opt into claimed private RAM with in-place overlay on Linux/KVM.
 - VMs using VPCI or PCIe devices do not currently support save/restore
 - OpenHCL-based VMs do not currently support this snapshot mechanism
 - VMs using PCAT firmware do not support save/restore

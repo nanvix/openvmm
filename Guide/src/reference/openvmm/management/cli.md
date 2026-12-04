@@ -413,7 +413,9 @@ describes the source definitions.
   endpoint failed, is saved in the snapshot and written by the restored VM.
   A request with no configured destination is ignored and the guest
   continues. Capture requires 1, 2, 4, or 8 vCPUs and KVM, MSHV, or WHP.
-  Cold capture additionally requires shared file-backed RAM. Sandbox block
+  Cold capture requires file-backed RAM. Automatic Linux/KVM backing is private
+  and overlaid in place at capture; MSHV/WHP automatic and explicit files remain
+  shared, with their existing mapped flush. Sandbox block
   media must be cached regular raw files with nonzero 512-byte-aligned geometry.
   An attached virtio console saves accepted but undelivered input and the offset
   of a partially forwarded guest transmit descriptor. An attached microVM
@@ -688,8 +690,9 @@ describes the source definitions.
   instance-checkpoint/resume microVM on Linux/KVM, fixed captured resources
   and no host shares, activation, policy replacement or absent scratch.
   RAM and scratch must be owned, exact-length regular files with one link
-  and no cooperating lock holder. A durable single-use claim precedes shared
-  mapping and device instantiation. Direct recapture flushes and exact-links
+  and no cooperating lock holder. A durable single-use claim precedes private
+  mapping and device instantiation. Direct recapture overlays private pages,
+  syncs the writer and an independent observer, then exact-links
   RAM without an exporter or copy fallback; retire the spent predecessor
   after producer exit before the next instance restore. See
   [In-place instance RAM](../../../user_guide/openvmm/snapshots.md#in-place-instance-ram).

@@ -9,7 +9,8 @@
 //! configuration from that generation's manifest. Just before the VM worker
 //! launches, the opened generation is validated against the VM configuration,
 //! claimed if it is a single-use resume snapshot, and its RAM is mapped
-//! copy-on-write by default, or shared for an explicitly claimed instance
+//! privately, with an immutable base by default or an in-place overlay writer
+//! for an explicitly claimed instance
 //! ([`SnapshotRestore::prepare`]). Its open artifact handles then
 //! move to the worker, which keeps the generation pinned until VM teardown.
 //! The `--restore-ready-path` endpoint is connected next

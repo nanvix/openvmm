@@ -163,13 +163,13 @@ pub enum SnapshotMemoryExportCli {
     Verify,
 }
 
-/// Mapping policy for an incoming RAM artifact; independent of successor policy.
+/// Ownership and capture policy for incoming private RAM; independent of successor policy.
 #[derive(Debug, Copy, Clone, Default, ValueEnum, PartialEq, Eq)]
 pub enum SnapshotMemoryRestoreModeCli {
     /// Keep writes private to this VM.
     #[default]
     CopyOnWrite,
-    /// Consume an instance checkpoint and map its exact RAM shared/writable.
+    /// Consume an instance checkpoint and overlay private RAM into its exact file.
     DirectClaimed,
 }
 
@@ -420,7 +420,7 @@ pub struct MicrovmCli {
     pub x_snapshot_memory_export: Option<SnapshotMemoryExportCli>,
 
     /// Map incoming RAM privately (default), or consume an instance-checkpoint
-    /// and map its RAM shared/writable. Direct mode initially requires Linux/KVM,
+    /// and overlay private RAM into its exact inode. Direct requires Linux/KVM,
     /// fixed captured resources, no host shares, and exclusive owned RAM/scratch.
     #[clap(long, value_enum, value_name = "MODE", requires = "restore_snapshot")]
     pub snapshot_memory_restore_mode: Option<SnapshotMemoryRestoreModeCli>,
@@ -1085,7 +1085,7 @@ impl Options {
         if self.microvm.snapshot_destination.is_some() && self.restore_snapshot.is_none() {
             anyhow::ensure!(
                 !self.private_memory(),
-                "microVM snapshot capture requires shared file-backed RAM"
+                "microVM snapshot capture requires automatic or explicit file-backed RAM, not anonymous private RAM"
             );
             anyhow::ensure!(
                 !self.memory.hugepages,

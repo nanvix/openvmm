@@ -1082,7 +1082,7 @@ message MicrovmSnapshotConfig {
         MEMORY_RESTORE_MODE_UNSPECIFIED = 0;
         // Keep writes private to this VM.
         MEMORY_RESTORE_MODE_COPY_ON_WRITE = 1;
-        // Consume an instance-checkpoint and map its exact RAM shared/writable.
+        // Consume an instance-checkpoint and overlay private RAM into its exact file.
         // Initially Linux/KVM only, with fixed resources and no host shares.
         MEMORY_RESTORE_MODE_DIRECT_CLAIMED = 2;
     }

@@ -66,13 +66,13 @@ enum IncomingScratch {
     DirectClaimed,
 }
 
-/// How a restore maps its exact RAM artifact.
+/// Whether private RAM is exported independently or overlaid into its claimed artifact.
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
 pub enum SnapshotMemoryRestoreMode {
     /// Keep writes private and leave the artifact reusable where its policy permits.
     #[default]
     CopyOnWrite,
-    /// Consume an instance checkpoint and write through its RAM file.
+    /// Consume an instance checkpoint and overlay private pages into its RAM file.
     DirectClaimed,
 }
 
@@ -161,6 +161,26 @@ impl ClaimedSnapshot {
     ) -> anyhow::Result<&std::fs::File> {
         self.memory_for_capture(destination)?;
         Ok(&self.memory_observer)
+    }
+
+    /// The mixed scratch publisher requires a genuinely independent RAM export.
+    pub fn validate_independent_memory_for_capture(
+        &self,
+        file: &std::fs::File,
+    ) -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let source = self.snapshot.memory_file.metadata()?;
+            let output = file.metadata()?;
+            anyhow::ensure!(
+                (source.dev(), source.ino()) != (output.dev(), output.ino()),
+                "claimed RAM publication requires an overlay receipt, not the CoW scratch publisher"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = file;
+        Ok(())
     }
 
     /// Whether the incoming artifact, not the successor policy, owns scratch in place.

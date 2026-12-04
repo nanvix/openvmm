@@ -40,7 +40,7 @@ pub struct SnapshotRestoreGuards {
     pub manifest: std::fs::File,
     /// Open saved-state artifact.
     pub state: std::fs::File,
-    /// Open memory artifact backing the private or claimed shared mapping.
+    /// Open memory artifact backing the private mapping.
     /// For instance restores its open description holds the RAM inode lock.
     pub memory: std::fs::File,
     /// Paired instance scratch and its lifetime inode lock, if any.

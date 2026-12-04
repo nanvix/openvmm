@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 //! Validation of an opened snapshot generation against the VM configuration,
-//! and preparation of the private or claimed shared RAM and saved state it restores.
+//! and preparation of its private RAM mapping and saved state.
 
 use crate::Options;
 use crate::cli_args::microvm::SnapshotMemoryRestoreModeCli;
@@ -87,6 +87,10 @@ pub(crate) fn prepare_snapshot_restore_for_config(
     memory: MemoryRestoreOptions<'_>,
 ) -> anyhow::Result<PreparedSnapshotRestore> {
     let artifact_prepare = openvmm_defs::profile::ProfileSpan::start();
+    #[cfg(target_os = "linux")]
+    if memory.mode == SnapshotMemoryRestoreMode::DirectClaimed {
+        snapshot.preflight_private_memory(crate::system_page_size())?;
+    }
     let manifest = snapshot.manifest();
     // Validate manifest against current VM config.
     openvmm_helpers::snapshot::validate_manifest(
@@ -126,10 +130,6 @@ pub(crate) fn prepare_snapshot_restore_for_config(
         );
     }
 
-    #[cfg(target_os = "linux")]
-    if memory.mode == SnapshotMemoryRestoreMode::DirectClaimed {
-        snapshot.preflight_private_memory(crate::system_page_size())?;
-    }
     let (memory_file, snapshot, claimed) = if manifest.restore_policy
         == openvmm_helpers::snapshot::format::SNAPSHOT_RESTORE_POLICY_RESUME
     {
@@ -170,11 +170,8 @@ pub(crate) fn prepare_snapshot_restore_for_config(
     } else {
         None
     };
-    let shared_memory = if copy_on_write {
-        openvmm_helpers::shared_memory::file_to_copy_on_write_memory_fd(memory_file)?
-    } else {
-        openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file)?
-    };
+    let shared_memory =
+        openvmm_helpers::shared_memory::file_to_copy_on_write_memory_fd(memory_file)?;
     cow_section_create.complete(
         "restore",
         if !in_place {

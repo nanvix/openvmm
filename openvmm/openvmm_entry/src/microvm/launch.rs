@@ -38,14 +38,14 @@ pub(crate) enum CaptureMemory {
         automatic_file: Option<tempfile::NamedTempFile>,
     },
     RestoredWorkerMapping(super::RecapturePlan),
-    RestoredClaimedShared(super::RecapturePlan),
+    RestoredClaimedPrivate(super::RecapturePlan),
 }
 
 impl CaptureMemory {
     pub(crate) fn source_directory(&self) -> Option<&Path> {
         match self {
             Self::ColdSharedFile { .. } | Self::ColdPrivateFile { .. } => None,
-            Self::RestoredWorkerMapping(plan) | Self::RestoredClaimedShared(plan) => {
+            Self::RestoredWorkerMapping(plan) | Self::RestoredClaimedPrivate(plan) => {
                 Some(&plan.source_directory)
             }
         }
@@ -78,7 +78,7 @@ impl CaptureMemory {
                     );
                 }
             }
-            Self::RestoredWorkerMapping(_) | Self::RestoredClaimedShared(_) => {}
+            Self::RestoredWorkerMapping(_) | Self::RestoredClaimedPrivate(_) => {}
         }
         Ok(())
     }
@@ -228,7 +228,7 @@ impl MicrovmLaunch {
                 if opt.microvm.snapshot_memory_restore_mode
                     == Some(crate::cli_args::microvm::SnapshotMemoryRestoreModeCli::DirectClaimed)
                 {
-                    CaptureMemory::RestoredClaimedShared(plan)
+                    CaptureMemory::RestoredClaimedPrivate(plan)
                 } else {
                     CaptureMemory::RestoredWorkerMapping(plan)
                 },

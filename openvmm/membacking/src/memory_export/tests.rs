@@ -95,7 +95,11 @@ fn in_place_overlay_preserves_bytes_holes_and_live_private_pages() {
         guest.fill_at(0xa0000, 0x53, 4096).unwrap();
         guest.fill_at(0x200000, 0x64, 5 * 1024 * 1024).unwrap();
         let mut expected = vec![0; length as usize];
-        guest.read_at(0, &mut expected).unwrap();
+        expected[0x30000..0x31000].fill(0x72);
+        expected[0xa0000..0xa1000].fill(0x53);
+        expected[0x200000..0x700000].fill(0x64);
+        let clean = length - PAGE_SIZE;
+        assert_eq!(pagemap_entry(&guest, clean) & (PRESENT | SWAPPED), 0);
         for _ in 0..2 {
             let stats = source.overlay(&guest, &ranges, &mut || Ok(())).unwrap();
             assert!(stats.dirty_pages >= 5 * 256 + 2);
@@ -104,9 +108,11 @@ fn in_place_overlay_preserves_bytes_holes_and_live_private_pages() {
             let mut actual = vec![0; length as usize];
             file.read_exact_at(&mut actual, 0).unwrap();
             assert_eq!(actual, expected);
-            guest.read_at(0, &mut actual).unwrap();
-            assert_eq!(actual, expected);
+            assert_eq!(pagemap_entry(&guest, clean) & (PRESENT | SWAPPED), 0);
         }
+        let mut actual = vec![0; length as usize];
+        guest.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual, expected);
         let extra = sparse_mmap::SparseMapping::new(length as usize).unwrap();
         extra.map_file(0, length as usize, file, 0, false).unwrap();
         assert!(
@@ -187,6 +193,7 @@ fn in_place_generation_is_checked_before_mutation_and_partial_replay_is_idempote
         let manager = map_base(named.as_file(), &ranges, false).await;
         let guest = manager.client().guest_memory().await.unwrap();
         guest.fill_at(0, 0x43, 6 << 20).unwrap();
+        guest.fill_at((8 << 20) - PAGE_SIZE, 0x71, 4096).unwrap();
         named
             .as_file()
             .set_modified(std::time::SystemTime::UNIX_EPOCH)
@@ -200,10 +207,24 @@ fn in_place_generation_is_checked_before_mutation_and_partial_replay_is_idempote
                 ))
                 .is_err()
         );
+        let mut last = [0; 4096];
+        named
+            .as_file()
+            .read_exact_at(&mut last, (8 << 20) - PAGE_SIZE)
+            .unwrap();
+        assert_eq!(
+            last, [0; 4096],
+            "the failing first run must precede the final private page"
+        );
         source.overlay(&guest, &ranges, &mut || Ok(())).unwrap();
         let mut bytes = vec![0; 6 << 20];
         named.as_file().read_exact_at(&mut bytes, 0).unwrap();
         assert!(bytes.iter().all(|&b| b == 0x43));
+        named
+            .as_file()
+            .read_exact_at(&mut last, (8 << 20) - PAGE_SIZE)
+            .unwrap();
+        assert_eq!(last, [0x71; 4096]);
     });
 }
 

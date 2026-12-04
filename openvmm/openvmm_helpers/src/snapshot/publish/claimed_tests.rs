@@ -9,6 +9,72 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use test_with_tracing::test;
 
+fn write_snapshot_from_claimed_memory_and_scratch_files(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    state: &[u8],
+    lease: &ClaimedSnapshot,
+    scratch: Option<&std::fs::File>,
+    options: SnapshotPublicationOptions<'_>,
+) -> Result<(), SnapshotWriteError> {
+    let receipt =
+        MemoryOverlayReceipt::observe(Default::default(), lease.memory_observer_for_capture(dir)?)?;
+    write_snapshot_from_overlaid_claimed_memory_and_scratch_files(
+        dir, manifest, state, lease, scratch, options, receipt,
+    )
+}
+
+#[test]
+fn skipping_overlay_cannot_publish_claimed_private_ram() {
+    let directory = tempfile::tempdir().unwrap();
+    let (a, manifest) = write_instance(directory.path(), false);
+    let b = directory.path().join("B");
+    let lease = OpenedSnapshot::open(&a)
+        .unwrap()
+        .claim_instance(SnapshotMemoryRestoreMode::DirectClaimed, Some(&b))
+        .unwrap();
+    let error = write_claimed_snapshot(
+        &b,
+        &manifest,
+        b"state",
+        PublicationMemory {
+            file: lease.memory_for_capture(&b).unwrap(),
+            mode: MemoryPublication::ClaimedExactFile,
+        },
+        &lease,
+        None,
+        Default::default(),
+        None,
+    )
+    .unwrap_err();
+    assert!(!error.is_rollback_safe());
+    assert!(matches!(error, SnapshotWriteError::Overlay(_)));
+    assert!(!b.exists());
+}
+
+#[test]
+fn mixed_scratch_publisher_cannot_bypass_the_ram_overlay_receipt() {
+    let directory = tempfile::tempdir().unwrap();
+    let (a, manifest) = direct_scratch_instance(directory.path());
+    let b = directory.path().join("B");
+    let lease = OpenedSnapshot::open(&a)
+        .unwrap()
+        .claim_instance(SnapshotMemoryRestoreMode::DirectClaimed, Some(&b))
+        .unwrap();
+    let error = write_snapshot_from_claimed_scratch_and_synced_memory_files(
+        &b,
+        &manifest,
+        b"state",
+        lease.memory_for_capture(&b).unwrap(),
+        &lease,
+        None,
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, SnapshotWriteError::Overlay(_)));
+    assert!(!b.exists());
+}
+
 fn direct_scratch_instance(parent: &Path) -> (PathBuf, SnapshotManifest) {
     let (a, _) = write_instance(parent, true);
     let mut manifest = crate::snapshot::restore::read_snapshot_manifest(&a).unwrap();
