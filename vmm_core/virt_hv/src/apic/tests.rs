@@ -487,6 +487,38 @@ async fn halts_a_vp_whose_cr8_hv_doesnt_take(driver: DefaultDriver) {
     );
 }
 
+// Test: Write VP 0's TPR through the APIC page with 135h, which sets a reserved bit (bit 8); then
+//       switch the APIC to x2APIC mode, write 50h to the TPR's MSR, then 100h, and scan the VP.
+// Expected: the page write sets hv's CR8 to 3, ignoring the reserved bits, as hardware does; the
+//       MSR write of 50h sets it to 5, and the one of 100h raises #GP and leaves it at 5. hv took
+//       every CR8, so the scan runs the VP. libhv's fake takes any CR8, unlike hv, which takes
+//       only values below 16, so the test checks the values that reached it.
+#[async_test]
+async fn keeps_the_tprs_reserved_bits_out_of_cr8(driver: DefaultDriver) {
+    let (_partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+    let dev = Errors::default();
+    let cr8 = |processor: &HvProcessor<'_>| {
+        let mut cr8 = [0];
+        let names = [RegisterName::CR8];
+        processor.vp.get_registers(&names, &mut cr8).unwrap();
+        cr8[0]
+    };
+
+    processor.apic_write(&dev, 0xfee0_0080, &0x135_u32.to_le_bytes());
+    assert_eq!(cr8(&processor), 3);
+    assert!(processor.write_msr(&dev, 0x1b, 0xfee0_0d00).is_ok());
+    assert!(processor.write_msr(&dev, 0x808, 0x50).is_ok());
+    assert_eq!(cr8(&processor), 5);
+    assert!(matches!(
+        processor.write_msr(&dev, 0x808, 0x100),
+        Err(MsrFault::Gp(MsrError::InvalidAccess))
+    ));
+    assert_eq!(cr8(&processor), 5);
+    assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
+    assert!(dev.0.borrow().is_empty());
+}
+
 /// Devices without interrupts, which record fatal errors.
 #[derive(Default)]
 struct Errors(RefCell<Vec<String>>);
