@@ -51,6 +51,8 @@ pub enum VmRpc {
     /// Materialize a restored microVM's private RAM into an owned temporary.
     /// Only accepted after a complete snapshot quiesce.
     ExportMemory(FailableRpc<MemoryExportRequest, MemoryExportStats>),
+    /// Overlay private pages into the worker's retained owned RAM inode.
+    OverlayMemoryInPlace(FailableRpc<MemoryOverlayRequest, MemoryOverlayStats>),
     WriteMemory(FailableRpc<(u64, Vec<u8>), ()>),
     /// Updates the command line parameters that will be passed to the boot shim
     /// on the *next* VM load. This will replace the existing command line parameters.
@@ -80,6 +82,28 @@ pub struct MemoryExportRequest {
     pub file: File,
     /// Guest physical ranges paired with their packed offsets in the file.
     pub ranges: Vec<(MemoryRange, u64)>,
+}
+
+/// Testing boundary for one stopped in-place overlay attempt.
+#[derive(Default, MeshPayload)]
+pub struct MemoryOverlayRequest {
+    /// Bounded pause after a real mutation; never a snapshot artifact.
+    pub pause_after_batch: Option<String>,
+}
+
+/// Completed writer-side overlay and fsync; observer sync is still required.
+#[derive(Debug, Default, MeshPayload)]
+pub struct MemoryOverlayStats {
+    /// Private 4-KiB pages processed.
+    pub private_pages: u64,
+    /// Zero pages successfully punched.
+    pub punched_pages: u64,
+    /// Zero pages already holes in the first pristine cold overlay.
+    pub skipped_zero_pages: u64,
+    /// Successful punch operations.
+    pub punch_operations: u64,
+    /// Time spent trying punches.
+    pub punch_duration_ns: u64,
 }
 
 /// I/O performed by a successful worker-local memory export.
@@ -160,6 +184,7 @@ impl fmt::Debug for VmRpc {
             VmRpc::CompleteReloadIgvm(_) => "CompleteReloadIgvm",
             VmRpc::ReadMemory(_) => "ReadMemory",
             VmRpc::ExportMemory(_) => "ExportMemory",
+            VmRpc::OverlayMemoryInPlace(_) => "OverlayMemoryInPlace",
             VmRpc::WriteMemory(_) => "WriteMemory",
             VmRpc::UpdateCliParams(_) => "UpdateCliParams",
             VmRpc::AddPcieDevice(_) => "AddPcieDevice",

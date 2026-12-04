@@ -396,6 +396,7 @@ impl Worker for VmWorker {
             block_with_io(|_| vm.load(saved_state, parameters.notify, restore_params.state))
                 .map_err(&hint)?;
         vm.snapshot_boundary = microvm_params.snapshot_boundary;
+        vm.validate_in_place_memory()?;
 
         LOADED_VM.store(&vm);
 
@@ -4393,6 +4394,9 @@ impl LoadedVm {
                     }
                     VmRpc::ExportMemory(rpc) => {
                         rpc.handle_failable_sync(|request| self.export_memory(request));
+                    }
+                    VmRpc::OverlayMemoryInPlace(rpc) => {
+                        rpc.handle_failable_sync(|request| self.overlay_memory_in_place(request));
                     }
                     VmRpc::WriteMemory(rpc) => rpc.handle_failable_sync(|(gpa, bytes)| {
                         self.inner.gm.write_at(gpa, bytes.as_slice())

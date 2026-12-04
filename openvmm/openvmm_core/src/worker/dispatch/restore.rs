@@ -46,6 +46,21 @@ impl RestoreParameters {
     /// Takes the restore inputs out of the worker parameters.
     pub(super) fn take(parameters: &mut VmWorkerParameters) -> anyhow::Result<Self> {
         let guards = parameters.snapshot_restore_guards.take();
+        let in_place = parameters.in_place_memory.take();
+        #[cfg(not(target_os = "linux"))]
+        anyhow::ensure!(in_place.is_none(), "in-place RAM capture requires Linux");
+        #[cfg(target_os = "linux")]
+        let memory_overlay = in_place
+            .map(|backing| {
+                Ok::<_, anyhow::Error>(InPlaceMemory {
+                    source: membacking::InPlaceMemorySource::new(
+                        backing.file,
+                        backing.fresh_sparse,
+                    )?,
+                    ranges: backing.ranges,
+                })
+            })
+            .transpose()?;
         let ready_sink = parameters.restore_ready_sink.take();
         let gate_timeout = parameters.restore_gate_timeout.take();
         let restore_vp_count = parameters.restore_vp_count.take();
@@ -64,7 +79,13 @@ impl RestoreParameters {
         Ok(Self {
             state: SnapshotRestore {
                 #[cfg(target_os = "linux")]
-                memory_export: memory_export_source(guards.as_ref(), file_mapping_mode),
+                memory_export: memory_export_source(
+                    guards.as_ref(),
+                    file_mapping_mode,
+                    memory_overlay.is_some(),
+                ),
+                #[cfg(target_os = "linux")]
+                memory_overlay,
                 time_abi,
                 vp_prefix,
                 ready_sink,
@@ -87,8 +108,9 @@ impl RestoreParameters {
 fn memory_export_source(
     guards: Option<&SnapshotRestoreGuards>,
     mode: FileMappingMode,
+    in_place: bool,
 ) -> Option<membacking::MemoryExportSource> {
-    if !matches!(mode, FileMappingMode::CopyOnWrite) {
+    if in_place || !matches!(mode, FileMappingMode::CopyOnWrite) {
         return None;
     }
     let guards = guards?;
@@ -139,6 +161,9 @@ fn select_instantiated_vps<T>(
 /// Snapshot-restore state of a [`LoadedVm`].
 #[derive(Default)]
 pub(super) struct SnapshotRestore {
+    /// In-place capture is never an immutable-base M2 export.
+    #[cfg(target_os = "linux")]
+    pub(super) memory_overlay: Option<InPlaceMemory>,
     /// Original immutable memory-file generation for capture-only export.
     #[cfg(target_os = "linux")]
     pub(super) memory_export: Option<membacking::MemoryExportSource>,
@@ -172,6 +197,12 @@ pub(super) struct SnapshotRestore {
     /// Profile span from the guest's first selection of the restore packet to
     /// its acknowledgement of a gated restore.
     repair_profile: Option<ProfileSpan>,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct InPlaceMemory {
+    pub(super) source: membacking::InPlaceMemorySource,
+    pub(super) ranges: Vec<(memory_range::MemoryRange, u64)>,
 }
 
 /// A post-restore event handled by the VM worker's run loop.
@@ -446,8 +477,9 @@ mod tests {
             memory,
             scratch: None,
         };
-        assert!(memory_export_source(Some(&guards), FileMappingMode::CopyOnWrite).is_some());
-        assert!(memory_export_source(Some(&guards), FileMappingMode::Shared).is_none());
+        assert!(memory_export_source(Some(&guards), FileMappingMode::CopyOnWrite, false).is_some());
+        assert!(memory_export_source(Some(&guards), FileMappingMode::Shared, false).is_none());
+        assert!(memory_export_source(Some(&guards), FileMappingMode::CopyOnWrite, true).is_none());
     }
 
     fn binders() -> Vec<u32> {

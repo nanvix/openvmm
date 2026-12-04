@@ -916,6 +916,7 @@ pub(super) async fn create(
             saved_state,
             shared_memory,
             shared_memory_copy_on_write: worker_restore.shared_memory_copy_on_write,
+            in_place_memory: None,
             snapshot_restore_guards: worker_restore.guards,
             snapshot_boundary_requests,
             snapshot_ready,

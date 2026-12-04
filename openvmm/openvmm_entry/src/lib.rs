@@ -3134,6 +3134,7 @@ async fn run_control_inner(
             saved_state,
             shared_memory,
             shared_memory_copy_on_write: restore.shared_memory_copy_on_write,
+            in_place_memory: None,
             snapshot_restore_guards: restore.guards,
             snapshot_boundary_requests,
             snapshot_ready,

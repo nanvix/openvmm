@@ -60,6 +60,17 @@ pub struct SavedState {
 
 /// Launch parameters for the VM worker.
 #[derive(MeshPayload)]
+pub struct InPlaceMemoryBacking {
+    /// Exact writable RAM file; never the independent writeback observer.
+    pub file: std::fs::File,
+    /// Only a new sparse automatic cold file, with no other writer.
+    pub fresh_sparse: bool,
+    /// Complete original GPA ranges and packed file offsets.
+    pub ranges: Vec<(memory_range::MemoryRange, u64)>,
+}
+
+/// Launch parameters for the VM worker.
+#[derive(MeshPayload)]
 pub struct VmWorkerParameters {
     /// The hypervisor to use.
     pub hypervisor: Resource<HypervisorKind>,
@@ -72,6 +83,8 @@ pub struct VmWorkerParameters {
     pub shared_memory: Option<SharedMemoryFd>,
     /// Whether writes to `shared_memory` must remain private to this VM.
     pub shared_memory_copy_on_write: bool,
+    /// Explicit in-place capture provenance, independent of the mapping flag.
+    pub in_place_memory: Option<InPlaceMemoryBacking>,
     /// Snapshot generation handles that must outlive the restored VM.
     pub snapshot_restore_guards: Option<SnapshotRestoreGuards>,
     /// Deferred microVM PMIO requests awaiting an exact post-OUT boundary.

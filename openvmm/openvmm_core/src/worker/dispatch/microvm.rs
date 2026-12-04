@@ -223,6 +223,18 @@ impl SnapshotBoundary {
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    fn apply_memory_overlay<T>(
+        &mut self,
+        apply: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.require_retryable()?;
+        self.writeback_failed = true;
+        let result = apply()?;
+        self.writeback_failed = false;
+        Ok(result)
+    }
+
     fn take_transaction(&mut self) -> anyhow::Result<Rpc<(), ()>> {
         let transaction = self
             .transaction_complete
@@ -284,6 +296,74 @@ pub(super) fn load_linux_x86_mptable(
 }
 
 impl LoadedVm {
+    pub(super) fn validate_in_place_memory(&self) -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(memory) = &self.snapshot_restore.memory_overlay {
+            anyhow::ensure!(
+                self.inner.machine_profile == MachineProfile::Microvm,
+                "in-place RAM requires microVM"
+            );
+            memory
+                .source
+                .validate_mapping(&self.inner.gm, &memory.ranges)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn overlay_memory_in_place(
+        &mut self,
+        request: openvmm_defs::rpc::MemoryOverlayRequest,
+    ) -> anyhow::Result<openvmm_defs::rpc::MemoryOverlayStats> {
+        self.snapshot_boundary.require_retryable()?;
+        anyhow::ensure!(
+            self.inner.machine_profile == MachineProfile::Microvm
+                && !self.running
+                && !self.state_units.is_running()
+                && self.snapshot_boundary.capture_quiesced
+                && self.snapshot_boundary.stop_guard.is_some(),
+            "in-place overlay requires a completely quiesced microVM capture"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let memory = self
+                .snapshot_restore
+                .memory_overlay
+                .as_mut()
+                .context("in-place RAM provenance is missing")?;
+            let mut marker = request.pause_after_batch;
+            let stats = self.snapshot_boundary.apply_memory_overlay(|| {
+                memory
+                    .source
+                    .overlay(&self.inner.gm, &memory.ranges, &mut || {
+                        if let Some(path) = marker.take() {
+                            let path = std::path::Path::new(&path);
+                            std::fs::File::create_new(path)
+                                .context("failed to create overlay pause marker")?;
+                            let start = std::time::Instant::now();
+                            while path.try_exists()?
+                                && start.elapsed() < std::time::Duration::from_secs(60)
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                            }
+                        }
+                        Ok(())
+                    })
+            })?;
+            Ok(openvmm_defs::rpc::MemoryOverlayStats {
+                private_pages: stats.dirty_pages,
+                punched_pages: stats.punched_pages,
+                skipped_zero_pages: stats.skipped_zero_pages,
+                punch_operations: stats.punch_operations,
+                punch_duration_ns: stats.punch_duration_ns,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = request;
+            anyhow::bail!("in-place RAM overlay requires Linux")
+        }
+    }
+
     pub(super) async fn establish_snapshot_boundary(
         &mut self,
         request: MicrovmSnapshotBoundaryRequest,
@@ -1050,6 +1130,29 @@ mod tests {
         assert!(!finished.get() && !boundary.capture_quiesced);
         assert!(boundary.require_retryable().is_err());
         assert!(boundary.begin_capture(&mut running).is_err());
+    }
+
+    #[test]
+    fn partial_memory_overlay_failure_permanently_refuses_rollback_and_retry() {
+        let mut boundary = SnapshotBoundary::default();
+        let mut applied = false;
+        let result: anyhow::Result<()> = boundary.apply_memory_overlay(|| {
+            applied = true;
+            anyhow::bail!("injected error after mutation")
+        });
+        assert!(applied && result.is_err());
+        assert!(boundary.require_retryable().is_err());
+        assert!(boundary.apply_memory_overlay(|| Ok(())).is_err());
+        boundary.reset();
+        assert!(boundary.require_retryable().is_err());
+    }
+
+    #[test]
+    fn successful_memory_overlay_allows_publication_rollback_and_a_new_attempt() {
+        let mut boundary = SnapshotBoundary::default();
+        boundary.apply_memory_overlay(|| Ok(())).unwrap();
+        boundary.require_retryable().unwrap();
+        boundary.apply_memory_overlay(|| Ok(())).unwrap();
     }
 
     fn hold_transaction(
