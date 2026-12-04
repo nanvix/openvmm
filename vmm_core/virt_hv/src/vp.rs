@@ -9,6 +9,7 @@ mod tests;
 use crate::Error;
 use crate::HvPartitionInner;
 use crate::apic::ApicState;
+use crate::apic::PicPorts;
 use crate::kick;
 use hvdef::Vtl;
 use inspect::InspectMut;
@@ -225,6 +226,11 @@ impl virt::Processor for HvProcessor<'_> {
     ) -> Result<Infallible, VpHaltReason> {
         let inner = self.inner;
         let _running = Running::new(inner);
+        let partition = self.partition;
+        let pic_ports = PicPorts {
+            dev,
+            pics: &partition.pics,
+        };
         let mut last_waker: Option<Waker> = None;
         loop {
             inner.needs_yield.maybe_yield().await;
@@ -236,14 +242,14 @@ impl virt::Processor for HvProcessor<'_> {
                     inner.waker.write().clone_from(&last_waker);
                 }
                 let scan_requested = inner.scan.swap(false, Ordering::Acquire);
-                self.scan(dev, cx, scan_requested)
+                self.scan(&pic_ports, cx, scan_requested)
             })
             .await?;
             if self.end_dropped_pic_interrupt(dev).await {
                 continue;
             }
             match kick::dispatch(self.vp) {
-                Ok(DispatchOutcome::Exit) => self.handle_exit(dev).await?,
+                Ok(DispatchOutcome::Exit) => self.handle_exit(&pic_ports).await?,
                 Ok(DispatchOutcome::Cancelled) => {}
                 Err(error) => return Err(dev.fatal_error(Error::Hv(error).into())),
             }
