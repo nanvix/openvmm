@@ -106,8 +106,8 @@ struct Emulation<'a, 'b, D> {
     held: &'a RefCell<Option<MappingsView<'b>>>,
 }
 
-/// The devices, for the emulator: each call first drops the mappings that the emulator holds,
-/// since a device may map or unmap memory, which waits for them.
+/// The devices, for the emulator: each call that reaches a device first drops the mappings that the
+/// emulator holds, since a device may map or unmap memory, which waits for them.
 struct Devices<'a, 'b, D> {
     dev: &'a D,
     held: &'a RefCell<Option<MappingsView<'b>>>,
@@ -120,8 +120,8 @@ impl<D> Devices<'_, '_, D> {
 }
 
 impl<D: CpuIo> CpuIo for Devices<'_, '_, D> {
+    // A lookup in the chipset's MMIO ranges, which reaches no device, so the mappings stay held.
     fn is_mmio(&self, address: u64) -> bool {
-        self.release();
         self.dev.is_mmio(address)
     }
 
