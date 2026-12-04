@@ -46,6 +46,7 @@ use std::sync::Arc;
 pub(crate) struct Mappings(RwLock<Vec<Mapping>>);
 
 /// The partition's mappings, which no map or unmap call changes while the view is held.
+#[must_use = "the mappings can change as soon as the view is dropped"]
 pub(crate) struct MappingsView<'a>(RwLockReadGuard<'a, Vec<Mapping>>);
 
 /// A range of `size` bytes mapped at `gpa`.
