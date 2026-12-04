@@ -1,6 +1,7 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
+use crate::Error;
 use crate::HvPartition;
 use crate::HvProcessorBinder;
 use crate::apic::PicPorts;
@@ -585,6 +586,36 @@ async fn saves_and_restores_the_activity(driver: DefaultDriver) {
     assert_eq!(processor.save_activity().unwrap(), activity);
     let interrupt_state = processor.vp.run_page().registers.interrupt_state;
     assert_eq!(interrupt_state.0, InterruptState::NMI_MASKED);
+}
+
+// Test: Leave VP 0 each event that waits for its delivery in turn: an interrupt in the run page,
+//       as a cancelled dispatch does, an interrupt in hv whose delivery an exit interrupted, and
+//       an exception that an exit's handler raised. Save the VP's activity, restore one without
+//       events, and save it again.
+// Expected: The first save fails, and the restore drops the event, so the second save gives the
+//       restored activity.
+#[async_test]
+async fn restores_an_activity_without_the_events_that_the_vp_held(driver: DefaultDriver) {
+    let (_partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+    let holds: [fn(&mut HvProcessor<'_>); 3] = [
+        |processor| processor.vp.run_page().control.injection = interrupt(0x40),
+        |processor| {
+            let name = [RegisterName::PENDING_INTERRUPTION];
+            let interrupted = interrupt(0x30).0.into();
+            processor.vp.set_registers(&name, &[interrupted]).unwrap();
+        },
+        |processor| processor.inject_exception(13, Some(0)).unwrap(),
+    ];
+    let activity = vp::Activity::default();
+
+    for hold in holds {
+        hold(&mut processor);
+        let saved = processor.save_activity();
+        assert!(matches!(saved, Err(Error::NotSupported)), "{saved:?}");
+        processor.restore_activity(&activity).unwrap();
+        assert_eq!(processor.save_activity().unwrap(), activity);
+    }
 }
 
 // Test: Have the PIC raise an ExtINT through LINT0, in ExtINT mode, to a VP with interrupts off,
