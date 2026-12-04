@@ -183,8 +183,10 @@ async fn maps_a_copy_of_read_only_memory_that_another_mapping_holds(driver: Defa
     // SAFETY: The copy stays mapped, and unchanged, until the unmap below.
     let copy = unsafe { std::slice::from_raw_parts(second.user_address as *const u8, 4) };
     assert_eq!(copy, b"rom!");
-    let writable = partition.inner.mappings.view().writable(0xffff_f000);
-    assert_eq!(writable, Some(false));
+    let mappings = partition.inner.mappings.view();
+    assert_eq!(mappings.writable(0xf_0000), Some(false));
+    assert_eq!(mappings.writable(0xffff_f000), Some(false));
+    drop(mappings);
     mapper.unmap_range(0xf_0000, 0x1000).unwrap();
     mapper.unmap_range(0xffff_f000, 0x1000).unwrap();
 
@@ -207,7 +209,9 @@ async fn maps_a_copy_of_read_only_memory_that_hvdrv_refuses(driver: DefaultDrive
     let (partition, _vps) = build(&driver, &fake, &topology, &[]).await.unwrap();
     let mapper = partition.memory_mapper(Vtl::Vtl0);
 
-    // hvdrv refuses memory itself, so no hypercall's status comes with the error.
+    // hvdrv refuses such memory itself, with `EFAULT`, so no hypercall's status comes with the
+    // error. The fake fails with an `io::ErrorKind`, and `EFAULT` has none, so another kind stands
+    // in for it: the backend maps a copy whatever the failure.
     fake.fail_next(io::ErrorKind::PermissionDenied, Status::SUCCESS);
     // SAFETY: The ROM mapping stays mapped, and unused by the test, while the page is mapped.
     unsafe { mapper.map_range(rom.ptr(), 0x1000, 0xf_0000, false, true) }.unwrap();
