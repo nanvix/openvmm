@@ -14,6 +14,7 @@ use hypervisor_resources::HvHandle;
 use hypervisor_resources::HypervisorKind;
 use openvmm_core::hypervisor_backend::ResolvedHypervisorBackend;
 use std::convert::Infallible;
+use std::time::Duration;
 
 /// nanvix/hv's resource resolver.
 pub struct HvResolver;
@@ -23,7 +24,10 @@ impl vm_resource::ResolveResource<HypervisorKind, HvHandle> for HvResolver {
     type Error = Infallible;
 
     fn resolve(&self, resource: HvHandle, _input: ()) -> Result<Self::Output, Self::Error> {
-        let backend = virt_hv::Hv::from_file(resource.hv);
+        let mut backend = virt_hv::Hv::from_file(resource.hv);
+        if let Some(ms) = resource.stimer_floor_ms {
+            backend.set_periodic_timer_floor(Duration::from_millis(ms.into()));
+        }
         Ok(ResolvedHypervisorBackend::new(backend))
     }
 }

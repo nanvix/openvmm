@@ -3,13 +3,17 @@
 
 use crate::HvPartition;
 use crate::HvProcessorBinder;
+use crate::hv1::PartitionHv1;
 use crate::msr::MsrFault;
 use crate::tests::Pic;
 use crate::tests::ROOT_TSC;
+use crate::tests::build_from;
 use crate::tests::build_with;
 use crate::tests::fake_hv;
+use crate::tests::test_hv;
 use crate::vp::HvProcessor;
 use hvdef::HvFeatures;
+use hvdef::HvSynicStimerConfig;
 use hvdef::Vtl;
 use libhv::hv_abi::register::PendingInterruption;
 use libhv_fake::FakeHv;
@@ -18,6 +22,7 @@ use pal_async::async_test;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
+use std::time::Duration;
 use virt::BindProcessor;
 use virt::HvConfig;
 use virt::Processor;
@@ -27,6 +32,9 @@ use virt::x86::MsrError;
 use virt::x86::vp;
 use virt::x86::vp::AccessVpState;
 use vm_topology::processor::TopologyBuilder;
+use vmcore::vmtime::VmTime;
+use vmcore::vmtime::VmTimeKeeper;
+use x86defs::cpuid::Vendor;
 
 const GUEST_OS_ID: u32 = 0x4000_0000;
 const HYPERCALL: u32 = 0x4000_0001;
@@ -39,6 +47,8 @@ const SCONTROL: u32 = 0x4000_0080;
 const SIEFP: u32 = 0x4000_0082;
 const SIMP: u32 = 0x4000_0083;
 const SINT0: u32 = 0x4000_0090;
+const STIMER0_CONFIG: u32 = 0x4000_00b0;
+const STIMER0_COUNT: u32 = 0x4000_00b1;
 const TSC_INVARIANT_CONTROL: u32 = 0x4000_0118;
 
 /// A one-VP partition, with the HV#1 interface if `hv1`, with its fake hv and its ID there.
@@ -289,4 +299,84 @@ async fn publishes_the_reference_tsc_page(driver: DefaultDriver) {
     access.set_tsc(&vp::Tsc { value: tsc }).unwrap();
     let counter = processor.read_msr(&dev, TIME_REF_COUNT);
     assert!(matches!(counter, Ok(time) if time == reference(tsc)));
+}
+
+/// Scans VP 0, as [`scan`] does, `ms` milliseconds after the root's TSC: it sets the VP's TSC to
+/// that, at the fake's 1 GHz, which moves the reference time by as much. hv then rewrites the
+/// register page, so interrupts are turned on in it again, as a guest with them on exits.
+fn scan_at(processor: &mut HvProcessor<'_>, ms: u64) -> PendingInterruption {
+    let tsc = vp::Tsc {
+        value: ROOT_TSC + ms * 1_000_000,
+    };
+    processor.access_state(Vtl::Vtl0).set_tsc(&tsc).unwrap();
+    processor.vp.run_page().registers.rflags = 0x202;
+    scan(processor)
+}
+
+// Test: With the HV#1 interface, enable VP 0's APIC, and arm synthetic timer 0 as UEFI's SynIC
+//       timer driver does: in direct mode, on vector 50h, periodic every 10 ms. Scan the VP then
+//       and every 10 ms after, with interrupts on, moving the reference time through the guest's
+//       TSC, with the backend's default floor, a 20 ms floor, and none.
+// Expected: The timer first fires once the floor has passed: after 50 ms by default, after
+//       20 ms with that floor, and after its own 10 ms without one. Its count still reads 10 ms.
+#[async_test]
+async fn fires_periodic_timers_no_faster_than_the_floor(driver: DefaultDriver) {
+    let floors = [
+        (None, 50),
+        (Some(Duration::from_millis(20)), 20),
+        (Some(Duration::ZERO), 10),
+    ];
+    for (floor, first_ms) in floors {
+        let fake = fake_hv();
+        let mut hv = test_hv(&fake);
+        if let Some(floor) = floor {
+            hv.set_periodic_timer_floor(floor);
+        }
+        let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+        let vmtime = keeper.builder().build(&driver).await.unwrap();
+        let topology = TopologyBuilder::new_x86().build(1).unwrap();
+        let hv_config = HvConfig {
+            allow_device_assignment: false,
+            vtl2: None,
+        };
+        let (_partition, mut binders) =
+            build_from(hv, &vmtime, &topology, &[], Some(hv_config)).unwrap();
+        let mut processor = binders[0].bind().unwrap();
+        let dev = Pic::default();
+        processor.apic_write(&dev, 0xfee0_00f0, &0x1ff_u32.to_le_bytes());
+        let config = HvSynicStimerConfig::new()
+            .with_enabled(true)
+            .with_periodic(true)
+            .with_direct_mode(true)
+            .with_apic_vector(0x50);
+        processor
+            .write_msr(&dev, STIMER0_CONFIG, config.into())
+            .unwrap();
+        // In 100 ns units.
+        processor.write_msr(&dev, STIMER0_COUNT, 100_000).unwrap();
+
+        for ms in (0..first_ms).step_by(10) {
+            let injection = scan_at(&mut processor, ms);
+            assert_eq!(injection, PendingInterruption::default(), "at {ms} ms");
+        }
+        assert_eq!(scan_at(&mut processor, first_ms), interrupt(0x50));
+        let count = processor.read_msr(&dev, STIMER0_COUNT);
+        assert!(matches!(count, Ok(100_000)));
+    }
+}
+
+// Test: Make the interface with floors that aren't whole 100 ns units, and with the longest
+//       `Duration`.
+// Expected: A floor rounds up to the next unit, so it's never shorter than asked, and the longest
+//       stops just short of 2^63 units, past which a timer's due time would wrap.
+#[test]
+fn rounds_the_floor_up_to_reference_time_units() {
+    let floor = |floor| {
+        let hv = PartitionHv1::new(1, Vendor::INTEL, 1_000_000_000, 0, || 0, floor);
+        hv.periodic_timer_floor
+    };
+    assert_eq!(floor(Duration::from_nanos(1)), 1);
+    assert_eq!(floor(Duration::from_nanos(150)), 2);
+    assert_eq!(floor(Duration::from_millis(50)), 500_000);
+    assert_eq!(floor(Duration::MAX), i64::MAX as u64);
 }

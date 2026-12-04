@@ -51,6 +51,10 @@ pub struct HvHandle {
     /// An open `/dev/hv` file descriptor, open with read and write
     /// permissions.
     pub hv: std::fs::File,
+    /// The floor, in milliseconds, on the periods of the guest's periodic
+    /// synthetic timers, or `None` for the backend's default (50 ms). Zero
+    /// keeps the guest's periods.
+    pub stimer_floor_ms: Option<u32>,
 }
 
 impl ResourceId<HypervisorKind> for HvHandle {

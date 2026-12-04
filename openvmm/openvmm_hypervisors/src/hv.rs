@@ -16,6 +16,9 @@ use hypervisor_resources::HypervisorKind;
 use vm_resource::IntoResource;
 use vm_resource::Resource;
 
+#[cfg(test)]
+mod tests;
+
 /// nanvix/hv's probe for auto-detection: `/dev/hv` exists only in hv's root partition.
 pub struct HvProbe;
 
@@ -30,16 +33,40 @@ impl hypervisor_resources::HypervisorProbe for HvProbe {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        Ok(Some(HvHandle { hv: hv.into() }.into_resource()))
+        let handle = HvHandle {
+            hv: hv.into(),
+            stimer_floor_ms: None,
+        };
+        Ok(Some(handle.into_resource()))
     }
 
     fn new_resource(&self, params: &[(&str, &str)]) -> anyhow::Result<Resource<HypervisorKind>> {
-        if let Some(&(key, _val)) = params.first() {
-            anyhow::bail!("unknown hv parameter: {key}");
-        }
+        let stimer_floor_ms = parse_hv_params(params)?;
         let hv = open_hv().context("hv is not available")?;
-        Ok(HvHandle { hv: hv.into() }.into_resource())
+        let handle = HvHandle {
+            hv: hv.into(),
+            stimer_floor_ms,
+        };
+        Ok(handle.into_resource())
     }
+}
+
+/// Parses hv's parameters: `stimer_floor_ms=<n>`, the floor in milliseconds on the periods of the
+/// guest's periodic synthetic timers (0 keeps the guest's periods), which it returns.
+fn parse_hv_params(params: &[(&str, &str)]) -> anyhow::Result<Option<u32>> {
+    let mut stimer_floor_ms = None;
+    for &(key, value) in params {
+        match key {
+            "stimer_floor_ms" => {
+                let ms = value
+                    .parse()
+                    .with_context(|| format!("invalid value for hv parameter {key}: {value}"))?;
+                stimer_floor_ms = Some(ms);
+            }
+            _ => anyhow::bail!("unknown hv parameter: {key}"),
+        }
+    }
+    Ok(stimer_floor_ms)
 }
 
 fn open_hv() -> std::io::Result<fs_err::File> {
