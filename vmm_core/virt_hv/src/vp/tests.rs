@@ -256,9 +256,9 @@ fn unmap_window(partition: &HvPartition) -> Box<dyn Fn()> {
         let (unmapped_tx, unmapped_rx) = mpsc::channel();
         let unmapper = std::thread::spawn(move || {
             let result = mapper.unmap_range(VGA.start, VGA.end - VGA.start);
-            unmapped_tx
-                .send(result.map_err(|error| format!("{error:#}")))
-                .unwrap();
+            // The receiver is gone only once the hook has failed on its timeout, which then
+            // stays the test's only failure.
+            let _ = unmapped_tx.send(result.map_err(|error| format!("{error:#}")));
         });
         let unmapped = unmapped_rx
             .recv_timeout(UNMAP_TIMEOUT)
