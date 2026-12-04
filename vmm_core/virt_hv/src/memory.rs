@@ -14,14 +14,15 @@
 //! refused.
 //!
 //! A range that the guest may not write is mapped in place when hvdrv can pin it for reading
-//! alone: memory that the VMM could make writable itself, such as OpenVMM's RAM, and its ROM, which
-//! a memfd backs (hv's `docs/hvdrv.md`). Otherwise hv maps a copy, taken when the range is mapped:
+//! alone: memory that the VMM could make writable itself, such as OpenVMM's RAM, which a memfd
+//! backs (hv's `docs/hvdrv.md`). In OpenVMM, such a range is RAM that a region maps read-only, as
+//! the legacy chipset's PAM registers do for the BIOS's shadow areas; OpenVMM's ROM is device
+//! memory, which this backend refuses. Otherwise hv maps a copy, taken when the range is mapped:
 //! for memory that hvdrv won't pin for reading alone (`EFAULT`), such as a file's mapping or a
-//! sealed memfd, and for memory that a mapping already holds, such as ROM that the guest sees at
-//! two addresses, since hv maps a root frame into a child only once. A copy is a snapshot, coherent
-//! only while nothing writes the source, as for ROM, so the source must stay unchanged while it's
-//! mapped. Each copy is logged, with its guest-physical address and size, and why hv didn't map
-//! the range itself.
+//! sealed memfd, and for memory that a mapping already holds, since hv maps a root frame into a
+//! child only once. A copy is a snapshot, coherent only while nothing writes the source, so the
+//! source must stay unchanged while it's mapped. Each copy is logged, with its guest-physical
+//! address and size, and why hv didn't map the range itself.
 
 // UNSAFETY: Implementing `PartitionMemoryMap::map_range`, whose caller keeps the memory mapped, and
 // copying read-only ranges, which may fault.
