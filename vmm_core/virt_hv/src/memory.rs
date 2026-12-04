@@ -58,8 +58,9 @@ struct Mapping {
     size: u64,
     /// Whether the guest may write the range.
     writable: bool,
-    /// The copy that hv maps if the guest may not write the range and hv doesn't map it in place.
-    copy: Option<SparseMapping>,
+    /// The copy that hv maps if the guest may not write the range and hv doesn't map it in place,
+    /// which the record holds until the range is unmapped.
+    _copy: Option<SparseMapping>,
 }
 
 impl Mappings {
@@ -106,7 +107,7 @@ fn add(
         gpa,
         size,
         writable,
-        copy,
+        _copy: copy,
     });
 }
 
