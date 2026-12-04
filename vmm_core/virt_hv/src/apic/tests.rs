@@ -794,12 +794,23 @@ async fn holds_the_pics_until_a_dropped_interrupt_ends(driver: DefaultDriver) {
     partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
     assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
     let pics = &partition.inner.pics;
-    assert!(*pics.held.lock());
+    assert!(pics.holder.lock().is_some());
     assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
     let ports = PicPorts { dev: &dev, pics };
     assert!(processor.end_dropped_pic_interrupt(&ports).await);
-    assert!(!*pics.held.lock());
+    assert!(pics.holder.lock().is_none());
     assert_eq!(*dev.vectors.borrow(), [8]);
+}
+
+// Test: Hold the PICs, then hold them again on the same thread, as an access to the PICs through
+//       `PicPorts` would while a dropped interrupt holds them.
+// Expected: the second hold panics, rather than wait for its own thread forever.
+#[test]
+#[should_panic(expected = "a thread held the PICs twice")]
+fn holding_the_pics_twice_on_a_thread_panics() {
+    let pics = Arc::new(Pics::default());
+    let _held = pics.hold();
+    let _again = pics.hold();
 }
 
 // Test: Hold the PICs, as a dropped interrupt does, and have another thread write a port outside

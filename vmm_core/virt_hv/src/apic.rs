@@ -29,6 +29,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
+use std::thread::ThreadId;
 use std::time::Duration;
 use virt::VpHaltReason;
 use virt::VpIndex;
@@ -110,7 +111,8 @@ struct DroppedPicInterrupt {
 /// keep, unlike a lock guard, which must stay on its thread.
 #[derive(Default)]
 pub(crate) struct Pics {
-    held: Mutex<bool>,
+    /// The thread that holds the PICs, if one does.
+    holder: Mutex<Option<ThreadId>>,
     released: Condvar,
 }
 
@@ -118,20 +120,24 @@ pub(crate) struct Pics {
 pub(crate) struct PicsHeld(Arc<Pics>);
 
 impl Pics {
-    /// Holds the PICs, once no other VP holds them.
+    /// Holds the PICs, once no other VP holds them. A thread that holds them already would wait
+    /// for itself forever, which wedges its VP, so it panics instead: a VMM bug, such as an access
+    /// to the PICs through [`PicPorts`] while a dropped interrupt holds them.
     pub(crate) fn hold(self: &Arc<Self>) -> PicsHeld {
-        let mut held = self.held.lock();
-        while *held {
-            self.released.wait(&mut held);
+        let thread = std::thread::current().id();
+        let mut holder = self.holder.lock();
+        while let Some(holder_thread) = *holder {
+            assert_ne!(holder_thread, thread, "a thread held the PICs twice");
+            self.released.wait(&mut holder);
         }
-        *held = true;
+        *holder = Some(thread);
         PicsHeld(self.clone())
     }
 }
 
 impl Drop for PicsHeld {
     fn drop(&mut self) {
-        *self.0.held.lock() = false;
+        *self.0.holder.lock() = None;
         self.0.released.notify_one();
     }
 }
@@ -396,8 +402,8 @@ impl HvProcessor<'_> {
     ///
     /// The dropped interrupt holds the PICs, from its acknowledge until it's ended here, so this
     /// takes the run loop's [`PicPorts`] and writes the PICs' ports through `ports.dev`, the
-    /// devices themselves. Through `ports`, each write would wait for the PICs that this VP holds,
-    /// and the VP would wedge.
+    /// devices themselves. Through `ports`, each write would hold the PICs again, on the thread
+    /// that holds them, which [`Pics::hold`] refuses with a panic.
     pub(crate) async fn end_dropped_pic_interrupt<D: CpuIo>(
         &mut self,
         ports: &PicPorts<'_, D>,
