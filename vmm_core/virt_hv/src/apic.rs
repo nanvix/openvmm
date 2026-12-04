@@ -22,6 +22,8 @@ use libhv::hv_abi::register::PendingInterruption;
 use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::register::SegmentRegister;
 use libhv::hv_abi::run_page::RegisterPage;
+use parking_lot::Condvar;
+use parking_lot::Mutex;
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::task::Context;
@@ -56,6 +58,8 @@ const MIN_EXTERNAL_VECTOR: u8 = 16;
 /// The PICs' command ports, which take their EOIs.
 const PRIMARY_PIC_COMMAND: u16 = 0x20;
 const SECONDARY_PIC_COMMAND: u16 = 0xa0;
+/// The PICs' ports: each one's command and data port.
+const PIC_PORTS: [u16; 4] = [0x20, 0x21, 0xa0, 0xa1];
 /// OCW2's specific EOI, for the line in its low 3 bits.
 const SPECIFIC_EOI: u8 = 0x60;
 /// OCW3s that select the ISR, and the IRR, which a PIC selects after its initialization, for
@@ -79,12 +83,50 @@ pub(crate) struct ApicState {
     startup_suspend: bool,
     nmi_pending: bool,
     extint_pending: bool,
-    /// The vector of a PIC interrupt that the scan dropped, which the run loop then ends in the
-    /// PIC.
-    dropped_pic_vector: Option<u8>,
+    /// The PIC interrupt that the scan dropped, which the run loop then ends in the PIC.
+    dropped_pic: Option<DroppedPicInterrupt>,
     /// Why hv didn't take the CR8 that a TPR write set, which fails the VP's next scan: the
     /// APIC's accesses can't fail, and the VP mustn't run with a CR8 that its TPR doesn't match.
     cr8_error: Option<libhv::Error>,
+}
+
+/// A PIC interrupt that a scan acknowledged and dropped, with the partition's PICs, which stay
+/// held from the acknowledge until the run loop has ended the interrupt, so that no other VP's
+/// access to the PICs comes in between ([`PicPorts`]).
+struct DroppedPicInterrupt {
+    vector: u8,
+    _pics: PicsHeld,
+}
+
+/// The partition's PICs, which a VP holds while it accesses them, and while a PIC interrupt that
+/// its scan dropped waits for the run loop to end it. A hold is a value that the VP's state can
+/// keep, unlike a lock guard, which must stay on its thread.
+#[derive(Default)]
+pub(crate) struct Pics {
+    held: Mutex<bool>,
+    released: Condvar,
+}
+
+/// A VP's hold of the partition's PICs, which ends when it's dropped.
+pub(crate) struct PicsHeld(Arc<Pics>);
+
+impl Pics {
+    /// Holds the PICs, once no other VP holds them.
+    pub(crate) fn hold(self: &Arc<Self>) -> PicsHeld {
+        let mut held = self.held.lock();
+        while *held {
+            self.released.wait(&mut held);
+        }
+        *held = true;
+        PicsHeld(self.clone())
+    }
+}
+
+impl Drop for PicsHeld {
+    fn drop(&mut self) {
+        *self.0.held.lock() = false;
+        self.0.released.notify_one();
+    }
 }
 
 impl ApicState {
@@ -109,7 +151,7 @@ impl ApicState {
             startup_suspend: !vp.base.is_bsp(),
             nmi_pending: false,
             extint_pending: false,
-            dropped_pic_vector: None,
+            dropped_pic: None,
             cr8_error: None,
         })
     }
@@ -180,6 +222,10 @@ impl HvProcessor<'_> {
         if let Some(error) = self.apic.cr8_error.take() {
             return Poll::Ready(Err(dev.fatal_error(Error::SetCr8(error).into())));
         }
+        // A dropped PIC interrupt holds the PICs until the run loop has ended it.
+        if self.apic.dropped_pic.is_some() {
+            return Poll::Ready(Ok(()));
+        }
         // `LocalApic::scan`'s `scan_irr`: the first round takes the interrupts that devices and
         // other VPs requested, which the wake reported; later ones wake the VP for another scan.
         let mut scan_irr = scan_requested;
@@ -248,17 +294,22 @@ impl HvProcessor<'_> {
                     // for its next interrupt, as `virt_whp` expects too.
                     if free && can_interrupt && interrupts_on {
                         state.extint_pending = false;
+                        let pics = self.partition.pics.hold();
                         match dev.acknowledge_pic_interrupt() {
                             // hv injects external interrupts from vector 16 on, so the interrupt
                             // of a PIC whose guest put its vectors below, as a real-mode BIOS
                             // does, is lost. The acknowledge put it in service, though, so the run
-                            // loop ends it in the PIC, as the guest's EOI would.
+                            // loop ends it in the PIC, as the guest's EOI would, and the PICs stay
+                            // held until then.
                             Some(vector) if vector < MIN_EXTERNAL_VECTOR => {
                                 tracelimit::warn_ratelimited!(
                                     vector,
                                     "dropped the PIC's interrupt, whose vector hv can't inject"
                                 );
-                                state.dropped_pic_vector = Some(vector);
+                                state.dropped_pic = Some(DroppedPicInterrupt {
+                                    vector,
+                                    _pics: pics,
+                                });
                             }
                             Some(vector) => {
                                 let kind = PendingInterruption::EXTERNAL_INTERRUPT;
@@ -289,7 +340,7 @@ impl HvProcessor<'_> {
             }
 
             // The run loop ends a dropped PIC interrupt before the VP runs or waits.
-            if state.dropped_pic_vector.is_some() {
+            if state.dropped_pic.is_some() {
                 return Poll::Ready(Ok(()));
             }
             let waits = state.startup_suspend || (state.halted && !control.injection.is_pending());
@@ -325,12 +376,15 @@ impl HvProcessor<'_> {
     /// itself is the secondary's. The EOIs then end only that interrupt, and leave the ones that
     /// the guest's handlers still run in service. Reading the ISR selects it for the guest's
     /// reads of the primary's command port, so the IRR is selected again afterwards.
+    ///
+    /// The dropped interrupt holds the PICs, from its acknowledge until it's ended here, so `dev`
+    /// must be the devices themselves, not [`PicPorts`].
     pub(crate) async fn end_dropped_pic_interrupt(&mut self, dev: &impl CpuIo) -> bool {
-        let Some(vector) = self.apic.dropped_pic_vector.take() else {
+        let Some(dropped) = self.apic.dropped_pic.take() else {
             return false;
         };
         let vp = self.vp_index();
-        let line = vector & PIC_LINE_MASK;
+        let line = dropped.vector & PIC_LINE_MASK;
         let mut isr = [0];
         dev.write_io(vp, PRIMARY_PIC_COMMAND, &[READ_ISR]).await;
         dev.read_io(vp, PRIMARY_PIC_COMMAND, &mut isr).await;
@@ -349,6 +403,8 @@ impl HvProcessor<'_> {
             dev.write_io(vp, PRIMARY_PIC_COMMAND, &[SPECIFIC_EOI | PIC_CASCADE_LINE])
                 .await;
         }
+        // The PICs are released with the dropped interrupt.
+        drop(dropped);
         true
     }
 
@@ -551,5 +607,61 @@ impl<T: CpuIo> ApicClient for HvApicClient<'_, T> {
 
     fn pull_offload(&mut self) -> ([u32; 8], [u32; 8]) {
         unreachable!("hv's stage A offloads no APIC")
+    }
+}
+
+/// The devices, for a VP's run loop, with the VPs' accesses to the PICs' ports serialized through
+/// the partition's PICs. A dropped PIC interrupt holds them from its acknowledge until the run
+/// loop has ended it, so no other VP's access to the PICs comes in between (nanvix/hv#1101).
+pub(crate) struct PicPorts<'a, D> {
+    pub(crate) dev: &'a D,
+    pub(crate) pics: &'a Arc<Pics>,
+}
+
+impl<D> PicPorts<'_, D> {
+    /// Holds the PICs if an access of `len` bytes at `port` reaches one of their ports.
+    fn hold(&self, port: u16, len: usize) -> Option<PicsHeld> {
+        let reaches = PIC_PORTS
+            .iter()
+            .any(|&pic| pic >= port && usize::from(pic - port) < len);
+        reaches.then(|| self.pics.hold())
+    }
+}
+
+// The PICs stay held across their port's access, which the PICs complete without waiting.
+impl<D: CpuIo> CpuIo for PicPorts<'_, D> {
+    fn is_mmio(&self, address: u64) -> bool {
+        self.dev.is_mmio(address)
+    }
+
+    // The scan holds the PICs itself, for as long as a dropped interrupt needs them.
+    fn acknowledge_pic_interrupt(&self) -> Option<u8> {
+        self.dev.acknowledge_pic_interrupt()
+    }
+
+    fn handle_eoi(&self, irq: u32) {
+        self.dev.handle_eoi(irq);
+    }
+
+    async fn read_mmio(&self, vp: VpIndex, address: u64, data: &mut [u8]) {
+        self.dev.read_mmio(vp, address, data).await;
+    }
+
+    async fn write_mmio(&self, vp: VpIndex, address: u64, data: &[u8]) {
+        self.dev.write_mmio(vp, address, data).await;
+    }
+
+    async fn read_io(&self, vp: VpIndex, port: u16, data: &mut [u8]) {
+        let _pics = self.hold(port, data.len());
+        self.dev.read_io(vp, port, data).await;
+    }
+
+    async fn write_io(&self, vp: VpIndex, port: u16, data: &[u8]) {
+        let _pics = self.hold(port, data.len());
+        self.dev.write_io(vp, port, data).await;
+    }
+
+    fn fatal_error(&self, error: Box<dyn std::error::Error + Send + Sync>) -> VpHaltReason {
+        self.dev.fatal_error(error)
     }
 }

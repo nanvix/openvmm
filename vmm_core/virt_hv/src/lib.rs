@@ -214,6 +214,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             irq_routes: Default::default(),
             mappings: Default::default(),
             gm: config.guest_memory.clone(),
+            pics: Default::default(),
         });
         let binders = vps
             .into_iter()
@@ -254,6 +255,10 @@ struct HvPartitionInner {
     /// The guest's RAM, as the VMM maps it, for the instruction emulator.
     #[inspect(skip)]
     gm: GuestMemory,
+    /// The PICs, which the VPs hold while they access them, and while a dropped PIC interrupt
+    /// waits to be ended (`apic::PicPorts`).
+    #[inspect(skip)]
+    pics: Arc<apic::Pics>,
 }
 
 impl virt::Partition for HvPartition {

@@ -4,6 +4,8 @@
 use crate::Error;
 use crate::HvPartition;
 use crate::HvProcessorBinder;
+use crate::apic::PicPorts;
+use crate::apic::Pics;
 use crate::msr::MsrFault;
 use crate::tests::Pic;
 use crate::tests::build;
@@ -23,15 +25,19 @@ use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::register::SegmentRegister;
 use libhv::hv_abi::run_page::RegisterPage;
 use pal_async::DefaultDriver;
+use pal_async::DefaultPool;
 use pal_async::async_test;
 use pal_async::timer::PolledTimer;
+use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
+use std::time::Instant;
 use virt::BindProcessor;
 use virt::Partition;
 use virt::VpHaltReason;
@@ -748,6 +754,127 @@ async fn raise(
     partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
     assert!(matches!(scan(processor, dev), Poll::Ready(Ok(()))));
     processor.end_dropped_pic_interrupt(dev).await
+}
+
+// Test: With the primary PIC's vectors from 8, raise IRQ0 through LINT0, in ExtINT mode, to a VP
+//       that can take it, and scan it twice; then end the dropped interrupt, as the run loop does.
+// Expected: the first scan drops IRQ0's vector, and holds the partition's PICs, so that no other
+//       VP's access to them comes in between, until the interrupt ends. The second scan returns at
+//       once, without acknowledging again.
+#[async_test]
+async fn holds_the_pics_until_a_dropped_interrupt_ends(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+    let lint0 = 0x700_u32.to_le_bytes();
+    processor.apic_write(&Pic::default(), 0xfee0_0350, &lint0);
+    let dev = PicDevices::new(8, 0x70);
+
+    dev.set_irq(0, true);
+    partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
+    assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
+    let pics = &partition.inner.pics;
+    assert!(*pics.held.lock());
+    assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
+    assert!(processor.end_dropped_pic_interrupt(&dev).await);
+    assert!(!*pics.held.lock());
+    assert_eq!(*dev.vectors.borrow(), [8]);
+}
+
+// Test: Hold the PICs, as a dropped interrupt does, and have another thread write a port outside
+//       them, then the secondary PIC's command port, through `PicPorts`; then release the PICs.
+// Expected: the write outside the PICs goes through at once, and the PIC's waits for the release.
+#[test]
+fn serializes_the_accesses_to_the_pics() {
+    let pics = Arc::new(Pics::default());
+    let ports = Arc::new(PortWrites::default());
+    let held = pics.hold();
+    let writer = std::thread::spawn({
+        let (pics, ports) = (pics.clone(), ports.clone());
+        move || {
+            let dev = PicPorts {
+                dev: &*ports,
+                pics: &pics,
+            };
+            DefaultPool::run_with(async |_| {
+                dev.write_io(VpIndex::BSP, 0x80, &[0]).await;
+                dev.write_io(VpIndex::BSP, 0xa0, &[0x20]).await;
+            });
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ports.0.lock().is_empty() {
+        assert!(Instant::now() < deadline, "the other write waited");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(*ports.0.lock(), [0x80]);
+    drop(held);
+    writer.join().unwrap();
+    assert_eq!(*ports.0.lock(), [0x80, 0xa0]);
+}
+
+// Test: Ask `PicPorts` to hold the PICs for accesses of 1, 2, and 4 bytes around the PICs' ports.
+// Expected: it holds them for exactly the accesses that reach 20h, 21h, A0h, or A1h with any of
+//       their bytes.
+#[test]
+fn holds_the_pics_for_the_accesses_that_reach_their_ports() {
+    let pics = Arc::new(Pics::default());
+    let ports = PortWrites::default();
+    let dev = PicPorts {
+        dev: &ports,
+        pics: &pics,
+    };
+    let accesses = [
+        (0x1c, 4, false),
+        (0x1d, 4, true),
+        (0x21, 1, true),
+        (0x21, 2, true),
+        (0x22, 4, false),
+        (0x9f, 1, false),
+        (0x9f, 2, true),
+        (0xa1, 4, true),
+        (0xa2, 1, false),
+    ];
+    for (port, len, reaches) in accesses {
+        let held = dev.hold(port, len).is_some();
+        assert_eq!(held, reaches, "{len} bytes at {port:#x}");
+    }
+}
+
+/// Devices that record the ports that any thread writes.
+#[derive(Default)]
+struct PortWrites(Mutex<Vec<u16>>);
+
+impl CpuIo for PortWrites {
+    fn is_mmio(&self, _address: u64) -> bool {
+        false
+    }
+
+    fn acknowledge_pic_interrupt(&self) -> Option<u8> {
+        None
+    }
+
+    fn handle_eoi(&self, _irq: u32) {}
+
+    async fn read_mmio(&self, _vp: VpIndex, _address: u64, _data: &mut [u8]) {
+        unreachable!("no MMIO")
+    }
+
+    async fn write_mmio(&self, _vp: VpIndex, _address: u64, _data: &[u8]) {
+        unreachable!("no MMIO")
+    }
+
+    async fn read_io(&self, _vp: VpIndex, _port: u16, _data: &mut [u8]) {
+        unreachable!("no port reads")
+    }
+
+    async fn write_io(&self, _vp: VpIndex, port: u16, _data: &[u8]) {
+        self.0.lock().push(port);
+    }
+
+    fn fatal_error(&self, error: Box<dyn std::error::Error + Send + Sync>) -> VpHaltReason {
+        panic!("fatal error: {error}")
+    }
 }
 
 // Test: Send an NMI and a fixed interrupt to a VP that can take both, and scan; then let hv take
