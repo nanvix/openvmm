@@ -34,11 +34,26 @@ use vmcore::synic::MessagePort;
 const RAX: usize = 0;
 const RCX: usize = 1;
 const RDX: usize = 2;
+const RBX: usize = 3;
 const R8: usize = 8;
 /// `HvCallPostMessage` and `HvCallSignalEvent`, and the fast-call bit of the control.
 const POST_MESSAGE: u64 = 0x5c;
 const SIGNAL_EVENT: u64 = 0x5d;
 const FAST: u64 = 1 << 16;
+/// A call code that the VMM doesn't serve.
+const UNKNOWN_CALL: u64 = 0x99;
+/// The statuses of an unknown call code and of a connection without a port, as the TLFS numbers
+/// them: `HV_STATUS_INVALID_HYPERCALL_CODE` and `HV_STATUS_INVALID_CONNECTION_ID`.
+const INVALID_HYPERCALL_CODE: u64 = 0x2;
+const INVALID_CONNECTION_ID: u64 = 0x12;
+/// A flat code segment's attributes: 64-bit (L), and 32-bit (D/B).
+const CS_64: u16 = 0xa09b;
+const CS_32: u16 = 0xc09b;
+
+/// A fast `HvSignalEvent`'s input: the connection ID, and the flag number above it.
+fn signal_input(connection: u32, flag: u16) -> u64 {
+    u64::from(connection) | (u64::from(flag) << 32)
+}
 
 /// A one-VP partition, with the HV#1 interface if `hv1`, with its fake hv and its ID there.
 async fn one_vp(
@@ -62,16 +77,23 @@ async fn one_vp(
 
 /// The exit of a VMCALL at 1000h in 64-bit mode, at privilege level `cpl`.
 fn vmcall(cpl: u16) -> libhv::hv_abi::message::Message {
+    let state = ExecutionState::CR0_PE | ExecutionState::EFER_LMA | cpl;
+    vmcall_in(state, CS_64)
+}
+
+/// The exit of a VMCALL at 1000h, with the execution state `state`, from a code segment with
+/// `cs_attributes`.
+fn vmcall_in(state: u16, cs_attributes: u16) -> libhv::hv_abi::message::Message {
     let header = InterceptHeader {
         vp: libhv::hv_abi::vp::VpIndex(0),
         instruction_length_and_cr8: 3,
         access_type: AccessType::EXECUTE,
-        execution_state: ExecutionState(ExecutionState::CR0_PE | ExecutionState::EFER_LMA | cpl),
+        execution_state: ExecutionState(state),
         cs: SegmentRegister {
             base: 0,
             limit: 0xffff_ffff,
             selector: 8,
-            attributes: 0xa09b,
+            attributes: cs_attributes,
         },
         rip: 0x1000,
         rflags: 2,
@@ -140,7 +162,7 @@ async fn posts_messages_and_signals_events(driver: DefaultDriver) {
 
     let calls = [
         (POST_MESSAGE, 0x30_000, 0),
-        (SIGNAL_EVENT | FAST, 8 | 5 << 32, 0),
+        (SIGNAL_EVENT | FAST, signal_input(8, 5), 0),
     ];
     for (control, rdx, r8) in calls {
         let registers = &mut processor.vp.run_page().registers;
@@ -154,6 +176,58 @@ async fn posts_messages_and_signals_events(driver: DefaultDriver) {
     }
     assert_eq!(*messages.0.lock(), [vec![1, 2, 3, 4]]);
     assert_eq!(*flags.0.lock(), [5]);
+}
+
+// Test: With the HV#1 interface, have VP 0 make hypercalls with VMCALL at 1000h: in 64-bit mode,
+//       one with an unknown call code (99h), and a fast HvSignalEvent to connection 9, which has
+//       no port; then, in compatibility mode and in 32-bit protected mode, a fast HvSignalEvent
+//       of flags 5 and 6 of connection 8, with the 32-bit convention: the control in EDX:EAX, and
+//       the input in EBX:ECX.
+// Expected: The first two fail, with HV_STATUS_INVALID_HYPERCALL_CODE (2) and
+//       HV_STATUS_INVALID_CONNECTION_ID (12h) in RAX. The 32-bit calls signal their flags, and
+//       return success in EDX:EAX. Each call moves RIP past the VMCALL.
+#[async_test]
+async fn fails_unknown_calls_and_takes_the_32_bit_convention(driver: DefaultDriver) {
+    let (_fake, _id, partition, mut binder) = one_vp(&driver, true).await;
+    let ports = partition.synic().unwrap();
+    let flags = Arc::new(Flags::default());
+    let _event_port = ports
+        .add_event_port(8, Vtl::Vtl0, flags.clone(), None)
+        .unwrap();
+    let mut processor = binder.bind().unwrap();
+
+    let long_mode = ExecutionState::CR0_PE | ExecutionState::EFER_LMA;
+    let calls = [
+        (UNKNOWN_CALL, 0, INVALID_HYPERCALL_CODE),
+        (
+            SIGNAL_EVENT | FAST,
+            signal_input(9, 5),
+            INVALID_CONNECTION_ID,
+        ),
+    ];
+    for (control, rdx, status) in calls {
+        let registers = &mut processor.vp.run_page().registers;
+        registers.rip = 0x1000;
+        (registers.gp[RCX], registers.gp[RDX]) = (control, rdx);
+        processor.vp.run_page().control.message = vmcall_in(long_mode, CS_64);
+        processor.handle_exit(&Pic::default()).await.unwrap();
+        let registers = &processor.vp.run_page().registers;
+        assert_eq!((registers.rip, registers.gp[RAX]), (0x1003, status));
+    }
+    // The 32-bit convention splits the control and the input in halves.
+    for (state, flag) in [(long_mode, 5), (ExecutionState::CR0_PE, 6)] {
+        let input = signal_input(8, flag);
+        let registers = &mut processor.vp.run_page().registers;
+        registers.rip = 0x1000;
+        (registers.gp[RDX], registers.gp[RAX]) = (0, SIGNAL_EVENT | FAST);
+        (registers.gp[RBX], registers.gp[RCX]) = (input >> 32, input & 0xffff_ffff);
+        processor.vp.run_page().control.message = vmcall_in(state, CS_32);
+        processor.handle_exit(&Pic::default()).await.unwrap();
+        let registers = &processor.vp.run_page().registers;
+        let result = (registers.rip, registers.gp[RDX], registers.gp[RAX]);
+        assert_eq!(result, (0x1003, 0, 0));
+    }
+    assert_eq!(*flags.0.lock(), [5, 6]);
 }
 
 // Test: Have VP 0 make a hypercall without the HV#1 interface, and then from user mode with it.
