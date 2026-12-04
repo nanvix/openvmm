@@ -582,7 +582,7 @@ async fn wakes_a_halted_vp_for_its_timer(driver: DefaultDriver) {
     keeper.start().await;
     let fake = fake_hv();
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
-    let (_partition, mut binders) = build_on(&vmtime, &fake, &topology, &[]).unwrap();
+    let (_partition, mut binders) = build_on(&vmtime, &fake, &topology, &[], None).unwrap();
     let mut processor = binders[0].bind().unwrap();
     let dev = Pic::default();
     // The spurious-interrupt register enables the APIC, and the timer counts at 200 MHz, divided
@@ -967,7 +967,7 @@ async fn a_timer_shorter_than_a_scan_doesnt_hold_it(driver: DefaultDriver) {
     keeper.start().await;
     let fake = fake_hv();
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
-    let (_partition, mut binders) = build_on(&vmtime, &fake, &topology, &[]).unwrap();
+    let (_partition, mut binders) = build_on(&vmtime, &fake, &topology, &[], None).unwrap();
     let mut processor = binders[0].bind().unwrap();
     let dev = Pic::default();
     // The spurious-interrupt register enables the APIC, and the timer counts at 200 MHz, divided
