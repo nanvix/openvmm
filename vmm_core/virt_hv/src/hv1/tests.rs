@@ -270,19 +270,22 @@ async fn publishes_the_reference_tsc_page(driver: DefaultDriver) {
     assert!(matches!(counter, Ok(time) if time == reference(tsc)));
 }
 
-/// Sets VP 0's TSC to `ms` milliseconds past the root's, at the fake's 1 GHz, which moves the
-/// reference time by as much.
-fn set_time(processor: &mut HvProcessor<'_>, ms: u64) {
+/// Scans VP 0, as [`scan`] does, `ms` milliseconds after the root's TSC: it sets the VP's TSC to
+/// that, at the fake's 1 GHz, which moves the reference time by as much. hv then rewrites the
+/// register page, so interrupts are turned on in it again, as a guest with them on exits.
+fn scan_at(processor: &mut HvProcessor<'_>, ms: u64) -> PendingInterruption {
     let tsc = vp::Tsc {
         value: ROOT_TSC + ms * 1_000_000,
     };
     processor.access_state(Vtl::Vtl0).set_tsc(&tsc).unwrap();
+    processor.vp.run_page().registers.rflags = 0x202;
+    scan(processor)
 }
 
-// Test: With the HV#1 interface, enable VP 0's APIC and interrupts, and arm synthetic timer 0 as
-//       UEFI's SynIC timer driver does: in direct mode, on vector 50h, periodic every 10 ms. Scan
-//       the VP then and every 10 ms after, moving the reference time through the guest's TSC,
-//       with the backend's default floor, a 20 ms floor, and none.
+// Test: With the HV#1 interface, enable VP 0's APIC, and arm synthetic timer 0 as UEFI's SynIC
+//       timer driver does: in direct mode, on vector 50h, periodic every 10 ms. Scan the VP then
+//       and every 10 ms after, with interrupts on, moving the reference time through the guest's
+//       TSC, with the backend's default floor, a 20 ms floor, and none.
 // Expected: The timer first fires once the floor has passed: after 50 ms by default, after
 //       20 ms with that floor, and after its own 10 ms without one. Its count still reads 10 ms.
 #[async_test]
@@ -310,7 +313,6 @@ async fn fires_periodic_timers_no_faster_than_the_floor(driver: DefaultDriver) {
         let mut processor = binders[0].bind().unwrap();
         let dev = Pic::default();
         processor.apic_write(&dev, 0xfee0_00f0, &0x1ff_u32.to_le_bytes());
-        processor.vp.run_page().registers.rflags = 0x202;
         let config = HvSynicStimerConfig::new()
             .with_enabled(true)
             .with_periodic(true)
@@ -323,12 +325,10 @@ async fn fires_periodic_timers_no_faster_than_the_floor(driver: DefaultDriver) {
         processor.write_msr(&dev, STIMER0_COUNT, 100_000).unwrap();
 
         for ms in (0..first_ms).step_by(10) {
-            set_time(&mut processor, ms);
-            let injection = scan(&mut processor);
+            let injection = scan_at(&mut processor, ms);
             assert_eq!(injection, PendingInterruption::default(), "at {ms} ms");
         }
-        set_time(&mut processor, first_ms);
-        assert_eq!(scan(&mut processor), interrupt(0x50));
+        assert_eq!(scan_at(&mut processor, first_ms), interrupt(0x50));
         let count = processor.read_msr(&dev, STIMER0_COUNT);
         assert!(matches!(count, Ok(100_000)));
     }
