@@ -1,6 +1,7 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
+use crate::Error;
 use crate::HvPartition;
 use crate::HvProcessorBinder;
 use crate::msr::MsrFault;
@@ -90,16 +91,30 @@ fn scan(processor: &mut HvProcessor<'_>, dev: &impl CpuIo) -> Poll<Result<(), Vp
     processor.scan(dev, &mut Context::from_waker(Waker::noop()), true)
 }
 
-/// Has `from` send the APIC whose ID is `apic_id` an IPI with delivery mode `mode` and `vector`,
-/// asserted, as a guest sends INIT and SIPI: it writes the ICR's high half, which names the
-/// destination, then its low half, which sends the IPI.
-fn send_ipi(from: &mut HvProcessor<'_>, apic_id: u32, mode: DeliveryMode, vector: u8) {
-    let icr = Icr::new()
-        .with_vector(vector)
-        .with_delivery_mode(mode.0)
-        .with_level_assert(true)
-        .with_xapic_mda(apic_id as u8);
-    let icr = u64::from(icr);
+/// INIT, as Linux sends it to start an AP: asserted, and level-triggered.
+fn init() -> Icr {
+    let init = Icr::new().with_delivery_mode(DeliveryMode::INIT.0);
+    init.with_level_assert(true).with_trigger_mode_level(true)
+}
+
+/// INIT's de-assert, which Linux sends after INIT, and which the APIC ignores.
+fn init_deassert() -> Icr {
+    let init = Icr::new().with_delivery_mode(DeliveryMode::INIT.0);
+    init.with_trigger_mode_level(true)
+}
+
+/// A SIPI for the start-up page `vector`: asserted, and edge-triggered.
+fn sipi(vector: u8) -> Icr {
+    let sipi = Icr::new().with_delivery_mode(DeliveryMode::SIPI.0);
+    sipi.with_vector(vector).with_level_assert(true)
+}
+
+/// Has `from` send the APIC whose ID is `apic_id` the IPI `icr`, as a guest does: it writes the
+/// ICR's high half, which names the destination, then its low half, which sends the IPI. The
+/// xAPIC's ICR takes 8-bit APIC IDs.
+fn send_ipi(from: &mut HvProcessor<'_>, apic_id: u32, icr: Icr) {
+    let destination = u8::try_from(apic_id).expect("an xAPIC destination");
+    let icr = u64::from(icr.with_xapic_mda(destination));
     for (offset, value) in [(0x310, icr >> 32), (0x300, icr & 0xffff_ffff)] {
         let value = (value as u32).to_le_bytes();
         from.apic_write(&Pic::default(), 0xfee0_0000 + offset, &value);
@@ -267,7 +282,8 @@ async fn waits_for_an_nmi_window(driver: DefaultDriver) {
 }
 
 // Test: Send VP 1 an NMI and scan it; have VP 0 send it an INIT through its ICR, and scan it;
-//       then have VP 0 send it a SIPI for page 9Ah, and scan it again.
+//       then have VP 0 send it INIT's de-assert and a SIPI for page 9Ah, as Linux does, and scan
+//       it again.
 // Expected: VP 1 waits for a SIPI until the SIPI, without taking the NMI, which the INIT drops.
 //       The SIPI starts VP 1 in real mode at 9A00:0000, with CS and RIP dirty in its register
 //       page, next to the data segments that hv rewrote the page with when INIT's state went to
@@ -288,9 +304,10 @@ async fn starts_an_ap_with_init_and_sipi(driver: DefaultDriver) {
     assert!(scan(&mut ap, &Pic::default()).is_pending());
     assert!(!ap.vp.run_page().control.injection.is_pending());
 
-    send_ipi(&mut bsp, apic_id, DeliveryMode::INIT, 0);
+    send_ipi(&mut bsp, apic_id, init());
     assert!(scan(&mut ap, &Pic::default()).is_pending());
-    send_ipi(&mut bsp, apic_id, DeliveryMode::SIPI, 0x9a);
+    send_ipi(&mut bsp, apic_id, init_deassert());
+    send_ipi(&mut bsp, apic_id, sipi(0x9a));
     assert!(matches!(
         scan(&mut ap, &Pic::default()),
         Poll::Ready(Ok(()))
@@ -329,8 +346,8 @@ async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
     };
     let (mut bsp, mut ap) = (bsp.bind().unwrap(), ap.bind().unwrap());
     let apic_id = ap.apic.vp_info.apic_id;
-    send_ipi(&mut bsp, apic_id, DeliveryMode::INIT, 0);
-    send_ipi(&mut bsp, apic_id, DeliveryMode::SIPI, 0x9a);
+    send_ipi(&mut bsp, apic_id, init());
+    send_ipi(&mut bsp, apic_id, sipi(0x9a));
     assert!(matches!(
         scan(&mut ap, &Pic::default()),
         Poll::Ready(Ok(()))
@@ -344,7 +361,7 @@ async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
     ap.inject_exception(13, Some(0)).unwrap();
     ap.apic.halt();
 
-    send_ipi(&mut bsp, apic_id, DeliveryMode::INIT, 0);
+    send_ipi(&mut bsp, apic_id, init());
     assert!(scan(&mut ap, &Pic::default()).is_pending());
     assert_eq!(
         ap.save_activity().unwrap().mp_state,
@@ -353,7 +370,7 @@ async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
     let mut held = [1; 2];
     ap.vp.get_registers(&events, &mut held).unwrap();
     assert_eq!(held, [0; 2]);
-    send_ipi(&mut bsp, apic_id, DeliveryMode::SIPI, 0x10);
+    send_ipi(&mut bsp, apic_id, sipi(0x10));
     assert!(matches!(
         scan(&mut ap, &Pic::default()),
         Poll::Ready(Ok(()))
@@ -470,6 +487,38 @@ async fn halts_a_vp_whose_cr8_hv_doesnt_take(driver: DefaultDriver) {
     );
 }
 
+// Test: Write VP 0's TPR through the APIC page with 135h, which sets a reserved bit (bit 8); then
+//       switch the APIC to x2APIC mode, write 50h to the TPR's MSR, then 100h, and scan the VP.
+// Expected: the page write sets hv's CR8 to 3, ignoring the reserved bits, as hardware does; the
+//       MSR write of 50h sets it to 5, and the one of 100h raises #GP and leaves it at 5. hv took
+//       every CR8, so the scan runs the VP. libhv's fake takes any CR8, unlike hv, which takes
+//       only values below 16, so the test checks the values that reached it.
+#[async_test]
+async fn keeps_the_tprs_reserved_bits_out_of_cr8(driver: DefaultDriver) {
+    let (_partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+    let dev = Errors::default();
+    let cr8 = |processor: &HvProcessor<'_>| {
+        let mut cr8 = [0];
+        let names = [RegisterName::CR8];
+        processor.vp.get_registers(&names, &mut cr8).unwrap();
+        cr8[0]
+    };
+
+    processor.apic_write(&dev, 0xfee0_0080, &0x135_u32.to_le_bytes());
+    assert_eq!(cr8(&processor), 3);
+    assert!(processor.write_msr(&dev, 0x1b, 0xfee0_0d00).is_ok());
+    assert!(processor.write_msr(&dev, 0x808, 0x50).is_ok());
+    assert_eq!(cr8(&processor), 5);
+    assert!(matches!(
+        processor.write_msr(&dev, 0x808, 0x100),
+        Err(MsrFault::Gp(MsrError::InvalidAccess))
+    ));
+    assert_eq!(cr8(&processor), 5);
+    assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
+    assert!(dev.0.borrow().is_empty());
+}
+
 /// Devices without interrupts, which record fatal errors.
 #[derive(Default)]
 struct Errors(RefCell<Vec<String>>);
@@ -563,6 +612,36 @@ async fn saves_and_restores_the_activity(driver: DefaultDriver) {
     assert_eq!(processor.save_activity().unwrap(), activity);
     let interrupt_state = processor.vp.run_page().registers.interrupt_state;
     assert_eq!(interrupt_state.0, InterruptState::NMI_MASKED);
+}
+
+// Test: Leave VP 0 each event that waits for its delivery in turn: an interrupt in the run page,
+//       as a cancelled dispatch does, an interrupt in hv whose delivery an exit interrupted, and
+//       an exception that an exit's handler raised. Save the VP's activity, restore one without
+//       events, and save it again.
+// Expected: The first save fails, and the restore drops the event, so the second save gives the
+//       restored activity.
+#[async_test]
+async fn restores_an_activity_without_the_events_that_the_vp_held(driver: DefaultDriver) {
+    let (_partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+    let holds: [fn(&mut HvProcessor<'_>); 3] = [
+        |processor| processor.vp.run_page().control.injection = interrupt(0x40),
+        |processor| {
+            let name = [RegisterName::PENDING_INTERRUPTION];
+            let interrupted = interrupt(0x30).0.into();
+            processor.vp.set_registers(&name, &[interrupted]).unwrap();
+        },
+        |processor| processor.inject_exception(13, Some(0)).unwrap(),
+    ];
+    let activity = vp::Activity::default();
+
+    for hold in holds {
+        hold(&mut processor);
+        let saved = processor.save_activity();
+        assert!(matches!(saved, Err(Error::NotSupported)), "{saved:?}");
+        processor.restore_activity(&activity).unwrap();
+        assert_eq!(processor.save_activity().unwrap(), activity);
+    }
 }
 
 // Test: Have the PIC raise an ExtINT through LINT0, in ExtINT mode, to a VP with interrupts off,

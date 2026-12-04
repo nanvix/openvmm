@@ -38,6 +38,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::Duration;
 use virt::BindProcessor;
 use virt::Partition;
 use virt::PartitionMemoryMapper;
@@ -190,13 +192,14 @@ fn kick_self() {
 }
 
 /// Devices whose ports and MMIO read as `input`, and which record port and MMIO writes and fatal
-/// errors.
+/// errors. An MMIO write also runs `on_mmio_write`, if it's set.
 #[derive(Default)]
 struct Devices {
     input: u64,
     writes: RefCell<Vec<(u16, Vec<u8>)>>,
     mmio: RefCell<Vec<(u64, Vec<u8>)>>,
     errors: RefCell<Vec<String>>,
+    on_mmio_write: Option<Box<dyn Fn()>>,
 }
 
 impl CpuIo for Devices {
@@ -216,6 +219,9 @@ impl CpuIo for Devices {
 
     async fn write_mmio(&self, _vp: VpIndex, address: u64, data: &[u8]) {
         self.mmio.borrow_mut().push((address, data.to_vec()));
+        if let Some(on_mmio_write) = &self.on_mmio_write {
+            on_mmio_write();
+        }
     }
 
     async fn read_io(&self, _vp: VpIndex, _port: u16, data: &mut [u8]) {
@@ -578,6 +584,70 @@ async fn sends_accesses_to_unmapped_ram_to_the_devices(driver: DefaultDriver) {
     let reason = run(&mut binder, &dev).await;
     assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
     assert_eq!(*dev.writes.borrow(), [(0x80, vec![0x78])]);
+    assert!(dev.errors.borrow().is_empty());
+}
+
+// Test: Map the tests' RAM, with the VGA window, and run a VP in 32-bit protected mode that copies
+//       the window's first byte to MMIO (`movsb`), whose device then unmaps the window from another
+//       thread, as OpenVMM's chipset hides it; then the VP writes the window's next byte to a port
+//       (`outsb`), and triple faults.
+// Expected: the unmap doesn't wait for the emulator, which holds the partition's mappings only for
+//       its guest-memory access. The MMIO write takes the byte from guest memory, and the port
+//       write takes the next one from the devices, since the window is unmapped by then.
+#[async_test]
+async fn lets_a_device_unmap_memory_during_an_emulation(driver: DefaultDriver) {
+    let (fake, id, partition, mut binder) = one_vp(&driver).await;
+    map_ram(&partition, 0..VGA.start);
+    map_ram(&partition, VGA);
+    let gm = &partition.inner.gm;
+    gm.write_at(VGA.start, &[0x5a, 0x11]).unwrap();
+    let movsb = memory(AccessType::WRITE, 0x1000, MMIO, &[0xa4]);
+    fake.on_run(id, 0, move |run| {
+        flat(run.registers, false);
+        run.registers.rip = 0x1000;
+        run.registers.gp[Gp::RSI as usize] = VGA.start;
+        run.registers.gp[Gp::RDI as usize] = MMIO;
+        *run.message = movsb;
+    });
+    let outsb = io(AccessType::WRITE, 0x1001, 0x80, 0b1001, 0, &[0x6e]);
+    fake.on_run(id, 0, move |run| {
+        assert_eq!(run.registers.gp[Gp::RSI as usize], VGA.start + 1);
+        run.registers.gp[Gp::RDX as usize] = 0x80;
+        *run.message = outsb;
+    });
+    fake.on_run(id, 0, |run| {
+        assert_eq!(run.registers.rip, 0x1002);
+        *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
+    });
+    // The device unmaps from another thread, as a chipset handler would on the VP's own: a view
+    // that the emulator held would then fail the test after the timeout, rather than hang it.
+    let mapper = partition.memory_mapper(Vtl::Vtl0);
+    let unmap_window = move || {
+        let mapper = mapper.clone();
+        let (unmapped_tx, unmapped_rx) = mpsc::channel();
+        let unmapper = std::thread::spawn(move || {
+            let result = mapper.unmap_range(VGA.start, VGA.end - VGA.start);
+            unmapped_tx
+                .send(result.map_err(|error| format!("{error:#}")))
+                .unwrap();
+        });
+        let unmapped = unmapped_rx.recv_timeout(Duration::from_secs(10));
+        unmapped
+            .expect("the unmap still waits for the emulator")
+            .unwrap();
+        unmapper.join().unwrap();
+    };
+    let dev = Devices {
+        input: 0x77,
+        on_mmio_write: Some(Box::new(unmap_window)),
+        ..Default::default()
+    };
+    let reason = run(&mut binder, &dev).await;
+    assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
+    assert_eq!(*dev.mmio.borrow(), [(MMIO, vec![0x5a])]);
+    assert_eq!(*dev.writes.borrow(), [(0x80, vec![0x77])]);
+    let mappings = fake.mappings(id);
+    assert!(mappings.iter().all(|mapping| mapping.gpa != VGA.start));
     assert!(dev.errors.borrow().is_empty());
 }
 
