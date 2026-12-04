@@ -459,6 +459,53 @@ fn failed_exact_link_never_falls_back_to_copy() {
 }
 
 #[test]
+fn failed_exact_scratch_link_never_falls_back_to_copy() {
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::Mode;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (a, manifest) = direct_scratch_instance(directory.path());
+    let b = directory.path().join("B");
+    let lease = OpenedSnapshot::open(&a)
+        .unwrap()
+        .claim_instance(SnapshotMemoryRestoreMode::DirectClaimed, Some(&b))
+        .unwrap();
+    let parent = std::fs::File::open(directory.path()).unwrap();
+    let scratch = std::fs::File::from(
+        nix::fcntl::openat(
+            &parent,
+            ".",
+            OFlag::O_RDWR | OFlag::O_TMPFILE | OFlag::O_EXCL,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+        )
+        .unwrap(),
+    );
+    scratch.set_len(512).unwrap();
+    let mut staging = StagingDirectory::create(directory.path(), &b).unwrap();
+    publish_owned_memory_file(
+        &mut staging,
+        lease.memory_for_capture(&b).unwrap(),
+        manifest.memory_size_bytes,
+        MemoryPublication::ClaimedExactFile,
+    )
+    .unwrap();
+    lease.validate_memory_links(2).unwrap();
+    let result = publish_claimed_scratch_file(&mut staging, &scratch, 512);
+    assert!(
+        result.is_err(),
+        "direct scratch publication must not copy on unsupported linkat"
+    );
+    assert!(!staging.path().join(SCRATCH_FILE_NAME).exists());
+    assert!(staging.source_memory_alias && staging.source_scratch_alias);
+    let staged_path = staging.path().to_owned();
+    assert!(staging.rollback(result.unwrap_err()).is_rollback_safe());
+    assert!(!staged_path.exists() && !b.exists());
+    lease.validate_memory_links(1).unwrap();
+    lease.validate_scratch_links(1).unwrap();
+    assert_eq!(scratch.metadata().unwrap().nlink(), 0);
+}
+
+#[test]
 fn uncertain_direct_alias_cleanup_is_terminal() {
     let dir = tempfile::tempdir().unwrap();
     let (a, manifest) = write_instance(dir.path(), false);

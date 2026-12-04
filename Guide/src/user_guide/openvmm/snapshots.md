@@ -270,6 +270,9 @@ error. Scratch sync failure is terminal. Both RAM and scratch are locked and
 link-checked before any private scratch materialization and rechecked after
 the durable claim. Cold external and private-copy scratch are not promoted.
 The successor always reserves a fresh nonzero scratch generation.
+In-place recapture of incoming direct-claimed scratch requires Linux, even
+with copy-on-write RAM. Other platforms refuse before the claim rather than
+copying that direct upper.
 
 Success publishes and terminates the producer. After producer exit, retire
 and sync the spent predecessor before restoring its successor: until then,

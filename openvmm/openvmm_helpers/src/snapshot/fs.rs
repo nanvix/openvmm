@@ -1134,7 +1134,7 @@ impl ExactFilePublication {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (source, memory, scratch, destination);
-            anyhow::bail!("direct-claimed RAM is unsupported on this platform")
+            anyhow::bail!("in-place recapture of direct-claimed scratch requires Linux")
         }
     }
 

@@ -560,21 +560,7 @@ fn stage_snapshot(
                 let scratch_path = staging.path().join(SCRATCH_FILE_NAME);
                 let scratch_publish = openvmm_defs::profile::ProfileSpan::start();
                 if let Some(exact) = direct_scratch {
-                    let directory = OpenedSnapshotDirectory::open_for_publication(staging.path())?;
-                    staging.source_scratch_alias = true;
-                    create_hard_link_from_handle(exact, &directory.file, SCRATCH_FILE_NAME)
-                        .context("failed to exact-link directly claimed scratch")?;
-                    let linked = directory
-                        .open_regular_file_for_identity(SCRATCH_FILE_NAME, "linked scratch")?;
-                    verify_hard_link_identity(exact, &linked, scratch.length)?;
-                    #[cfg(target_os = "linux")]
-                    super::fs::InstanceFileIdentity::read(
-                        exact,
-                        scratch.length,
-                        2,
-                        SCRATCH_FILE_NAME,
-                    )?
-                    .validate(&linked, 2, SCRATCH_FILE_NAME)?;
+                    publish_claimed_scratch_file(&mut staging, exact, scratch.length)?;
                 } else {
                     copy_exact(
                         scratch_file,
@@ -850,6 +836,23 @@ fn profile_path_counters(
         allocated_bytes,
         ..Default::default()
     }
+}
+
+fn publish_claimed_scratch_file(
+    staging: &mut StagingDirectory,
+    source: &std::fs::File,
+    expected_length: u64,
+) -> anyhow::Result<()> {
+    let directory = OpenedSnapshotDirectory::open_for_publication(staging.path())?;
+    staging.source_scratch_alias = true;
+    create_hard_link_from_handle(source, &directory.file, SCRATCH_FILE_NAME)
+        .context("failed to exact-link directly claimed scratch")?;
+    let linked = directory.open_regular_file_for_identity(SCRATCH_FILE_NAME, "linked scratch")?;
+    verify_hard_link_identity(source, &linked, expected_length)?;
+    #[cfg(target_os = "linux")]
+    super::fs::InstanceFileIdentity::read(source, expected_length, 2, SCRATCH_FILE_NAME)?
+        .validate(&linked, 2, SCRATCH_FILE_NAME)?;
+    Ok(())
 }
 
 fn publish_owned_memory_file(

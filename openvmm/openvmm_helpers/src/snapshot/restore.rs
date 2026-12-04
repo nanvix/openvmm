@@ -830,6 +830,56 @@ mod tests {
     use std::io::Read;
     use std::io::Write;
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn direct_scratch_recapture_refuses_before_claim_with_cow_ram() {
+        let directory = tempfile::tempdir().unwrap();
+        let a = directory.path().join("A");
+        let b = directory.path().join("B");
+        let mut manifest = paired_scratch_manifest(&[0x5a; 512]);
+        manifest.snapshot_tier = SNAPSHOT_TIER_INSTANCE_CHECKPOINT.to_owned();
+        manifest.restore_policy = SNAPSHOT_RESTORE_POLICY_RESUME.to_owned();
+        let contract = manifest.machine_contract.as_mut().unwrap();
+        contract.set_effective_command_line(
+            "console=hvc0 nvx_snapshot_tier=instance-checkpoint".to_owned(),
+        );
+        contract
+            .microvm_sandbox_blocks
+            .last_mut()
+            .unwrap()
+            .restore_mode = microvm::SNAPSHOT_SCRATCH_RESTORE_DIRECT_CLAIMED.to_owned();
+        let memory = tempfile::tempfile_in(directory.path()).unwrap();
+        memory.set_len(manifest.memory_size_bytes).unwrap();
+        let scratch = tempfile::tempfile_in(directory.path()).unwrap();
+        scratch.set_len(512).unwrap();
+        write_snapshot_from_memory_and_scratch_files(
+            &a,
+            &manifest,
+            b"state",
+            &memory,
+            Some(&scratch),
+            Default::default(),
+        )
+        .unwrap();
+
+        let error = OpenedSnapshot::open(&a)
+            .unwrap()
+            .claim_instance(SnapshotMemoryRestoreMode::CopyOnWrite, Some(&b))
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "in-place recapture of direct-claimed scratch requires Linux"
+        );
+        assert!(!a.join(RESUME_CLAIM_FILE_NAME).exists());
+        assert!(!b.exists());
+        OpenedSnapshot::open(&a)
+            .unwrap()
+            .claim_instance(SnapshotMemoryRestoreMode::CopyOnWrite, None)
+            .unwrap();
+        assert!(a.join(RESUME_CLAIM_FILE_NAME).exists());
+    }
+
     #[test]
     fn private_scratch_copy_is_exact_and_independent() {
         let manifest = paired_scratch_manifest(&[0x5a; 512]);

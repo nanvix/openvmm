@@ -459,6 +459,8 @@ restore flow over both transports:
   exact-linked on recapture, even with copy-on-write RAM or a different
   successor scratch policy. Each scratch recapture requires a fresh nonzero
   generation. Cold external scratch remains independently copied.
+  Recapturing incoming direct scratch requires Linux even with copy-on-write
+  RAM; other platforms refuse before claiming the source, without copying it.
 * Every restore delivers the restore packet with fresh entropy, and every
   microVM process receives a fresh, non-serialized 16-byte generation ID
   through the fixed portb selector. On restore, the ID is the first 16 bytes

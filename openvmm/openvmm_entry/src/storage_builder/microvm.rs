@@ -679,6 +679,50 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writable_scratch_device_keeps_capture_observer_separate() {
+        use std::io::{Seek, SeekFrom};
+
+        #[derive(mesh::MeshPayload)]
+        struct DiskDescription {
+            _id: String,
+            handle: disk_backend_resources::BlockDeviceDiskHandle,
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("scratch.img");
+        std::fs::write(&path, [0x5a; 4096]).unwrap();
+        let mut storage = StorageBuilder::new(None);
+        futures::executor::block_on(storage.add_microvm_sandbox_block(
+            MicrovmSandboxBlockRole::Scratch,
+            &DiskCliKind::File {
+                path,
+                create_with_len: None,
+                direct: false,
+            },
+            false,
+            true,
+            None,
+        ))
+        .unwrap();
+        let block = storage.vtl0_virtio_blk_disks.pop().unwrap();
+        let mut disk = mesh::OwnedMessage::new(block.disk)
+            .parse::<DiskDescription>()
+            .unwrap();
+        let mut observer = block
+            .microvm
+            .unwrap()
+            .snapshot_source
+            .unwrap()
+            .file
+            .unwrap();
+        observer.seek(SeekFrom::Start(23)).unwrap();
+        assert_eq!(disk.handle.file.stream_position().unwrap(), 0);
+        disk.handle.file.seek(SeekFrom::Start(17)).unwrap();
+        assert_eq!(observer.stream_position().unwrap(), 23);
+    }
+
     #[test]
     fn platform_distro_presents_its_capacity_over_a_shorter_image() {
         let directory = tempfile::tempdir().unwrap();

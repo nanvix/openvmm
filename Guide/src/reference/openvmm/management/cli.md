@@ -703,8 +703,10 @@ describes the source definitions.
   the guest writes it only after the restore's claim. A later capture
   exact-links this incoming scratch, regardless of the successor's selected
   materialization policy, with a fresh nonzero storage generation. Cold
-  external scratch is still copied. RAM-upper captures have no scratch and
-  refuse this option.
+  external scratch is still copied. In-place recapture of incoming direct
+  scratch requires Linux, even with copy-on-write RAM; other platforms refuse
+  before the claim without a copy fallback. RAM-upper captures have no
+  scratch and refuse this option.
 
 A committed snapshot contains `manifest.bin`, `state.bin`, `memory.bin`, and
 optionally the manifest-declared `scratch.img`. Restore rejects unknown files,
