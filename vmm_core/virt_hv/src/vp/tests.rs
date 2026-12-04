@@ -626,12 +626,12 @@ async fn lets_a_device_unmap_memory_during_an_emulation(driver: DefaultDriver) {
     let mapper = partition.memory_mapper(Vtl::Vtl0);
     let unmap_window = move || {
         let mapper = mapper.clone();
-        let (done, unmapped) = mpsc::channel();
+        let (unmapped_tx, unmapped_rx) = mpsc::channel();
         let unmapper = std::thread::spawn(move || {
             let result = mapper.unmap_range(VGA.start, VGA.end - VGA.start);
-            done.send(result.is_ok()).unwrap();
+            unmapped_tx.send(result.is_ok()).unwrap();
         });
-        let unmapped = unmapped.recv_timeout(Duration::from_secs(10));
+        let unmapped = unmapped_rx.recv_timeout(Duration::from_secs(10));
         assert_eq!(unmapped, Ok(true), "the unmap waited for the emulator");
         unmapper.join().unwrap();
     };

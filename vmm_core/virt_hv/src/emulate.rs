@@ -7,9 +7,10 @@
 //! guest's page tables in its memory, and raises its faults through hv's `PENDING_EVENT0` register.
 //!
 //! The emulator checks whether the partition maps an address before it accesses guest memory
-//! there. It holds the partition's mappings from that check until its next call, so that a
-//! concurrent map or unmap call comes before both or after both. Every call to the devices first
-//! drops them, since a device may map or unmap memory, which waits for them.
+//! there. It holds the partition's mappings from that check until it calls the devices, finds an
+//! address unmapped, or ends, so that a concurrent map or unmap call comes before both the check
+//! and the access, or after both. Every call to the devices first drops them, since a device may
+//! map or unmap memory, which waits for them.
 
 use crate::memory::MappingsView;
 use crate::vp::HvProcessor;
@@ -99,8 +100,9 @@ struct Emulation<'a, 'b, D> {
     processor: &'a mut HvProcessor<'b>,
     dev: &'a D,
     intercept: Intercept<'a>,
-    /// The mappings that the emulator's last check of an address saw, held until its next call:
-    /// the guest-memory access that follows the check comes before any change of them.
+    /// The mappings that the emulator's checks of addresses saw, held from the first check until
+    /// a call to the devices, a check that finds its address unmapped, or the emulation's end: the
+    /// guest-memory accesses that follow the checks come before any change of them.
     held: &'a RefCell<Option<MappingsView<'b>>>,
 }
 
