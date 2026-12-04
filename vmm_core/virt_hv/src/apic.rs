@@ -378,7 +378,9 @@ impl HvProcessor<'_> {
     /// reads of the primary's command port, so the IRR is selected again afterwards.
     ///
     /// The dropped interrupt holds the PICs, from its acknowledge until it's ended here, so this
-    /// reaches them through the run loop's `ports`' devices, which don't hold the PICs again.
+    /// takes the run loop's [`PicPorts`] and writes the PICs' ports through `ports.dev`, the
+    /// devices themselves. Through `ports`, each write would wait for the PICs that this VP holds,
+    /// and the VP would wedge.
     pub(crate) async fn end_dropped_pic_interrupt<D: CpuIo>(
         &mut self,
         ports: &PicPorts<'_, D>,
