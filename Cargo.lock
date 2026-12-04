@@ -3605,7 +3605,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 [[package]]
 name = "hv-abi"
 version = "0.1.0"
-source = "git+https://github.com/nanvix/hv?rev=332800085d841fe54baf991b373e61c7c1d875ee#332800085d841fe54baf991b373e61c7c1d875ee"
+source = "git+https://github.com/nanvix/hv?rev=6235ca840202e71897fdddcd34f3bfe3d54bead0#6235ca840202e71897fdddcd34f3bfe3d54bead0"
 
 [[package]]
 name = "hv1_emulator"
@@ -3667,7 +3667,7 @@ dependencies = [
 [[package]]
 name = "hvdrv-uapi"
 version = "0.1.0"
-source = "git+https://github.com/nanvix/hv?rev=332800085d841fe54baf991b373e61c7c1d875ee#332800085d841fe54baf991b373e61c7c1d875ee"
+source = "git+https://github.com/nanvix/hv?rev=6235ca840202e71897fdddcd34f3bfe3d54bead0#6235ca840202e71897fdddcd34f3bfe3d54bead0"
 
 [[package]]
 name = "hvs_file"
@@ -4431,7 +4431,7 @@ dependencies = [
 [[package]]
 name = "libhv"
 version = "0.1.0"
-source = "git+https://github.com/nanvix/hv?rev=332800085d841fe54baf991b373e61c7c1d875ee#332800085d841fe54baf991b373e61c7c1d875ee"
+source = "git+https://github.com/nanvix/hv?rev=6235ca840202e71897fdddcd34f3bfe3d54bead0#6235ca840202e71897fdddcd34f3bfe3d54bead0"
 dependencies = [
  "hv-abi",
  "hvdrv-uapi",
@@ -4441,7 +4441,7 @@ dependencies = [
 [[package]]
 name = "libhv-fake"
 version = "0.1.0"
-source = "git+https://github.com/nanvix/hv?rev=332800085d841fe54baf991b373e61c7c1d875ee#332800085d841fe54baf991b373e61c7c1d875ee"
+source = "git+https://github.com/nanvix/hv?rev=6235ca840202e71897fdddcd34f3bfe3d54bead0#6235ca840202e71897fdddcd34f3bfe3d54bead0"
 dependencies = [
  "libhv",
 ]
