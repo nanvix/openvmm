@@ -33,6 +33,7 @@ pub use vp::HvProcessorBinder;
 use guestmem::GuestMemory;
 use hvdef::Vtl;
 use inspect::Inspect;
+use libhv::hv_abi::partition::Property;
 use std::sync::Arc;
 use thiserror::Error;
 use virt::PartitionConfig;
@@ -92,6 +93,8 @@ pub struct Hv {
     hv: libhv::Hv,
     /// The root's CPUID, which a child's starts from.
     cpuid: cpuid::CpuidFn,
+    /// Reads the root's TSC, which a child's HV#1 reference time follows.
+    rdtsc: fn() -> u64,
 }
 
 impl Hv {
@@ -111,6 +114,7 @@ impl Hv {
         Self {
             hv,
             cpuid: cpuid::native,
+            rdtsc: safe_intrinsics::rdtsc,
         }
     }
 
@@ -156,6 +160,7 @@ impl virt::Hypervisor for Hv {
             info,
             supported,
             partition,
+            rdtsc: self.rdtsc,
         })
     }
 }
@@ -167,6 +172,8 @@ pub struct HvProtoPartition<'a> {
     /// What a child may get.
     supported: cpuid::Supported,
     partition: libhv::Partition,
+    /// Reads the root's TSC.
+    rdtsc: fn() -> u64,
 }
 
 impl virt::ProtoPartition for HvProtoPartition<'_> {
@@ -198,15 +205,18 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             cpuid::answer(&cpuid, eax, ecx)
         })
         .map_err(Error::Capabilities)?;
-        let hv = hv1.then(|| {
-            let tsc_frequency = self.info.tsc_frequency;
-            hv1::PartitionHv1::new(
+        let hv = if hv1 {
+            let tsc_offset = self.partition.property(Property::TSC_OFFSET)?;
+            Some(hv1::PartitionHv1::new(
                 topology.vp_count(),
                 caps.vendor,
-                tsc_frequency,
-                self.config.vmtime,
-            )
-        });
+                self.info.tsc_frequency,
+                tsc_offset,
+                self.rdtsc,
+            ))
+        } else {
+            None
+        };
 
         // hv checks a VP's registers against its CPUID, so each VP gets its CPUID first. With the
         // HV#1 interface, the APICs answer their timer's frequency.

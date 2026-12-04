@@ -37,6 +37,14 @@ const XSAVE: u32 = 1 << 26;
 const AVX: u32 = 1 << 28;
 const HYPERVISOR: u32 = 1 << 31;
 
+/// The root's TSC in the tests, which stands still, as libhv's fake's host TSC does, at the same
+/// value: so a child's TSC reads as it plus the partition's TSC offset in both.
+pub(crate) const ROOT_TSC: u64 = 1 << 40;
+
+fn root_tsc() -> u64 {
+    ROOT_TSC
+}
+
 /// The root's CPUID in the tests: an Intel CPU whose highest leaves are 0Dh and 8000_0008h, with
 /// two caches, performance monitoring, VMX, x2APIC, the TSC-deadline timer, XSAVE with AVX, and
 /// 46-bit physical addresses, on hv, which shows the root the hypervisor bit and its own leaves.
@@ -104,6 +112,7 @@ pub(crate) fn build_on(
     let mut hv = Hv {
         hv: libhv::Hv::with_device(fake.clone()),
         cpuid: host,
+        rdtsc: root_tsc,
     };
     let proto = hv.new_partition(ProtoPartitionConfig {
         processor_topology: topology,
