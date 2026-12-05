@@ -34,7 +34,6 @@ use x86defs::MiscEnable;
 use x86defs::X86X_AMD_MSR_EX_CFG;
 use x86defs::X86X_AMD_MSR_HW_CFG;
 use x86defs::X86X_AMD_MSR_IGNNE;
-use x86defs::X86X_AMD_MSR_LS_CFG;
 use x86defs::X86X_AMD_MSR_NB_CFG;
 use x86defs::X86X_AMD_MSR_OSVW_ID_LENGTH;
 use x86defs::X86X_AMD_MSR_OSVW_ID_STATUS;
@@ -92,9 +91,9 @@ const MISC_ENABLE: MiscEnable = MiscEnable::new()
 /// invariant rate.
 const HWCR_TSC_FREQ_SEL: u64 = 1 << 24;
 
-/// IC_CFG, LS_CFG's successor: the first of AMD's implementation-specific unit configurations that
-/// the VMM answers, since it leaves LS_CFG unknown.
-const AMD_MSR_IC_CFG: u32 = X86X_AMD_MSR_LS_CFG + 1;
+/// IC_CFG, which x86defs doesn't name: the first of AMD's implementation-specific unit
+/// configurations that the VMM answers. LS_CFG, at C001_1020h just before it, stays unknown.
+const AMD_MSR_IC_CFG: u32 = 0xc001_1021;
 
 /// MSRs that Linux probes on Intel CPUs, by model, without the CPUID policy offering their
 /// features: they read as zero and ignore writes.
