@@ -3,13 +3,13 @@
 
 //! A child's CPUID, which hv answers from each VP's table (hv's `docs/abi.md`, "Policy"). hv
 //! reports only what it can virtualize for a child: the features that it supports, leaf 0Dh's
-//! XSAVE layout, and leaf 8000_0008h's address widths. It leaves the rest to the VMM, such as the
-//! vendor, the highest leaves, the signature, and the caches, so a child's CPUID starts from the
-//! root's, for the leaves that a child gets, with only what hv supports. The VMM's leaves, which
-//! its configuration passes, and the topology leaves go over it, but for the vendor, which always
-//! stays the root's, and each VP's table has the VP's APIC ID. hv refuses a table that sets a
-//! feature that it doesn't support for children, so the VMM's leaves can take features away, not
-//! add them.
+//! XSAVE layout, and leaf 8000_0008h's address widths. `virt_hv` takes the rest from the root's
+//! CPUID, the vendor, the highest leaves, the signature, and the caches among it, so a child's
+//! CPUID starts from the root's, for the leaves that a child gets, with only what hv supports. The
+//! leaves of the partition's configuration and the topology leaves go over it, though they can't
+//! change the vendor, which always stays the root's, and each VP's table has the VP's APIC ID. hv
+//! refuses a table that sets a feature that it doesn't support for children, so the
+//! configuration's leaves can take features away, not add them.
 
 #[cfg(test)]
 mod tests;
