@@ -116,6 +116,21 @@ pub(crate) async fn build_with(
     build_on(&vmtime, fake, topology, leaves, hv_config)
 }
 
+/// Builds a one-VP partition as [`build`] does, but for [`amd_host`]'s root.
+pub(crate) async fn build_on_amd(
+    driver: &DefaultDriver,
+    fake: &FakeHv,
+) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
+    let keeper = VmTimeKeeper::new(driver, VmTime::from_100ns(0));
+    let vmtime = keeper.builder().build(driver).await.unwrap();
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let hv = Hv {
+        cpuid: amd_host,
+        ..test_hv(fake)
+    };
+    build_from(hv, &vmtime, &topology, &[], None)
+}
+
 /// Builds a partition as [`build_with`] does, on `vmtime`'s time.
 pub(crate) fn build_on(
     vmtime: &VmTimeSource,

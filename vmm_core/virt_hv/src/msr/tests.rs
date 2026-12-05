@@ -6,6 +6,7 @@ use crate::HvPartition;
 use crate::HvProcessorBinder;
 use crate::tests::Pic;
 use crate::tests::build;
+use crate::tests::build_on_amd;
 use crate::tests::fake_hv;
 use libhv::hv_abi::hypercall::Status;
 use libhv::hv_abi::register::RegisterName;
@@ -116,6 +117,65 @@ async fn answers_the_msrs_that_linux_reads(driver: DefaultDriver) {
     }
     assert!(matches!(
         processor.read_msr(&dev, 0x79),
+        Err(MsrFault::Gp(MsrError::Unknown))
+    ));
+}
+
+// Test: On an AMD root, read the AMD MSRs that guests read on AMD's processors (the legacy
+//       performance counters, SYSCFG, HWCR, IGNNE, NB_CFG, the OS-visible workarounds, and LS_CFG,
+//       DE_CFG, and EX_CFG), write them, and read them again; then read HWCR on an Intel root.
+// Expected: On AMD, HWCR reads its TscFreqSel and the others zero, before and after the writes,
+//       which go nowhere; but SYSCFG's and the workarounds' writes raise #GP. On Intel, HWCR is
+//       unknown, and its read raises #GP.
+#[async_test]
+async fn answers_amds_msrs_on_amd(driver: DefaultDriver) {
+    let fake = fake_hv();
+    let (_partition, mut binders) = build_on_amd(&driver, &fake).await.unwrap();
+    let mut processor = binders[0].bind().unwrap();
+    let dev = Pic::default();
+
+    let hwcr = 0xc001_0015;
+    let reads = [
+        (0xc001_0000, 0),
+        (0xc001_0007, 0),
+        (0xc001_0010, 0),
+        (hwcr, 1 << 24),
+        (0xc001_0115, 0),
+        (0xc001_001f, 0),
+        (0xc001_0140, 0),
+        (0xc001_0141, 0),
+        (0xc001_1020, 0),
+        (0xc001_1029, 0),
+        (0xc001_102c, 0),
+    ];
+    for (msr, value) in reads {
+        assert!(matches!(processor.read_msr(&dev, msr), Ok(v) if v == value));
+    }
+    let writable = [
+        0xc001_0000,
+        0xc001_0007,
+        hwcr,
+        0xc001_0115,
+        0xc001_001f,
+        0xc001_1029,
+    ];
+    for msr in writable {
+        assert!(processor.write_msr(&dev, msr, !0).is_ok());
+    }
+    for (msr, value) in reads {
+        assert!(matches!(processor.read_msr(&dev, msr), Ok(v) if v == value));
+    }
+    for msr in [0xc001_0010, 0xc001_0140] {
+        assert!(matches!(
+            processor.write_msr(&dev, msr, 0),
+            Err(MsrFault::Gp(MsrError::Unknown))
+        ));
+    }
+
+    let (_fake, _id, _partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.bind().unwrap();
+    assert!(matches!(
+        processor.read_msr(&dev, hwcr),
         Err(MsrFault::Gp(MsrError::Unknown))
     ));
 }

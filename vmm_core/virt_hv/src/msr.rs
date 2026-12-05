@@ -11,6 +11,11 @@
 //!   Linux reads on any Intel CPU, which the VMM answers as OpenHCL does for its guests:
 //!   `IA32_MISC_ENABLE`, a locked `IA32_FEATURE_CONTROL`, machine checks without banks, microcode
 //!   revision 0, and zero for the platform's MSRs, whose writes it ignores;
+//! - on AMD's and Hygon's processors, the AMD MSRs that guests read there whatever CPUID offers,
+//!   which the VMM answers as OpenVMM's WHP backend does: zero, but for HWCR's TscFreqSel, and
+//!   writes that go nowhere, since the registers are the host's, whose configuration hv sets
+//!   itself. Linux reads HWCR unchecked on the families after 10h whose TSC is invariant, so a #GP
+//!   there logs an error with a stack trace, and Windows stops on a #GP from EX_CFG;
 //! - and #GP for the others, as for an MSR that the CPU doesn't implement.
 
 #[cfg(test)]
@@ -24,6 +29,16 @@ use libhv::hv_abi::register::RegisterName;
 use virt::io::CpuIo;
 use virt::x86::MsrError;
 use x86defs::MiscEnable;
+use x86defs::X86X_AMD_MSR_EX_CFG;
+use x86defs::X86X_AMD_MSR_HW_CFG;
+use x86defs::X86X_AMD_MSR_IGNNE;
+use x86defs::X86X_AMD_MSR_LS_CFG;
+use x86defs::X86X_AMD_MSR_NB_CFG;
+use x86defs::X86X_AMD_MSR_OSVW_ID_LENGTH;
+use x86defs::X86X_AMD_MSR_OSVW_ID_STATUS;
+use x86defs::X86X_AMD_MSR_PERF_CTR3;
+use x86defs::X86X_AMD_MSR_PERF_EVT_SEL0;
+use x86defs::X86X_AMD_MSR_SYSCFG;
 use x86defs::X86X_IA32_MSR_DRAM_ENERGY_STATUS;
 use x86defs::X86X_IA32_MSR_FEATURE_CONTROL;
 use x86defs::X86X_IA32_MSR_MISC_ENABLE;
@@ -70,6 +85,10 @@ const MISC_ENABLE: MiscEnable = MiscEnable::new()
     .with_fast_string(true)
     .with_bts_unavailable(true)
     .with_pebs_unavailable(true);
+
+/// HWCR's TscFreqSel: the TSC counts at the P0 frequency, as a child's TSC counts at the root's
+/// invariant rate.
+const HWCR_TSC_FREQ_SEL: u64 = 1 << 24;
 
 /// MSRs that Linux probes on Intel CPUs, by model, without the CPUID policy offering their
 /// features: they read as zero and ignore writes.
@@ -136,6 +155,7 @@ impl HvProcessor<'_> {
                 .map_err(MsrFault::Hv)?;
             return Ok(value[0] as u64);
         }
+        let amd = self.partition.caps.vendor.is_amd_compatible();
         let value = match msr {
             X86X_MSR_APIC_BASE | X2APIC_MSR_BASE..=X2APIC_MSR_END => {
                 self.apic_msr_read(dev, msr)?
@@ -157,6 +177,17 @@ impl HvProcessor<'_> {
             X86X_MSR_MC_UPDATE_PATCH_LEVEL => 0,
             X86X_IA32_MSR_PLATFORM_ID | X86X_MSR_MCG_CAP | X86X_MSR_MCG_STATUS => 0,
             _ if PROBED_BY_LINUX.contains(&msr) => 0,
+            X86X_AMD_MSR_HW_CFG if amd => HWCR_TSC_FREQ_SEL,
+            X86X_AMD_MSR_PERF_EVT_SEL0..=X86X_AMD_MSR_PERF_CTR3
+            | X86X_AMD_MSR_SYSCFG
+            | X86X_AMD_MSR_IGNNE
+            | X86X_AMD_MSR_NB_CFG
+            | X86X_AMD_MSR_OSVW_ID_LENGTH..=X86X_AMD_MSR_OSVW_ID_STATUS
+            | X86X_AMD_MSR_LS_CFG..=X86X_AMD_MSR_EX_CFG
+                if amd =>
+            {
+                0
+            }
             _ => return Err(MsrError::Unknown.into()),
         };
         Ok(value)
@@ -178,6 +209,7 @@ impl HvProcessor<'_> {
                 result => result.map_err(MsrFault::Hv),
             };
         }
+        let amd = self.partition.caps.vendor.is_amd_compatible();
         match msr {
             X86X_MSR_APIC_BASE | X2APIC_MSR_BASE..=X2APIC_MSR_END => {
                 self.apic_msr_write(dev, msr, value)?
@@ -199,6 +231,13 @@ impl HvProcessor<'_> {
             X86X_MSR_MCG_STATUS if X86xMcgStatusRegister::from(value).reserved0() == 0 => {}
             X86X_IA32_MSR_MISC_ENABLE | X86X_MSR_BIOS_UPDT_TRIG => {}
             _ if PROBED_BY_LINUX.contains(&msr) => {}
+            // The host's registers: a child's write goes nowhere.
+            X86X_AMD_MSR_PERF_EVT_SEL0..=X86X_AMD_MSR_PERF_CTR3
+            | X86X_AMD_MSR_HW_CFG
+            | X86X_AMD_MSR_IGNNE
+            | X86X_AMD_MSR_NB_CFG
+            | X86X_AMD_MSR_LS_CFG..=X86X_AMD_MSR_EX_CFG
+                if amd => {}
             X86X_MSR_MTRR_CAP
             | X86X_IA32_MSR_FEATURE_CONTROL
             | X86X_MSR_MC_UPDATE_PATCH_LEVEL
