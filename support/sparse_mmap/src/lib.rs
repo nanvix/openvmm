@@ -29,6 +29,8 @@ pub use sys::alloc_shared_memory;
 pub use sys::alloc_shared_memory_hugetlb;
 pub use sys::copy_on_write::new_mappable_from_file_copy_on_write;
 pub use sys::new_mappable_from_file;
+#[cfg(target_os = "linux")]
+pub use unix::alloc_snapshot_memory;
 
 use std::mem::MaybeUninit;
 use std::sync::atomic::AtomicU8;

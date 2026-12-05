@@ -79,6 +79,7 @@ struct RamBacking {
     mappable: Option<Mappable>,
     /// How writes to a file-backed mapping are handled.
     file_mapping_mode: FileMappingMode,
+    snapshot_memfd: bool,
     /// GPA ranges covered by this backing.
     ranges: Vec<MemoryRange>,
     /// Prefetch pages at build time.
@@ -109,6 +110,9 @@ pub enum PartitionAttachError {
 /// Errors creating a [`GuestMemoryManager`].
 #[derive(Error, Debug)]
 pub enum MemoryBuildError {
+    /// Snapshot copy-out requires one newly allocated ordinary shmem backing.
+    #[error("snapshot memfd requires one new shared, non-HugeTLB RAM backing on Linux")]
+    InvalidSnapshotMemfd,
     /// RAM too large.
     #[error("ram size {0} is too large")]
     RamTooLarge(MemorySize),
@@ -228,6 +232,7 @@ pub struct RamBackingRequest {
     hugepage_size: Option<u64>,
     existing_mappable: Option<Mappable>,
     file_mapping_mode: FileMappingMode,
+    snapshot_memfd: bool,
     host_numa_node: Option<u32>,
 }
 
@@ -246,6 +251,7 @@ impl RamBackingRequest {
             hugepage_size: None,
             existing_mappable: None,
             file_mapping_mode: FileMappingMode::Shared,
+            snapshot_memfd: false,
             host_numa_node: None,
         }
     }
@@ -292,6 +298,12 @@ impl RamBackingRequest {
     /// Controls whether writes update an existing file backing.
     pub fn file_mapping_mode(mut self, mode: FileMappingMode) -> Self {
         self.file_mapping_mode = mode;
+        self
+    }
+
+    /// Allocates sealed execution-local shmem for cold snapshot copy-out.
+    pub fn snapshot_memfd(mut self) -> Self {
+        self.snapshot_memfd = true;
         self
     }
 
@@ -517,11 +529,22 @@ impl GuestMemoryBuilder {
         let mut backings = Vec::with_capacity(num_backings);
         for (i, req) in backing_requests.into_iter().enumerate() {
             let size: u64 = req.ranges.iter().map(|r| r.len()).sum();
+            if req.snapshot_memfd
+                && (!cfg!(target_os = "linux")
+                    || num_backings != 1
+                    || req.private_memory
+                    || req.hugepages
+                    || req.existing_mappable.is_some()
+                    || req.file_mapping_mode != FileMappingMode::Shared)
+            {
+                return Err(MemoryBuildError::InvalidSnapshotMemfd);
+            }
 
             if req.private_memory {
                 backings.push(RamBacking {
                     mappable: None,
                     file_mapping_mode: FileMappingMode::Shared,
+                    snapshot_memfd: false,
                     ranges: req.ranges,
                     prefetch: req.prefetch,
                     transparent_hugepages: req.transparent_hugepages,
@@ -542,7 +565,16 @@ impl GuestMemoryBuilder {
                 } else {
                     format!("guest-ram-{i}")
                 };
-                if req.hugepages {
+                if req.snapshot_memfd {
+                    #[cfg(target_os = "linux")]
+                    {
+                        sparse_mmap::alloc_snapshot_memory(backing_size, &name)
+                            .map_err(MemoryBuildError::AllocationFailed)?
+                            .into()
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    return Err(MemoryBuildError::InvalidSnapshotMemfd);
+                } else if req.hugepages {
                     let hugepage_size =
                         validate_hugepage_size(req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE))?;
                     validate_hugepage_ram_alignment(size, &req.ranges, hugepage_size as u64)?;
@@ -576,6 +608,7 @@ impl GuestMemoryBuilder {
             backings.push(RamBacking {
                 mappable: Some(mappable),
                 file_mapping_mode: req.file_mapping_mode,
+                snapshot_memfd: req.snapshot_memfd,
                 ranges: req.ranges,
                 // On Windows, hugepage (SEC_LARGE_PAGES) backing only yields 2 MB
                 // SLAT entries when the SLAT is populated in >= 512-page batches;
@@ -663,6 +696,12 @@ impl GuestMemoryBuilder {
                     // this, an assigned device DMAing to private RAM would take
                     // IOMMU faults (silent DMA failure).
                     let backing_kind = match (&backing.mappable, backing.file_mapping_mode) {
+                        (Some(mappable), _) if backing.snapshot_memfd => {
+                            MappingBacking::SnapshotMemfd {
+                                mappable: mappable.clone(),
+                                file_offset,
+                            }
+                        }
                         (Some(mappable), FileMappingMode::Shared) => MappingBacking::File {
                             mappable: mappable.clone(),
                             file_offset,
@@ -730,15 +769,22 @@ impl GuestMemoryBuilder {
 
 /// The backing objects used to transfer guest memory between processes.
 #[derive(Debug, MeshPayload)]
-pub struct SharedMemoryBacking {
-    guest_ram: Mappable,
-    file_mapping_mode: FileMappingMode,
+pub enum SharedMemoryBacking {
+    /// An existing RAM allocation supplied for restore or restart.
+    Existing {
+        /// Allocation to map.
+        guest_ram: Mappable,
+        /// Existing mapping policy.
+        file_mapping_mode: FileMappingMode,
+    },
+    /// Allocate sealed execution-local shmem in the VM worker.
+    SnapshotMemfd,
 }
 
 impl SharedMemoryBacking {
     /// Create a SharedMemoryBacking from a mappable handle/fd.
     pub fn from_mappable(guest_ram: Mappable) -> Self {
-        Self {
+        Self::Existing {
             guest_ram,
             file_mapping_mode: FileMappingMode::Shared,
         }
@@ -749,25 +795,37 @@ impl SharedMemoryBacking {
         guest_ram: Mappable,
         file_mapping_mode: FileMappingMode,
     ) -> Self {
-        Self {
+        Self::Existing {
             guest_ram,
             file_mapping_mode,
         }
     }
 
     /// Returns the mappable, consuming this backing.
-    pub fn into_mappable(self) -> Mappable {
-        self.guest_ram
+    pub fn into_mappable(self) -> Option<Mappable> {
+        self.into_parts().map(|(mappable, _)| mappable)
     }
 
     /// Returns whether writes to this backing are private to the current VM.
     pub fn is_copy_on_write(&self) -> bool {
-        self.file_mapping_mode == FileMappingMode::CopyOnWrite
+        matches!(
+            self,
+            Self::Existing {
+                file_mapping_mode: FileMappingMode::CopyOnWrite,
+                ..
+            }
+        )
     }
 
     /// Returns the mappable and mapping mode, consuming this backing.
-    pub fn into_parts(self) -> (Mappable, FileMappingMode) {
-        (self.guest_ram, self.file_mapping_mode)
+    pub fn into_parts(self) -> Option<(Mappable, FileMappingMode)> {
+        match self {
+            Self::Existing {
+                guest_ram,
+                file_mapping_mode,
+            } => Some((guest_ram, file_mapping_mode)),
+            Self::SnapshotMemfd => None,
+        }
     }
 }
 
@@ -866,13 +924,32 @@ impl GuestMemoryManager {
         if self.guest_ram.len() != 1 {
             return None;
         }
-        if self.guest_ram[0].file_mapping_mode != FileMappingMode::Shared {
+        if self.guest_ram[0].snapshot_memfd
+            || self.guest_ram[0].file_mapping_mode != FileMappingMode::Shared
+        {
             return None;
         }
-        Some(SharedMemoryBacking {
+        Some(SharedMemoryBacking::Existing {
             guest_ram: self.guest_ram[0].mappable.clone()?,
             file_mapping_mode: FileMappingMode::Shared,
         })
+    }
+
+    /// Retains the worker's snapshot source without exposing it through sharing/restart.
+    #[cfg(target_os = "linux")]
+    pub fn snapshot_memfd_file(&self) -> io::Result<std::fs::File> {
+        use std::os::fd::AsFd;
+        let [backing] = self.guest_ram.as_slice() else {
+            return Err(io::Error::other("snapshot RAM requires one backing"));
+        };
+        if !backing.snapshot_memfd {
+            return Err(io::Error::other("RAM is not a snapshot memfd"));
+        }
+        let file = backing
+            .mappable
+            .as_ref()
+            .ok_or_else(|| io::Error::other("snapshot memfd is missing"))?;
+        Ok(file.as_fd().try_clone_to_owned()?.into())
     }
 
     /// Attaches the guest memory to a partition, mapping it to the guest

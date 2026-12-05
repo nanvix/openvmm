@@ -132,9 +132,10 @@ pub(crate) enum MapperRole {
 /// static snapshot of the RAM layout.
 #[derive(Debug)]
 struct MappingProps {
-    /// Backed by private anonymous memory (committed up front) rather than a
-    /// shared file/section mapping.
-    private: bool,
+    /// Whether this mapping may be exposed to another process.
+    shareable: bool,
+    /// Whether capture must flush writes through this mapping.
+    flush_file: bool,
     /// Optional per-mapping fault counters. See [`FaultStats`].
     stats: Option<FaultStats>,
     /// Soft-large-page (Windows THP) state, or `None` when the scheme does not
@@ -408,30 +409,34 @@ impl MapperTask {
         // eagerly at build time instead.
         let deferred_protect = soft_lp.as_ref().is_some_and(SoftLp::deferred_protect);
 
-        let private = match &params.backing {
+        match &params.backing {
             MappingBacking::File {
                 mappable,
                 file_offset,
             } => {
                 self.map_file(&params, mappable, *file_offset, deferred_protect, false)?;
-                false
             }
             MappingBacking::CopyOnWriteFile {
                 mappable,
                 file_offset,
             } => {
                 self.map_file(&params, mappable, *file_offset, false, true)?;
-                true
+            }
+            MappingBacking::SnapshotMemfd {
+                mappable,
+                file_offset,
+            } => {
+                self.map_file(&params, mappable, *file_offset, false, false)?;
             }
             MappingBacking::Private => {
                 self.map_private(&params, deferred_protect)?;
-                true
             }
-        };
+        }
         self.inner.record_mapping(
             params.range,
             MappingProps {
-                private,
+                shareable: params.backing.mappable().is_some(),
+                flush_file: matches!(params.backing, MappingBacking::File { .. }),
                 stats: self.inner.track_memory_faults.then(FaultStats::default),
                 soft_lp,
             },
@@ -548,7 +553,9 @@ impl MapperTask {
         // folios. Private writes still break CoW at 4-KiB granularity.
         cfg_select! {
             target_os = "linux" => {
-                if copy_on_write {
+                if copy_on_write
+                    || matches!(params.backing, MappingBacking::SnapshotMemfd { .. })
+                {
                     self.inner.mapping
                         .madvise_dontfork(range.start() as usize, range.len() as usize)
                         .map_err(|e| MappingError::new(range, e))?;
@@ -932,7 +939,8 @@ impl VaMapper {
             .read()
             .iter()
             .filter_map(|(range, properties)| {
-                (!properties.private)
+                properties
+                    .flush_file
                     .then(|| MemoryRange::new(*range.start()..range.end().saturating_add(1)))
             })
             .collect();
@@ -1066,7 +1074,7 @@ unsafe impl GuestMemoryAccess for VaMapper {
         // and cannot be shared to a remote DMA process, so disable DMA sharing
         // whenever any recorded mapping is private. Derived from the mapping
         // index rather than a static flag so it tracks the actual backings.
-        if self.inner.mappings.read().iter().any(|(_, p)| p.private) {
+        if self.inner.mappings.read().iter().any(|(_, p)| !p.shareable) {
             return None;
         }
         Some(GuestMemorySharing::new(DmaRegionProvider {

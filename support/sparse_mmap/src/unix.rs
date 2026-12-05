@@ -529,6 +529,25 @@ pub fn alloc_shared_memory(size: usize, name: &str) -> io::Result<OwnedFd> {
     Ok(fd.into())
 }
 
+/// Allocates writable shmem whose size cannot change during snapshot copy-out.
+#[cfg(target_os = "linux")]
+pub fn alloc_snapshot_memory(size: usize, name: &str) -> io::Result<OwnedFd> {
+    let fd = new_memfd(name, libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)?;
+    fd.set_len(size as u64)?;
+    // SAFETY: fcntl operates on the live descriptor and retains no pointers.
+    let result = unsafe {
+        libc::fcntl(
+            fd.as_raw_fd(),
+            libc::F_ADD_SEALS,
+            libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
+        )
+    };
+    if result < 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(fd.into())
+}
+
 /// Allocates a hugetlb mappable shared memory object of `size` bytes.
 ///
 /// If `hugepage_size` is specified, it is encoded in the memfd flags using

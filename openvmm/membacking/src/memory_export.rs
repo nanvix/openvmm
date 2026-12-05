@@ -516,6 +516,17 @@ fn validate_mapping(
     source: &FileGeneration,
     mount_identity: Option<MountMappingIdentity<'_>>,
 ) -> anyhow::Result<()> {
+    validate_mapping_permissions(maps, base, ranges, source, mount_identity, "rw-p")
+}
+
+fn validate_mapping_permissions(
+    maps: &str,
+    base: u64,
+    ranges: &[(MemoryRange, u64)],
+    source: &FileGeneration,
+    mount_identity: Option<MountMappingIdentity<'_>>,
+    permissions: &str,
+) -> anyhow::Result<()> {
     for &(range, file_offset) in ranges {
         let start = base
             .checked_add(range.start())
@@ -548,12 +559,12 @@ fn validate_mapping(
                 .context("mapping offset overflow")?;
             anyhow::ensure!(
                 low <= cursor
-                    && fields[1] == "rw-p"
+                    && fields[1] == permissions
                     && (device == original_device
                         || Some(device) == mount_identity.as_ref().map(|identity| identity.device))
                     && fields[4].parse::<u64>()? == source.inode
                     && mapped_offset == file_offset + (cursor - start),
-                "RAM mapping is not the original private file generation at GPA {:#x}",
+                "RAM mapping is not the original file generation at GPA {:#x}",
                 range.start() + cursor - start
             );
             if device != original_device {
@@ -715,48 +726,63 @@ fn write_overlay(
         guest
             .read_at(gpa, &mut buffer[..count])
             .context("failed to read private RAM pages")?;
-        let pages = buffer[..count].as_chunks::<4096>().0;
-        let mut first = 0;
-        while first < pages.len() {
-            let zero = is_zero_page(&pages[first]);
-            let mut end = first + 1;
-            while end < pages.len() && is_zero_page(&pages[end]) == zero {
-                end += 1;
-            }
-            let start_byte = first * PAGE_SIZE as usize;
-            let end_byte = end * PAGE_SIZE as usize;
-            let position = offset + start_byte as u64;
-            let bytes = &buffer[start_byte..end_byte];
-            if zero && skip_zero {
-                stats.skipped_zero_pages += (end - first) as u64;
-                first = end;
-                continue;
-            }
-            let punched = if zero {
-                let started = std::time::Instant::now();
-                let result = punch_zero_run(file, position, bytes.len());
-                stats.punch_duration_ns +=
-                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                result?
-            } else {
-                false
-            };
-            if punched {
-                stats.punch_operations += 1;
-                stats.punched_pages += (end - first) as u64;
-            } else {
-                file.write_all_at(bytes, position)
-                    .context("failed to write private RAM pages")?;
-                start_writeback(file, position, bytes.len())?;
-            }
-            mutated = true;
-            first = end;
-        }
-        stats.dirty_pages += count as u64 / PAGE_SIZE;
+        mutated |= write_sparse_buffer(file, offset, &buffer[..count], skip_zero, stats)?;
         remaining -= count;
         offset += count as u64;
         gpa += count as u64;
     }
+    Ok(mutated)
+}
+
+fn write_sparse_buffer(
+    file: &File,
+    offset: u64,
+    buffer: &[u8],
+    skip_zero: bool,
+    stats: &mut MemoryExportStats,
+) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        buffer.len().is_multiple_of(PAGE_SIZE as usize),
+        "unaligned RAM buffer"
+    );
+    let mut mutated = false;
+    let pages = buffer.as_chunks::<4096>().0;
+    let mut first = 0;
+    while first < pages.len() {
+        let zero = is_zero_page(&pages[first]);
+        let mut end = first + 1;
+        while end < pages.len() && is_zero_page(&pages[end]) == zero {
+            end += 1;
+        }
+        let start_byte = first * PAGE_SIZE as usize;
+        let end_byte = end * PAGE_SIZE as usize;
+        let position = offset + start_byte as u64;
+        let bytes = &buffer[start_byte..end_byte];
+        if zero && skip_zero {
+            stats.skipped_zero_pages += (end - first) as u64;
+            first = end;
+            continue;
+        }
+        let punched = if zero {
+            let started = std::time::Instant::now();
+            let result = punch_zero_run(file, position, bytes.len());
+            stats.punch_duration_ns += started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            result?
+        } else {
+            false
+        };
+        if punched {
+            stats.punch_operations += 1;
+            stats.punched_pages += (end - first) as u64;
+        } else {
+            file.write_all_at(bytes, position)
+                .context("failed to write private RAM pages")?;
+            start_writeback(file, position, bytes.len())?;
+        }
+        mutated = true;
+        first = end;
+    }
+    stats.dirty_pages += buffer.len() as u64 / PAGE_SIZE;
     Ok(mutated)
 }
 
@@ -817,3 +843,7 @@ fn start_writeback(file: &File, offset: u64, length: usize) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+mod memfd;
+pub use memfd::MemfdMemoryCopy;
+pub use memfd::MemoryCopyStats;

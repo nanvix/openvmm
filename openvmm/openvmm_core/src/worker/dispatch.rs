@@ -1549,13 +1549,14 @@ impl InitializedVm {
         // For restore, an existing mappable can only be applied to
         // single-node configurations.
         let nodes_with_ranges = ranges_by_node.iter().filter(|r| !r.is_empty()).count();
+        let snapshot_memfd = matches!(&shared_memory, Some(SharedMemoryBacking::SnapshotMemfd));
         let mut existing_mappable = if let Some(smb) = shared_memory {
             if nodes_with_ranges > 1 {
                 anyhow::bail!(
                     "shared memory restore not supported with {nodes_with_ranges} memory nodes"
                 );
             }
-            Some(smb.into_parts())
+            smb.into_parts()
         } else {
             None
         };
@@ -1597,6 +1598,9 @@ impl InitializedVm {
                 .private_memory(mem.private_memory)
                 .transparent_hugepages(mem.transparent_hugepages)
                 .host_numa_node(mem.host_numa_node);
+            if snapshot_memfd {
+                backing = backing.snapshot_memfd();
+            }
             if mem.hugepages {
                 backing = backing.hugepages(mem.hugepage_size);
             }

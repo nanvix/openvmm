@@ -97,6 +97,10 @@ pub use mapping_manager::Mappable;
 #[cfg(target_os = "linux")]
 pub use memory_export::InPlaceMemorySource;
 #[cfg(target_os = "linux")]
+pub use memory_export::MemfdMemoryCopy;
+#[cfg(target_os = "linux")]
+pub use memory_export::MemoryCopyStats;
+#[cfg(target_os = "linux")]
 pub use memory_export::MemoryExportSource;
 #[cfg(target_os = "linux")]
 pub use memory_export::MemoryExportStats;

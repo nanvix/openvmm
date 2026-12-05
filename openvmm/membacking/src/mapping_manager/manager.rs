@@ -350,6 +350,13 @@ pub enum MappingBacking {
         /// The file offset into `mappable`.
         file_offset: u64,
     },
+    /// Writable shared shmem restricted to the execution worker's original mapper.
+    SnapshotMemfd {
+        /// The sealed shmem allocation.
+        mappable: Mappable,
+        /// Packed offset within the allocation.
+        file_offset: u64,
+    },
     /// Backed by private anonymous memory committed directly by the mapping
     /// manager. There is no backing fd, so the memory cannot be shared with
     /// other processes or programmed into DMA targets that require an fd; it is
@@ -376,7 +383,9 @@ impl MappingBacking {
     pub fn mappable(&self) -> Option<&Mappable> {
         match self {
             MappingBacking::File { mappable, .. } => Some(mappable),
-            MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private => None,
+            MappingBacking::CopyOnWriteFile { .. }
+            | MappingBacking::SnapshotMemfd { .. }
+            | MappingBacking::Private => None,
         }
     }
 
@@ -384,7 +393,8 @@ impl MappingBacking {
     pub fn file_offset(&self) -> u64 {
         match self {
             MappingBacking::File { file_offset, .. }
-            | MappingBacking::CopyOnWriteFile { file_offset, .. } => *file_offset,
+            | MappingBacking::CopyOnWriteFile { file_offset, .. }
+            | MappingBacking::SnapshotMemfd { file_offset, .. } => *file_offset,
             MappingBacking::Private => 0,
         }
     }
@@ -397,14 +407,23 @@ impl MappingBacking {
         )
     }
 
+    fn requires_single_mapper(&self) -> bool {
+        self.is_private() || matches!(self, Self::SnapshotMemfd { .. })
+    }
+
     /// Returns whether the backing uses a file or section internally.
     pub fn is_file_backed(&self) -> bool {
         matches!(
             self,
-            MappingBacking::File { .. } | MappingBacking::CopyOnWriteFile { .. }
+            MappingBacking::File { .. }
+                | MappingBacking::CopyOnWriteFile { .. }
+                | MappingBacking::SnapshotMemfd { .. }
         )
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod snapshot_memfd_tests;
 
 /// Host-memory policy for a mapping, applied to the mapped VA range after the
 /// backing is established. Independent of how the mapping is backed, so it
@@ -749,8 +768,10 @@ impl MappingManagerTask {
         // Private memory is anonymous and lives in a single mapper's address
         // space, so it requires at most one mapper. Reject adding private RAM
         // (e.g. via hotplug) while more than one mapper is present.
-        if params.backing.is_private() && self.mappers.mappers.len() > 1 {
-            anyhow::bail!("cannot add private memory while multiple mappers are present");
+        if params.backing.requires_single_mapper() && self.mappers.mappers.len() > 1 {
+            anyhow::bail!(
+                "cannot add private or snapshot memory while multiple mappers are present"
+            );
         }
 
         assert!(!self.mappings.iter().any(|m| m.params.range == params.range));
@@ -804,7 +825,9 @@ impl MappingManagerTask {
 
     /// Returns true if any current mapping is backed by private memory.
     fn has_private_mapping(&self) -> bool {
-        self.mappings.iter().any(|m| m.params.backing.is_private())
+        self.mappings
+            .iter()
+            .any(|m| m.params.backing.requires_single_mapper())
     }
 
     fn get_dma_target_mappings(&self) -> Vec<MappingParams> {
