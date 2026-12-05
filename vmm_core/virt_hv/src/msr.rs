@@ -182,6 +182,7 @@ impl HvProcessor<'_> {
             X86X_MSR_MC_UPDATE_PATCH_LEVEL => 0,
             X86X_IA32_MSR_PLATFORM_ID | X86X_MSR_MCG_CAP | X86X_MSR_MCG_STATUS => 0,
             _ if PROBED_BY_LINUX.contains(&msr) => 0,
+            // HWCR, which x86defs calls HW_CFG.
             X86X_AMD_MSR_HW_CFG if amd => HWCR_TSC_FREQ_SEL,
             X86X_AMD_MSR_PERF_EVT_SEL0..=X86X_AMD_MSR_PERF_CTR3
             | X86X_AMD_MSR_SYSCFG
