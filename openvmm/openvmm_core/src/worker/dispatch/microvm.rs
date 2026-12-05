@@ -238,6 +238,12 @@ impl SnapshotBoundary {
         Ok(result)
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    fn apply_memory_copy<T>(&self, copy: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        self.require_retryable()?;
+        copy()
+    }
+
     fn take_transaction(&mut self) -> anyhow::Result<Rpc<(), ()>> {
         let transaction = self
             .transaction_complete
@@ -311,6 +317,77 @@ impl LoadedVm {
                 .validate_mapping(&self.inner.gm, &memory.ranges)?;
         }
         Ok(())
+    }
+
+    pub(super) fn initialize_cold_memory_copy(&mut self) -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use super::restore::ColdMemoryCopy;
+            match self.snapshot_restore.cold_memory_copy.take() {
+                Some(ColdMemoryCopy::Pending(backing)) => {
+                    let source = self.inner.memory_manager.snapshot_memfd_file()?;
+                    let copy = membacking::MemfdMemoryCopy::new(source, backing.file)?;
+                    copy.validate_mapping(&self.inner.gm, &backing.ranges)?;
+                    self.snapshot_restore.cold_memory_copy = Some(ColdMemoryCopy::Ready {
+                        copy,
+                        ranges: backing.ranges,
+                    });
+                }
+                other => self.snapshot_restore.cold_memory_copy = other,
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn copy_cold_memory(
+        &mut self,
+        request: openvmm_defs::rpc::MemoryCopyRequest,
+    ) -> anyhow::Result<openvmm_defs::rpc::MemoryCopyStats> {
+        self.snapshot_boundary.require_retryable()?;
+        anyhow::ensure!(
+            self.inner.machine_profile == MachineProfile::Microvm
+                && !self.running
+                && !self.state_units.is_running()
+                && self.snapshot_boundary.capture_quiesced
+                && self.snapshot_boundary.stop_guard.is_some(),
+            "cold RAM copy requires a completely quiesced microVM capture"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let Some(super::restore::ColdMemoryCopy::Ready { copy, ranges }) =
+                &self.snapshot_restore.cold_memory_copy
+            else {
+                anyhow::bail!("cold memfd copy provenance is missing")
+            };
+            let mut marker = request.pause_after_batch;
+            let stats = self.snapshot_boundary.apply_memory_copy(|| {
+                copy.copy(&self.inner.gm, ranges, &mut || {
+                    if let Some(path) = marker.take() {
+                        let path = std::path::Path::new(&path);
+                        std::fs::File::create_new(path)
+                            .context("failed to create cold copy pause marker")?;
+                        let start = std::time::Instant::now();
+                        while path.try_exists()?
+                            && start.elapsed() < std::time::Duration::from_secs(60)
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
+                    Ok(())
+                })
+            })?;
+            Ok(openvmm_defs::rpc::MemoryCopyStats {
+                read_bytes: stats.read_bytes,
+                written_bytes: stats.written_bytes,
+                zero_pages: stats.zero_pages,
+                extents: stats.extents,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = request;
+            anyhow::bail!("cold memfd copy requires Linux")
+        }
     }
 
     pub(super) fn overlay_memory_in_place(
@@ -591,8 +668,11 @@ impl LoadedVm {
             }
         };
         let memory_manager = &self.inner.memory_manager;
+        let shared_ram = !self.snapshot_restore.private_memory;
+        #[cfg(target_os = "linux")]
+        let shared_ram = shared_ram && self.snapshot_restore.cold_memory_copy.is_none();
         self.snapshot_boundary.finish_quiesce(
-            !self.snapshot_restore.private_memory,
+            shared_ram,
             || {
                 memory_manager
                     .flush_shared_file_backing()
@@ -1077,6 +1157,9 @@ pub(super) fn x86_topology_builder(
         Ok(vm_topology::processor::TopologyBuilder::from_host_topology()?)
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod cold_copy_tests;
 
 // The microVM runs on Linux and Windows hosts alone.
 #[cfg(all(test, any(target_os = "linux", windows)))]

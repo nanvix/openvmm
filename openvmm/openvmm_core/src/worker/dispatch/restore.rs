@@ -46,6 +46,20 @@ impl RestoreParameters {
     /// Takes the restore inputs out of the worker parameters.
     pub(super) fn take(parameters: &mut VmWorkerParameters) -> anyhow::Result<Self> {
         let guards = parameters.snapshot_restore_guards.take();
+        let cold_copy = parameters.cold_memory_copy.take();
+        anyhow::ensure!(
+            cold_copy.is_none()
+                || (parameters.cfg.machine_profile
+                    == openvmm_defs::microvm::MachineProfile::Microvm
+                    && parameters.hypervisor.id() == "kvm"
+                    && parameters.saved_state.is_none()
+                    && parameters.shared_memory.is_none()
+                    && parameters.in_place_memory.is_none()
+                    && !parameters.shared_memory_copy_on_write),
+            "cold memfd copy requires a new Linux/KVM microVM without another RAM backing"
+        );
+        #[cfg(not(target_os = "linux"))]
+        anyhow::ensure!(cold_copy.is_none(), "cold memfd copy requires Linux");
         let in_place = parameters.in_place_memory.take();
         #[cfg(not(target_os = "linux"))]
         anyhow::ensure!(in_place.is_none(), "in-place RAM capture requires Linux");
@@ -87,6 +101,8 @@ impl RestoreParameters {
                 ),
                 #[cfg(target_os = "linux")]
                 memory_overlay,
+                #[cfg(target_os = "linux")]
+                cold_memory_copy: cold_copy.map(ColdMemoryCopy::Pending),
                 time_abi,
                 vp_prefix,
                 ready_sink,
@@ -163,6 +179,8 @@ fn select_instantiated_vps<T>(
 #[derive(Default)]
 pub(super) struct SnapshotRestore {
     pub(super) private_memory: bool,
+    #[cfg(target_os = "linux")]
+    pub(super) cold_memory_copy: Option<ColdMemoryCopy>,
     /// In-place capture is never an immutable-base M2 export.
     #[cfg(target_os = "linux")]
     pub(super) memory_overlay: Option<InPlaceMemory>,
@@ -205,6 +223,15 @@ pub(super) struct SnapshotRestore {
 pub(super) struct InPlaceMemory {
     pub(super) source: membacking::InPlaceMemorySource,
     pub(super) ranges: Vec<(memory_range::MemoryRange, u64)>,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) enum ColdMemoryCopy {
+    Pending(openvmm_defs::worker::ColdMemoryCopyBacking),
+    Ready {
+        copy: membacking::MemfdMemoryCopy,
+        ranges: Vec<(memory_range::MemoryRange, u64)>,
+    },
 }
 
 /// A post-restore event handled by the VM worker's run loop.

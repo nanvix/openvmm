@@ -37,7 +37,8 @@ pub(super) fn filter(message: VmRpc, boundary_active: bool) -> Option<VmRpc> {
         | VmRpc::ReleaseSnapshotBoundary(_)
         | VmRpc::ReadMemory(_)
         | VmRpc::ExportMemory(_)
-        | VmRpc::OverlayMemoryInPlace(_)) => return Some(message),
+        | VmRpc::OverlayMemoryInPlace(_)
+        | VmRpc::CopyColdMemory(_)) => return Some(message),
         VmRpc::Save(rpc) => rpc.fail(SnapshotBoundaryActive),
         VmRpc::Resume(rpc) => rpc.fail(SnapshotBoundaryActive),
         VmRpc::Reset(rpc) => rpc.fail(SnapshotBoundaryActive),

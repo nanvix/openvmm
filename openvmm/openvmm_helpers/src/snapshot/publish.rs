@@ -32,6 +32,7 @@ use super::fs::sync_directory;
 use super::fs::validate_directory;
 use super::fs::verify_hard_link_identity;
 use super::fs::write_bytes;
+use super::memory_copy::MemoryCopyReceipt;
 use super::memory_overlay::MemoryOverlayReceipt;
 use super::microvm;
 use super::restore::ClaimedSnapshot;
@@ -353,6 +354,34 @@ pub fn write_snapshot_from_overlaid_owned_memory_and_scratch_files(
     )
 }
 
+/// Publishes cold copied RAM only after writer and independent-observer sync.
+pub fn write_snapshot_from_copied_owned_memory_and_scratch_files(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    saved_state_bytes: &[u8],
+    memory: &std::fs::File,
+    scratch_file: Option<&std::fs::File>,
+    options: SnapshotPublicationOptions<'_>,
+    receipt: Option<MemoryCopyReceipt>,
+) -> Result<(), SnapshotWriteError> {
+    receipt
+        .context("cold RAM publication requires a completed copy receipt")?
+        .validate(memory)
+        .map_err(SnapshotWriteError::BeforeCommit)?;
+    write_snapshot_with_memory_publication(
+        dir,
+        manifest,
+        saved_state_bytes,
+        PublicationMemory {
+            file: memory,
+            mode: MemoryPublication::SyncedColdFile,
+        },
+        scratch_file,
+        None,
+        options,
+    )
+}
+
 fn write_claimed_snapshot(
     dir: &Path,
     manifest: &SnapshotManifest,
@@ -426,6 +455,8 @@ enum MemoryPublication {
     IndependentCopy,
     OwnedExactFile,
     SyncedOwnedExactFile,
+    /// Synced cold output whose real data cache remains available after exit.
+    SyncedColdFile,
     ClaimedExactFile,
 }
 
@@ -904,7 +935,9 @@ fn publish_owned_memory_file(
     // ordinary automatic backing still needs its exact handle flushed here.
     if !matches!(
         memory_publication,
-        MemoryPublication::SyncedOwnedExactFile | MemoryPublication::ClaimedExactFile
+        MemoryPublication::SyncedOwnedExactFile
+            | MemoryPublication::SyncedColdFile
+            | MemoryPublication::ClaimedExactFile
     ) {
         sync_snapshot_artifact(source, "RAM")?;
     }
@@ -925,7 +958,12 @@ fn publish_owned_memory_file(
                 "exact-file snapshot RAM publication is unavailable; using independent copy"
             );
             drop(directory);
-            return copy_exact(
+            let copy = if memory_publication == MemoryPublication::SyncedColdFile {
+                super::fs::copy_exact_cold
+            } else {
+                copy_exact
+            };
+            return copy(
                 source,
                 &memory_path,
                 expected_length,

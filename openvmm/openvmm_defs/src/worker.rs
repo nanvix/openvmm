@@ -69,6 +69,15 @@ pub struct InPlaceMemoryBacking {
     pub ranges: Vec<(memory_range::MemoryRange, u64)>,
 }
 
+/// Cold-copy output retained by the worker, never the live memfd source.
+#[derive(MeshPayload)]
+pub struct ColdMemoryCopyBacking {
+    /// Separate writer description of the automatic disk file.
+    pub file: std::fs::File,
+    /// Complete packed source RAM layout.
+    pub ranges: Vec<(memory_range::MemoryRange, u64)>,
+}
+
 /// Launch parameters for the VM worker.
 #[derive(MeshPayload)]
 pub struct VmWorkerParameters {
@@ -85,6 +94,8 @@ pub struct VmWorkerParameters {
     pub shared_memory_copy_on_write: bool,
     /// Explicit in-place capture provenance, independent of the mapping flag.
     pub in_place_memory: Option<InPlaceMemoryBacking>,
+    /// Select sealed worker-local memfd RAM with retryable cold copy-out.
+    pub cold_memory_copy: Option<ColdMemoryCopyBacking>,
     /// Snapshot generation handles that must outlive the restored VM.
     pub snapshot_restore_guards: Option<SnapshotRestoreGuards>,
     /// Deferred microVM PMIO requests awaiting an exact post-OUT boundary.

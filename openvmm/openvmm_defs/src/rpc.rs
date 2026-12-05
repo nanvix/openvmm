@@ -53,6 +53,8 @@ pub enum VmRpc {
     ExportMemory(FailableRpc<MemoryExportRequest, MemoryExportStats>),
     /// Overlay private pages into the worker's retained owned RAM inode.
     OverlayMemoryInPlace(FailableRpc<MemoryOverlayRequest, MemoryOverlayStats>),
+    /// Copy the stopped cold memfd to its retained, resettable disk destination.
+    CopyColdMemory(FailableRpc<MemoryCopyRequest, MemoryCopyStats>),
     WriteMemory(FailableRpc<(u64, Vec<u8>), ()>),
     /// Updates the command line parameters that will be passed to the boot shim
     /// on the *next* VM load. This will replace the existing command line parameters.
@@ -89,6 +91,26 @@ pub struct MemoryExportRequest {
 pub struct MemoryOverlayRequest {
     /// Bounded pause after a real mutation; never a snapshot artifact.
     pub pause_after_batch: Option<String>,
+}
+
+/// Testing boundary for one stopped cold-copy attempt.
+#[derive(Default, MeshPayload)]
+pub struct MemoryCopyRequest {
+    /// Bounded pause after a nonzero destination write.
+    pub pause_after_batch: Option<String>,
+}
+
+/// Completed cold copy and writer sync, not private-overlay accounting.
+#[derive(Debug, Default, MeshPayload)]
+pub struct MemoryCopyStats {
+    /// Allocated shmem bytes read, including zero pages.
+    pub read_bytes: u64,
+    /// Nonzero bytes written to the reset output.
+    pub written_bytes: u64,
+    /// Allocated zero shmem pages read and omitted from the output.
+    pub zero_pages: u64,
+    /// Source extents visited.
+    pub extents: u64,
 }
 
 /// Completed writer-side overlay and fsync; observer sync is still required.
@@ -185,6 +207,7 @@ impl fmt::Debug for VmRpc {
             VmRpc::ReadMemory(_) => "ReadMemory",
             VmRpc::ExportMemory(_) => "ExportMemory",
             VmRpc::OverlayMemoryInPlace(_) => "OverlayMemoryInPlace",
+            VmRpc::CopyColdMemory(_) => "CopyColdMemory",
             VmRpc::WriteMemory(_) => "WriteMemory",
             VmRpc::UpdateCliParams(_) => "UpdateCliParams",
             VmRpc::AddPcieDevice(_) => "AddPcieDevice",

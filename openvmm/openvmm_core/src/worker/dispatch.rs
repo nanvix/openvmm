@@ -332,6 +332,7 @@ impl Worker for VmWorker {
 
     fn new(mut parameters: Self::Parameters) -> anyhow::Result<Self> {
         let worker_construct = openvmm_defs::profile::ProfileSpan::start();
+        let cold_memfd = parameters.cold_memory_copy.is_some();
         let restore_params = restore::RestoreParameters::take(&mut parameters)?;
         let microvm_params = microvm::MicrovmParameters::take(&mut parameters)?;
         let (device_thread, device_driver) = new_device_thread();
@@ -350,9 +351,13 @@ impl Worker for VmWorker {
                 time_abi::restored_host_profile(&input.cpu_profile);
         }
 
-        let shared_memory = parameters
-            .shared_memory
-            .map(|fd| restore_params.shared_memory_backing(fd));
+        let shared_memory = if cold_memfd {
+            Some(SharedMemoryBacking::SnapshotMemfd)
+        } else {
+            parameters
+                .shared_memory
+                .map(|fd| restore_params.shared_memory_backing(fd))
+        };
 
         // A cold boot whose CPU profile this host cannot boot names the host
         // profile where one could boot instead, or says that `auto` fell back
@@ -397,6 +402,7 @@ impl Worker for VmWorker {
                 .map_err(&hint)?;
         vm.snapshot_boundary = microvm_params.snapshot_boundary;
         vm.validate_in_place_memory()?;
+        vm.initialize_cold_memory_copy()?;
 
         LOADED_VM.store(&vm);
 
@@ -4401,6 +4407,9 @@ impl LoadedVm {
                     }
                     VmRpc::OverlayMemoryInPlace(rpc) => {
                         rpc.handle_failable_sync(|request| self.overlay_memory_in_place(request));
+                    }
+                    VmRpc::CopyColdMemory(rpc) => {
+                        rpc.handle_failable_sync(|request| self.copy_cold_memory(request));
                     }
                     VmRpc::WriteMemory(rpc) => rpc.handle_failable_sync(|(gpa, bytes)| {
                         self.inner.gm.write_at(gpa, bytes.as_slice())

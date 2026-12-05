@@ -347,6 +347,46 @@ pub(super) fn copy_exact(
     source_description: &str,
     destination_description: &str,
 ) -> anyhow::Result<()> {
+    copy_exact_with_cache(
+        source_file,
+        destination_path,
+        expected_length,
+        source_description,
+        destination_description,
+        CachePolicy::Drop,
+    )
+}
+
+pub(super) fn copy_exact_cold(
+    source_file: &std::fs::File,
+    destination_path: &Path,
+    expected_length: u64,
+    source_description: &str,
+    destination_description: &str,
+) -> anyhow::Result<()> {
+    copy_exact_with_cache(
+        source_file,
+        destination_path,
+        expected_length,
+        source_description,
+        destination_description,
+        CachePolicy::Keep,
+    )
+}
+
+enum CachePolicy {
+    Keep,
+    Drop,
+}
+
+fn copy_exact_with_cache(
+    source_file: &std::fs::File,
+    destination_path: &Path,
+    expected_length: u64,
+    source_description: &str,
+    destination_description: &str,
+    _cache: CachePolicy,
+) -> anyhow::Result<()> {
     let source_metadata = source_file
         .metadata()
         .with_context(|| format!("failed to inspect {source_description}"))?;
@@ -388,12 +428,14 @@ pub(super) fn copy_exact(
     // intercept that an interrupt's delivery caused, which cannot be emulated,
     // and one restored after they were dropped did not.
     #[cfg(target_os = "linux")]
-    if let Err(error) = nix::fcntl::posix_fadvise(
-        &destination,
-        0,
-        0,
-        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
-    ) {
+    if matches!(_cache, CachePolicy::Drop)
+        && let Err(error) = nix::fcntl::posix_fadvise(
+            &destination,
+            0,
+            0,
+            nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+        )
+    {
         tracing::warn!(
             error = &error as &dyn std::error::Error,
             "failed to drop the page cache of {destination_description}"

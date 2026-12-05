@@ -3138,6 +3138,7 @@ async fn run_control_inner(
             in_place_memory: restore
                 .in_place_memory
                 .or_else(|| microvm.take_in_place_memory()),
+            cold_memory_copy: None,
             snapshot_restore_guards: restore.guards,
             snapshot_boundary_requests,
             snapshot_ready,

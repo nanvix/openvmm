@@ -47,6 +47,7 @@ impl Worker {
             shared_memory,
             shared_memory_copy_on_write: false,
             in_place_memory: None,
+            cold_memory_copy: None,
             snapshot_restore_guards: None,
             snapshot_boundary_requests,
             snapshot_ready,

@@ -8,6 +8,7 @@ use mesh::payload::Timestamp;
 
 pub mod format;
 pub mod fs;
+pub mod memory_copy;
 pub mod memory_overlay;
 pub mod microvm;
 pub mod publish;

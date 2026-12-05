@@ -45,6 +45,12 @@ pub struct ProfileCounters {
     pub punch_operations: Option<u64>,
     /// Nanoseconds spent attempting in-place overlay hole punches.
     pub punch_duration_ns: Option<u64>,
+    /// Allocated zero shmem pages omitted by cold memfd copy-out.
+    pub copy_zero_pages: Option<u64>,
+    /// Data extents visited by cold memfd copy-out.
+    pub copy_extents: Option<u64>,
+    /// Allocated shmem bytes read during cold copy-out.
+    pub copy_read_bytes: Option<u64>,
 }
 
 /// An optional monotonic timer that is inert unless profiling is enabled.
@@ -164,6 +170,15 @@ fn format_record(
     }
     if let Some(value) = counters.punch_duration_ns {
         let _ = write!(line, " punch_duration_ns={value}");
+    }
+    if let Some(value) = counters.copy_zero_pages {
+        let _ = write!(line, " copy_zero_pages={value}");
+    }
+    if let Some(value) = counters.copy_extents {
+        let _ = write!(line, " copy_extents={value}");
+    }
+    if let Some(value) = counters.copy_read_bytes {
+        let _ = write!(line, " copy_read_bytes={value}");
     }
     line
 }

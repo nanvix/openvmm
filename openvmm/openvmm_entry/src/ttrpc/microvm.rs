@@ -921,6 +921,7 @@ pub(super) async fn create(
             shared_memory,
             shared_memory_copy_on_write: private_memory,
             in_place_memory,
+            cold_memory_copy: None,
             snapshot_restore_guards: worker_restore.guards,
             snapshot_boundary_requests,
             snapshot_ready,
