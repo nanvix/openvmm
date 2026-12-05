@@ -72,6 +72,25 @@ fn hides_the_tsc_deadline_timer() {
     assert_eq!(policy.result(1, 0, &[0; 4])[2], x2apic);
 }
 
+// Test: Make the CPUID policy from an AMD root whose highest leaf is 10h, with a VMM leaf 00h that
+//       names Intel as the vendor and 0Dh as the highest leaf.
+// Expected: the policy keeps the root's vendor, AMD's, whose hypercall instruction is the one that
+//       reaches the VMM, but takes the VMM's highest leaf.
+#[test]
+fn keeps_the_roots_vendor() {
+    let [auth, enti, camd] = [*b"Auth", *b"enti", *b"cAMD"].map(u32::from_le_bytes);
+    let [genu, inei, ntel] = [*b"Genu", *b"ineI", *b"ntel"].map(u32::from_le_bytes);
+    let supported = Supported {
+        base: CpuidLeafSet::new(vec![CpuidLeaf::new(0, [0x10, auth, camd, enti])]),
+        hv: CpuidLeafSet::new(Vec::new()),
+    };
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let vmm = [CpuidLeaf::new(0, [0xd, genu, ntel, inei])];
+
+    let policy = policy(&supported, &vmm, &topology).unwrap();
+    assert_eq!(policy.result(0, 0, &[0; 4]), [0xd, auth, camd, enti]);
+}
+
 // Test: List the leaves that a child gets from a root whose highest leaves are 1Fh and
 //       8000_0008h, with two caches, and leaf 07h's subleaves 0 and 1.
 // Expected: leaves 00h, 01h, 02h, 15h, and 16h once, leaf 04h once per cache, leaf 07h once per

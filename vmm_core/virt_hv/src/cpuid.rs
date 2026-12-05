@@ -6,9 +6,9 @@
 //! XSAVE layout, and leaf 8000_0008h's address widths. The rest is the VMM's, such as the vendor,
 //! the highest leaves, the signature, and the caches, so a child's CPUID starts from the root's,
 //! for the leaves that a child gets, with only what hv supports. The VMM's leaves and the topology
-//! leaves go over it, and each VP's table has the VP's APIC ID. hv refuses a table that sets a
-//! feature that it doesn't support for children, so the VMM's leaves can take features away, not
-//! add them.
+//! leaves go over it, but for the vendor, which stays the root's, and each VP's table has the VP's
+//! APIC ID. hv refuses a table that sets a feature that it doesn't support for children, so the
+//! VMM's leaves can take features away, not add them.
 
 #[cfg(test)]
 mod tests;
@@ -163,13 +163,13 @@ fn keys(root: &dyn Fn(u32, u32) -> [u32; 4]) -> Vec<(u32, Option<u32>)> {
 
 /// The partition's CPUID: what a child may get, then the VMM's leaves and the topology's over
 /// it, without the TSC-deadline mode, which the VMM's APIC lacks, and without x2APIC if the
-/// topology has none. It keeps only what hv supports for children.
+/// topology has none. It keeps the root's vendor and only what hv supports for children.
 pub(crate) fn policy(
     supported: &Supported,
     vmm: &[CpuidLeaf],
     topology: &ProcessorTopology,
 ) -> Result<CpuidLeafSet, Error> {
-    let mut overlay = vmm.to_vec();
+    let mut overlay: Vec<_> = vmm.iter().copied().map(keep_vendor).collect();
     virt::x86::topology::topology_cpuid(
         topology,
         &|eax, ecx| supported.base.result(eax, ecx, &[0; 4]),
@@ -193,6 +193,18 @@ pub(crate) fn policy(
         restrict(leaf.function, subleaf, &mut leaf.result, supported);
     }
     Ok(CpuidLeafSet::new(leaves))
+}
+
+/// `leaf` without a change to the vendor, leaf 00h's EBX, EDX, and ECX, which a child gets from
+/// the root: its hypercall page holds the hypercall instruction of the vendor that it sees, and
+/// only the root's vendor's reaches the VMM, VMMCALL on AMD's and Hygon's processors and VMCALL
+/// elsewhere, since the other raises #UD.
+fn keep_vendor(leaf: CpuidLeaf) -> CpuidLeaf {
+    if leaf.function != CpuidFunction::VendorAndMaxFunction.0 {
+        return leaf;
+    }
+    let [eax, ..] = leaf.mask;
+    leaf.masked([eax, 0, 0, 0])
 }
 
 /// `leaf`, which goes over the base, in the form that the base has its leaf in: hv answers a
