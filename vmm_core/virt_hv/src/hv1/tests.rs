@@ -316,13 +316,14 @@ fn scan_at(processor: &mut HvProcessor<'_>, ms: u64) -> PendingInterruption {
 // Test: With the HV#1 interface, enable VP 0's APIC, and arm synthetic timer 0 as UEFI's SynIC
 //       timer driver does: in direct mode, on vector 50h, periodic every 10 ms. Scan the VP then
 //       and every 10 ms after, with interrupts on, moving the reference time through the guest's
-//       TSC, with the backend's default floor, a 20 ms floor, and none.
-// Expected: The timer first fires once the floor has passed: after 50 ms by default, after
-//       20 ms with that floor, and after its own 10 ms without one. Its count still reads 10 ms.
+//       TSC, with the backend's default, a 50 ms floor, a 20 ms floor, and none.
+// Expected: The timer first fires once the floor has passed: after its own 10 ms by default and
+//       without a floor, and after 50 ms or 20 ms with those floors. Its count still reads 10 ms.
 #[async_test]
 async fn fires_periodic_timers_no_faster_than_the_floor(driver: DefaultDriver) {
     let floors = [
-        (None, 50),
+        (None, 10),
+        (Some(Duration::from_millis(50)), 50),
         (Some(Duration::from_millis(20)), 20),
         (Some(Duration::ZERO), 10),
     ];

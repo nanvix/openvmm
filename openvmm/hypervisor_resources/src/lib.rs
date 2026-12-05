@@ -52,7 +52,7 @@ pub struct HvHandle {
     /// permissions.
     pub hv: std::fs::File,
     /// The floor, in milliseconds, on the periods of the guest's periodic
-    /// synthetic timers, or `None` for the backend's default (50 ms). Zero
+    /// synthetic timers, or `None` for the backend's default (none). Zero
     /// keeps the guest's periods.
     pub stimer_floor_ms: Option<u32>,
 }

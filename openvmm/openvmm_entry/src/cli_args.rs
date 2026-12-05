@@ -1075,7 +1075,8 @@ flags:
     ///
     /// hv parameters (nanvix/hv's backend, `/dev/hv`):
     ///   stimer_floor_ms=<n>  - shortest period of the guest's periodic synthetic
-    ///                          timers, in milliseconds (default 50; 0 disables)
+    ///                          timers, in milliseconds (default 0, none), for a
+    ///                          host whose exits are too slow for UEFI's ticks
     ///
     /// Examples:
     ///   --hypervisor whp
