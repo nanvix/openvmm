@@ -118,8 +118,11 @@ pub(super) async fn overlay_worker_memory(
                 ),
                 written_pages: Some(stats.private_pages),
                 punched_pages: Some(stats.punched_pages),
+                skipped_zero_pages: Some(stats.skipped_zero_pages),
                 punch_operations: Some(stats.punch_operations),
                 punch_duration_ns: Some(stats.punch_duration_ns),
+                hole_probe_operations: Some(stats.hole_probe_operations),
+                hole_probe_duration_ns: Some(stats.hole_probe_duration_ns),
                 ..Default::default()
             },
         );
@@ -127,6 +130,8 @@ pub(super) async fn overlay_worker_memory(
             punch_operations = stats.punch_operations,
             punch_duration_ns = stats.punch_duration_ns,
             skipped_zero_pages = stats.skipped_zero_pages,
+            hole_probe_operations = stats.hole_probe_operations,
+            hole_probe_duration_ns = stats.hole_probe_duration_ns,
             "completed in-place RAM overlay"
         );
         let flush = openvmm_defs::profile::ProfileSpan::start();

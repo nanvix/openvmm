@@ -172,7 +172,7 @@ impl MemoryExportSource {
             file,
             ranges,
             (pagemap, mapping.addr() as u64),
-            false,
+            ZeroPolicy::Punch,
             &mut stats,
             &mut || Ok(()),
         )?;
@@ -316,7 +316,7 @@ impl InPlaceMemorySource {
             &self.file,
             ranges,
             (&self.pagemap, mapping.addr() as u64),
-            false,
+            ZeroPolicy::Holes,
             &mut stats,
             after_batch,
         )?;
@@ -379,7 +379,7 @@ fn overlay_private_pages(
     file: &File,
     ranges: &[(MemoryRange, u64)],
     (pagemap, mapping): (&File, u64),
-    skip_zero: bool,
+    zero_policy: ZeroPolicy,
     stats: &mut MemoryExportStats,
     after_batch: &mut dyn FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -411,7 +411,7 @@ fn overlay_private_pages(
                         (range.start() + relative, file_offset + relative),
                         first..index,
                         &mut overlay,
-                        skip_zero,
+                        zero_policy,
                         stats,
                     )? {
                         after_batch()?;
@@ -425,7 +425,7 @@ fn overlay_private_pages(
                     (range.start() + relative, file_offset + relative),
                     first..count,
                     &mut overlay,
-                    skip_zero,
+                    zero_policy,
                     stats,
                 )? {
                     after_batch()?;
@@ -447,7 +447,7 @@ pub struct MemoryExportStats {
     pub dirty_pages: u64,
     /// Zero private pages processed by hole punching rather than data writes.
     pub punched_pages: u64,
-    /// Zero private pages already guaranteed to be holes in a fresh cold file.
+    /// Zero pages left untouched by the selected sparse-writer policy.
     pub skipped_zero_pages: u64,
     /// Whether the filesystem cloned the independent base.
     pub reflink: bool,
@@ -455,6 +455,10 @@ pub struct MemoryExportStats {
     pub punch_operations: u64,
     /// Time spent trying hole punches, including unsupported operations.
     pub punch_duration_ns: u64,
+    /// Exact SEEK_DATA probes attempted for restored zero runs.
+    pub hole_probe_operations: u64,
+    /// Time spent probing restored zero runs, including failed probes.
+    pub hole_probe_duration_ns: u64,
 }
 
 fn is_private_page(entry: u64) -> bool {
@@ -707,7 +711,7 @@ fn write_overlay(
     (gpa, offset): (u64, u64),
     pages: std::ops::Range<usize>,
     buffer: &mut [u8],
-    skip_zero: bool,
+    zero_policy: ZeroPolicy,
     stats: &mut MemoryExportStats,
 ) -> anyhow::Result<bool> {
     let mut mutated = false;
@@ -720,7 +724,7 @@ fn write_overlay(
         guest
             .read_at(gpa, &mut buffer[..count])
             .context("failed to read private RAM pages")?;
-        mutated |= write_sparse_buffer(file, offset, &buffer[..count], skip_zero, stats)?;
+        mutated |= write_sparse_buffer(file, offset, &buffer[..count], zero_policy, stats)?;
         remaining -= count;
         offset += count as u64;
         gpa += count as u64;
@@ -728,11 +732,35 @@ fn write_overlay(
     Ok(mutated)
 }
 
+#[derive(Clone, Copy)]
+enum ZeroPolicy {
+    Punch,
+    Fresh,
+    Holes,
+}
+
+fn probe_zero_hole(
+    position: u64,
+    length: usize,
+    stats: &mut MemoryExportStats,
+    probe: impl FnOnce() -> io::Result<Option<u64>>,
+) -> bool {
+    let started = std::time::Instant::now();
+    let result = probe();
+    stats.hole_probe_operations += 1;
+    stats.hole_probe_duration_ns += started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    match result {
+        Ok(None) => true,
+        Ok(Some(data)) => data >= position + length as u64,
+        Err(_) => false,
+    }
+}
+
 fn write_sparse_buffer(
     file: &File,
     offset: u64,
     buffer: &[u8],
-    skip_zero: bool,
+    zero_policy: ZeroPolicy,
     stats: &mut MemoryExportStats,
 ) -> anyhow::Result<bool> {
     anyhow::ensure!(
@@ -752,7 +780,15 @@ fn write_sparse_buffer(
         let end_byte = end * PAGE_SIZE as usize;
         let position = offset + start_byte as u64;
         let bytes = &buffer[start_byte..end_byte];
-        if zero && skip_zero {
+        let skip = zero
+            && match zero_policy {
+                ZeroPolicy::Fresh => true,
+                ZeroPolicy::Punch => false,
+                ZeroPolicy::Holes => probe_zero_hole(position, bytes.len(), stats, || {
+                    pal::unix::fs::seek_data(file, position)
+                }),
+            };
+        if skip {
             stats.skipped_zero_pages += (end - first) as u64;
             first = end;
             continue;

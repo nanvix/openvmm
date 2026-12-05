@@ -100,10 +100,15 @@ fn in_place_overlay_preserves_bytes_holes_and_live_private_pages() {
         expected[0x200000..0x700000].fill(0x64);
         let clean = length - PAGE_SIZE;
         assert_eq!(pagemap_entry(&guest, clean) & (PRESENT | SWAPPED), 0);
-        for _ in 0..2 {
+        for attempt in 0..2 {
             let stats = source.overlay(&guest, &ranges, &mut || Ok(())).unwrap();
             assert!(stats.dirty_pages >= 5 * 256 + 2);
-            assert!(stats.punched_pages > 0);
+            if attempt == 0 {
+                assert!(stats.punched_pages > 0);
+            } else {
+                assert!(stats.skipped_zero_pages > 0);
+                assert_eq!(stats.punch_operations, 0);
+            }
             assert_eq!(file.metadata().unwrap().len(), length);
             let mut actual = vec![0; length as usize];
             file.read_exact_at(&mut actual, 0).unwrap();
@@ -125,6 +130,58 @@ fn in_place_overlay_preserves_bytes_holes_and_live_private_pages() {
         drop(extra);
         source.validate_mapping(&guest, &ranges).unwrap();
     });
+}
+
+#[test]
+fn restored_zero_runs_skip_only_exact_holes_and_preserve_unselected_data() {
+    DefaultPool::run_with(|_| async {
+        let named = tempfile::NamedTempFile::new().unwrap();
+        let file = named.as_file();
+        let length = 8 << 20;
+        file.set_len(length).unwrap();
+        file.write_all_at(&[0x91; 4096], 0x1000).unwrap();
+        file.write_all_at(&[0x72; 4096], 0x5000).unwrap();
+        file.sync_all().unwrap();
+        let ranges = [(MemoryRange::new(0..length), 0)];
+        let mut source = InPlaceMemorySource::new(named.reopen().unwrap()).unwrap();
+        let manager = map_base(file, &ranges, false).await;
+        let guest = manager.client().guest_memory().await.unwrap();
+        for offset in [0x1000, 0x3000, 0x10000] {
+            guest.fill_at(offset, 0, 4096).unwrap();
+        }
+        let stats = source.overlay(&guest, &ranges, &mut || Ok(())).unwrap();
+        assert_eq!(stats.punched_pages, 1);
+        assert_eq!(stats.skipped_zero_pages, 2);
+        assert_eq!(stats.hole_probe_operations, 3);
+        let mut bytes = vec![0; length as usize];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        let mut expected = vec![0; length as usize];
+        expected[0x5000..0x6000].fill(0x72);
+        assert_eq!(bytes, expected);
+        let stats = source.overlay(&guest, &ranges, &mut || Ok(())).unwrap();
+        assert_eq!(stats.punch_operations, 0);
+        assert_eq!(stats.skipped_zero_pages, 3);
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(bytes, expected);
+    });
+}
+
+#[test]
+fn failed_or_intersecting_hole_queries_retain_zero_writes() {
+    let mut stats = MemoryExportStats::default();
+    for result in [
+        Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+        Err(io::Error::from_raw_os_error(libc::EIO)),
+        Ok(Some(0x1000)),
+        Ok(Some(0x1fff)),
+    ] {
+        assert!(!probe_zero_hole(0x1000, 4096, &mut stats, || result));
+    }
+    assert!(probe_zero_hole(0x1000, 4096, &mut stats, || Ok(None)));
+    assert!(probe_zero_hole(0x1000, 4096, &mut stats, || Ok(Some(
+        0x2000
+    ))));
+    assert_eq!(stats.hole_probe_operations, 6);
 }
 
 #[test]
@@ -206,6 +263,12 @@ fn in_place_hole_punch_preserves_read_mapped_large_folio_neighbours() {
             .unwrap();
         guest.read_at(neighbour, &mut page).unwrap();
         assert_eq!(page, [0x7b; 4096]);
+        named
+            .as_file()
+            .write_all_at(&[0x53; 4096], 2 << 20)
+            .unwrap();
+        guest.read_at(2 << 20, &mut page).unwrap();
+        assert_eq!(page, [0x53; 4096]);
         let mut source = InPlaceMemorySource::new(named.reopen().unwrap()).unwrap();
         guest.fill_at(2 << 20, 0, 4096).unwrap();
         let stats = source.overlay(&guest, &ranges, &mut || Ok(())).unwrap();

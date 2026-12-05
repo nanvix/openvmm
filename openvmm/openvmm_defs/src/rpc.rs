@@ -120,12 +120,16 @@ pub struct MemoryOverlayStats {
     pub private_pages: u64,
     /// Zero pages successfully punched.
     pub punched_pages: u64,
-    /// Reserved for exact restored-hole skips; never cold shmem zero pages.
+    /// Selected private zero pages already proven holes, never cold shmem zeros.
     pub skipped_zero_pages: u64,
     /// Successful punch operations.
     pub punch_operations: u64,
     /// Time spent trying punches.
     pub punch_duration_ns: u64,
+    /// SEEK_DATA checks of selected restored zero runs.
+    pub hole_probe_operations: u64,
+    /// Time spent checking those runs.
+    pub hole_probe_duration_ns: u64,
 }
 
 /// I/O performed by a successful worker-local memory export.

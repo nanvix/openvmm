@@ -160,7 +160,13 @@ fn copy_contents(
             source
                 .read_exact_at(&mut buffer[..count], offset)
                 .context("failed to read cold shmem data")?;
-            if write_sparse_buffer(destination, offset, &buffer[..count], true, &mut work)? {
+            if write_sparse_buffer(
+                destination,
+                offset,
+                &buffer[..count],
+                ZeroPolicy::Fresh,
+                &mut work,
+            )? {
                 after_batch()?;
             }
             stats.read_bytes += count as u64;

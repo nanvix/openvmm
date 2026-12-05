@@ -45,6 +45,10 @@ pub struct ProfileCounters {
     pub punch_operations: Option<u64>,
     /// Nanoseconds spent attempting in-place overlay hole punches.
     pub punch_duration_ns: Option<u64>,
+    /// Exact restored zero-run hole checks.
+    pub hole_probe_operations: Option<u64>,
+    /// Nanoseconds spent on restored zero-run hole checks.
+    pub hole_probe_duration_ns: Option<u64>,
     /// Allocated zero shmem pages omitted by cold memfd copy-out.
     pub copy_zero_pages: Option<u64>,
     /// Data extents visited by cold memfd copy-out.
@@ -170,6 +174,12 @@ fn format_record(
     }
     if let Some(value) = counters.punch_duration_ns {
         let _ = write!(line, " punch_duration_ns={value}");
+    }
+    if let Some(value) = counters.hole_probe_operations {
+        let _ = write!(line, " hole_probe_operations={value}");
+    }
+    if let Some(value) = counters.hole_probe_duration_ns {
+        let _ = write!(line, " hole_probe_duration_ns={value}");
     }
     if let Some(value) = counters.copy_zero_pages {
         let _ = write!(line, " copy_zero_pages={value}");

@@ -276,8 +276,11 @@ clone templates retain their ordinary hard-link behavior. The locks exclude
 cooperating holders, not arbitrary open descriptors.
 
 Direct guest writes remain private. Recapture scans worker-local pagemap and
-overlays only private 4-KiB pages into that same spent inode, punching private
-zero pages when supported. It fsyncs the writer, independently observes
+overlays only private 4-KiB pages into that same spent inode. For each selected
+zero run, an exact SEEK_DATA check skips work only if the range is already a
+logical hole; otherwise it punches the run (or writes zeros when unsupported).
+Failed/unsupported hole queries retain the original punch/write behavior.
+It fsyncs the writer, independently observes
 writeback errors, then exact-links the inode without a base copy or exporter
 fallback. Publication consumes a non-cloneable receipt for that overlay attempt.
 A real unnamed-file/link probe through the

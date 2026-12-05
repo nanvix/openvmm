@@ -435,6 +435,8 @@ impl LoadedVm {
                 skipped_zero_pages: stats.skipped_zero_pages,
                 punch_operations: stats.punch_operations,
                 punch_duration_ns: stats.punch_duration_ns,
+                hole_probe_operations: stats.hole_probe_operations,
+                hole_probe_duration_ns: stats.hole_probe_duration_ns,
             })
         }
         #[cfg(not(target_os = "linux"))]
