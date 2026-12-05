@@ -1,12 +1,14 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
+use crate::Hv;
 use crate::HvPartition;
 use crate::HvProcessorBinder;
 use crate::hv1::PartitionHv1;
 use crate::msr::MsrFault;
 use crate::tests::Pic;
 use crate::tests::ROOT_TSC;
+use crate::tests::amd_host;
 use crate::tests::build_from;
 use crate::tests::build_with;
 use crate::tests::fake_hv;
@@ -266,6 +268,44 @@ async fn answers_the_interfaces_msrs(driver: DefaultDriver) {
             Err(MsrFault::Gp(MsrError::Unknown))
         ));
     }
+}
+
+// Test: On an AMD root, build a partition with the HV#1 interface, then set the guest OS ID and
+//       enable the hypercall page at page 10h through their MSRs.
+// Expected: The VP's CPUID has the root's vendor, AMD's, and the hypercall page starts with
+//       VMMCALL and RET: VMCALL raises #UD on AMD's processors, where hv runs its guests with SVM.
+#[async_test]
+async fn writes_vmmcall_in_an_amd_childs_hypercall_page(driver: DefaultDriver) {
+    let fake = fake_hv();
+    let hv = Hv {
+        cpuid: amd_host,
+        ..test_hv(&fake)
+    };
+    let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+    let vmtime = keeper.builder().build(&driver).await.unwrap();
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let hv_config = HvConfig {
+        allow_device_assignment: false,
+        vtl2: None,
+    };
+    let (partition, mut binders) =
+        build_from(hv, &vmtime, &topology, &[], Some(hv_config)).unwrap();
+    let [id] = fake.partitions()[..] else {
+        panic!("one partition expected");
+    };
+    let [_, ebx, ecx, edx] = leaf(&fake, id, 0).unwrap();
+    let amd = [*b"Auth", *b"enti", *b"cAMD"].map(u32::from_le_bytes);
+    assert_eq!([ebx, edx, ecx], amd);
+
+    let mut processor = binders[0].bind().unwrap();
+    let dev = Pic::default();
+    processor
+        .write_msr(&dev, GUEST_OS_ID, 0x8100_0000_0000_0001)
+        .unwrap();
+    processor.write_msr(&dev, HYPERCALL, 0x10_001).unwrap();
+    let mut code = [0; 4];
+    partition.inner.gm.read_at(0x10_000, &mut code).unwrap();
+    assert_eq!(code, [0x0f, 0x01, 0xd9, 0xc3]);
 }
 
 // Test: With the HV#1 interface, enable the reference TSC page at page 30h through its MSR, and

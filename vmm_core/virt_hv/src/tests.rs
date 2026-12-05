@@ -65,6 +65,22 @@ fn host(leaf: u32, subleaf: u32) -> [u32; 4] {
     }
 }
 
+/// The root's CPUID in the tests on AMD's processors: [`host`]'s, but with AMD's vendor and a Zen 3
+/// signature, without VMX, which AMD's processors don't have, and without leaves 04h and 0Ah,
+/// which they reserve.
+pub(crate) fn amd_host(leaf: u32, subleaf: u32) -> [u32; 4] {
+    let [auth, enti, camd] = [*b"Auth", *b"enti", *b"cAMD"].map(u32::from_le_bytes);
+    match (leaf, subleaf) {
+        (0, _) => [0xd, auth, camd, enti],
+        (1, _) => {
+            let [_, ebx, ecx, edx] = host(leaf, subleaf);
+            [0x00a2_0f10, ebx, ecx & !VMX, edx]
+        }
+        (4 | 0xa, _) => [0; 4],
+        _ => host(leaf, subleaf),
+    }
+}
+
 /// A fake hv that reports, as hv does, only what it supports for children: x2APIC, XSAVE, and
 /// AVX, leaf 0Dh's XSAVE layout for x87, SSE, and AVX, and 39-bit physical addresses. The rest,
 /// such as the vendor and the highest leaves, is zeros, for the VMM to set.

@@ -1,10 +1,11 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-//! The HV#1 interface's hypercalls, which the guest makes with the hypercall page's VMCALL, and
-//! which hv forwards to the VMM as hypercall exits, with the VP's registers in the register page.
-//! The VMM answers `HvPostMessage` and `HvSignalEvent` through the SynIC's ports, which VMBus
-//! needs, and fails the other calls with `HV_STATUS_INVALID_HYPERCALL_CODE`.
+//! The HV#1 interface's hypercalls, which the guest makes with the hypercall page's VMCALL, or its
+//! VMMCALL on AMD's and Hygon's processors, and which hv forwards to the VMM as hypercall exits,
+//! with the VP's registers in the register page. The VMM answers `HvPostMessage` and
+//! `HvSignalEvent` through the SynIC's ports, which VMBus needs, and fails the other calls with
+//! `HV_STATUS_INVALID_HYPERCALL_CODE`.
 
 #[cfg(test)]
 mod tests;
