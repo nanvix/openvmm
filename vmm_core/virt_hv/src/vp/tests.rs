@@ -550,14 +550,16 @@ async fn emulates_mmio(driver: DefaultDriver) {
 async fn emulates_mmio_without_a_gva(driver: DefaultDriver) {
     let (fake, id, partition, mut binder) = one_vp(&driver).await;
     let gm = &partition.inner.gm;
-    // The PML4 at 10000h, the page-directory-pointer table at 11000h, and the page directory at
-    // 12000h, whose 2 MiB pages are present and writable.
+    // The page tables: the PML4, the page-directory-pointer table, and the page directory, whose
+    // two 2 MiB pages map the first 2 MiB to themselves and the next 2 MiB to MMIO's 2 MiB.
+    let (pml4, pdpt, pd) = (0x1_0000, 0x1_1000, 0x1_2000);
+    let (present_writable, large) = (0x3, 0x80);
     let mmio_page = 0xfec0_0000;
     let entries: [(u64, u64); 4] = [
-        (0x1_0000, 0x1_1003),
-        (0x1_1000, 0x1_2003),
-        (0x1_2000, 0x83),
-        (0x1_2008, mmio_page | 0x83),
+        (pml4, pdpt | present_writable),
+        (pdpt, pd | present_writable),
+        (pd, large | present_writable),
+        (pd + 8, mmio_page | large | present_writable),
     ];
     for (gpa, entry) in entries {
         gm.write_at(gpa, &entry.to_le_bytes()).unwrap();
@@ -567,7 +569,7 @@ async fn emulates_mmio_without_a_gva(driver: DefaultDriver) {
     let read = memory_without_gva(AccessType::READ, 0x1000, MMIO);
     fake.on_run(id, 0, move |run| {
         flat(run.registers, true);
-        run.registers.cr3 = 0x1_0000;
+        run.registers.cr3 = pml4;
         run.registers.rip = 0x1000;
         run.registers.gp[Gp::RBX as usize] = address;
         *run.message = read;
