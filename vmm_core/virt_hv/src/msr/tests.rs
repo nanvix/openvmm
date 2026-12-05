@@ -121,9 +121,10 @@ async fn answers_the_msrs_that_linux_reads(driver: DefaultDriver) {
     ));
 }
 
-// Test: On an AMD root, read the AMD MSRs that guests read on AMD's processors (the legacy
-//       performance counters, SYSCFG, HWCR, IGNNE, NB_CFG, the OS-visible workarounds, and LS_CFG,
-//       DE_CFG, and EX_CFG), write them, and read them again; then read HWCR on an Intel root.
+// Test: On an AMD root, read every AMD MSR that guests read on AMD's processors (the legacy
+//       performance counters, SYSCFG, HWCR, IGNNE, NB_CFG, the OS-visible workarounds, and the unit
+//       configurations LS_CFG through EX_CFG), write all ones to each that takes writes, and read
+//       them all again; write SYSCFG and the workarounds; then read HWCR on an Intel root.
 // Expected: On AMD, HWCR reads its TscFreqSel and the others zero, before and after the writes,
 //       which go nowhere; but SYSCFG's and the workarounds' writes raise #GP. On Intel, HWCR is
 //       unknown, and its read raises #GP.
@@ -135,37 +136,27 @@ async fn answers_amds_msrs_on_amd(driver: DefaultDriver) {
     let dev = Pic::default();
 
     let hwcr = 0xc001_0015;
-    let reads = [
-        (0xc001_0000, 0),
-        (0xc001_0007, 0),
-        (0xc001_0010, 0),
-        (hwcr, 1 << 24),
-        (0xc001_0115, 0),
-        (0xc001_001f, 0),
-        (0xc001_0140, 0),
-        (0xc001_0141, 0),
-        (0xc001_1020, 0),
-        (0xc001_1029, 0),
-        (0xc001_102c, 0),
-    ];
-    for (msr, value) in reads {
+    let (syscfg, workarounds) = (0xc001_0010, 0xc001_0140..=0xc001_0141);
+    // The performance counters, IGNNE, NB_CFG, and LS_CFG through EX_CFG, which read as zero.
+    let writable = || {
+        (0xc001_0000..=0xc001_0007)
+            .chain([0xc001_0115, 0xc001_001f])
+            .chain(0xc001_1020..=0xc001_102c)
+    };
+    let reads = || {
+        let zeros = writable().chain([syscfg]).chain(workarounds.clone());
+        zeros.map(|msr| (msr, 0)).chain([(hwcr, 1 << 24)])
+    };
+    for (msr, value) in reads() {
         assert!(matches!(processor.read_msr(&dev, msr), Ok(v) if v == value));
     }
-    let writable = [
-        0xc001_0000,
-        0xc001_0007,
-        hwcr,
-        0xc001_0115,
-        0xc001_001f,
-        0xc001_1029,
-    ];
-    for msr in writable {
+    for msr in writable().chain([hwcr]) {
         assert!(processor.write_msr(&dev, msr, !0).is_ok());
     }
-    for (msr, value) in reads {
+    for (msr, value) in reads() {
         assert!(matches!(processor.read_msr(&dev, msr), Ok(v) if v == value));
     }
-    for msr in [0xc001_0010, 0xc001_0140] {
+    for msr in workarounds.clone().chain([syscfg]) {
         assert!(matches!(
             processor.write_msr(&dev, msr, 0),
             Err(MsrFault::Gp(MsrError::Unknown))
