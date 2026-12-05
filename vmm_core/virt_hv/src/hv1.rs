@@ -17,8 +17,9 @@
 //! guest reads it from the page without an exit, and the reference counter, which reads through
 //! an exit, and the synthetic timers agree with the page.
 //!
-//! A periodic synthetic timer expires no faster than the backend's floor (50 ms unless the VMM
-//! sets another), a limitation of hv's v0 that `Hv::set_periodic_timer_floor` explains.
+//! By default, a periodic synthetic timer expires at the period that the guest programs. A VMM
+//! sets a floor, a shortest period, only for a host whose exits are slow
+//! (`Hv::set_periodic_timer_floor`).
 //!
 //! The VMM posts a message to a VP's queue, and the VP's thread moves it to the message page when
 //! the slot is free, before a dispatch; it signals an event from any thread. Either way, the SINT's

@@ -100,9 +100,10 @@ pub struct Hv {
     periodic_timer_floor: Duration,
 }
 
-/// The floor on the periods of a child's periodic synthetic timers, unless
-/// [`Hv::set_periodic_timer_floor`] sets another.
-pub const DEFAULT_PERIODIC_TIMER_FLOOR: Duration = Duration::from_millis(50);
+/// The shortest period of a child's periodic synthetic timers by default: zero, which is no floor,
+/// so every timer keeps the period that the guest programs. [`Hv::set_periodic_timer_floor`] sets
+/// the floor: a non-zero one applies to the partitions created after it, and zero clears it.
+pub const DEFAULT_PERIODIC_TIMER_FLOOR: Duration = Duration::ZERO;
 
 impl Hv {
     /// Opens `/dev/hv`, which exists while hv runs with hvdrv loaded, and which only root may
@@ -133,12 +134,12 @@ impl Hv {
     /// The floor counts in the reference time's 100 ns units, rounded up, and stops just short of
     /// 2^63 of them (about 29,000 years), past which a timer's due time would wrap.
     ///
-    /// The floor is a limitation of hv's v0, until the exits that hv forwards to the VMM get
-    /// cheaper. UEFI's SynIC timer driver acknowledges each 10 ms tick before it handles it, and
-    /// turns interrupts back on, so a tick whose exits outlast the period nests the next one,
-    /// until the firmware's stack overflows. The driver passes on the time that it measured
-    /// between ticks, so the firmware's time stays right with a longer period, and only its timer
-    /// events get coarser. Linux's synthetic timer is one-shot, which the floor leaves alone.
+    /// A floor is for a host whose forwarded exits are too slow for a UEFI child's ticks. UEFI's
+    /// SynIC timer driver acknowledges each 10 ms tick before it handles it, and turns interrupts
+    /// back on, so a tick whose exits outlast the period nests the next one, until the firmware's
+    /// stack overflows. The driver passes on the time that it measured between ticks, so the
+    /// firmware's time stays right with a longer period, and only its timer events get coarser.
+    /// Linux's synthetic timer is one-shot, which the floor leaves alone.
     pub fn set_periodic_timer_floor(&mut self, floor: Duration) {
         self.periodic_timer_floor = floor;
     }

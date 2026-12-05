@@ -1074,8 +1074,12 @@ flags:
     ///   no_enlightenments    - disable in-hypervisor enlightenments
     ///
     /// hv parameters (nanvix/hv's backend, `/dev/hv`):
-    ///   stimer_floor_ms=<n>  - shortest period of the guest's periodic synthetic
-    ///                          timers, in milliseconds (default 50; 0 disables)
+    ///   stimer_floor_ms=<n>  - shortest period, in milliseconds, of the guest's
+    ///                          periodic synthetic timers (default 0: no floor).
+    ///                          With n > 0, a timer that the guest programs with a
+    ///                          shorter period expires every n ms instead; with 0,
+    ///                          every timer keeps the guest's period. Use it on a
+    ///                          host whose exits are too slow for UEFI's ticks.
     ///
     /// Examples:
     ///   --hypervisor whp
