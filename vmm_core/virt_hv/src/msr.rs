@@ -92,8 +92,8 @@ const MISC_ENABLE: MiscEnable = MiscEnable::new()
 /// invariant rate.
 const HWCR_TSC_FREQ_SEL: u64 = 1 << 24;
 
-/// IC_CFG, the first of AMD's implementation-specific unit configurations after LS_CFG, which the
-/// VMM leaves unknown.
+/// IC_CFG, LS_CFG's successor: the first of AMD's implementation-specific unit configurations that
+/// the VMM answers, since it leaves LS_CFG unknown.
 const AMD_MSR_IC_CFG: u32 = X86X_AMD_MSR_LS_CFG + 1;
 
 /// MSRs that Linux probes on Intel CPUs, by model, without the CPUID policy offering their
