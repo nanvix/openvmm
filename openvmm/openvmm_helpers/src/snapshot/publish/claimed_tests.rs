@@ -5,6 +5,7 @@ use super::*;
 use crate::snapshot::restore::OpenedSnapshot;
 use crate::snapshot::restore::SnapshotMemoryRestoreMode;
 use crate::snapshot::restore::claimed_tests::write_instance;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use test_with_tracing::test;
@@ -522,6 +523,74 @@ fn failed_exact_link_never_falls_back_to_copy() {
     );
     assert!(!staging.path().join(MEMORY_FILE_NAME).exists());
     assert!(staging.rollback(result.unwrap_err()).is_rollback_safe());
+}
+
+fn unlinkable_cold_memory(parent: &Path, contents: &[u8]) -> std::fs::File {
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::Mode;
+
+    let parent = std::fs::File::open(parent).unwrap();
+    let file = std::fs::File::from(
+        nix::fcntl::openat(
+            &parent,
+            ".",
+            OFlag::O_RDWR | OFlag::O_TMPFILE | OFlag::O_EXCL | OFlag::O_CLOEXEC,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+        )
+        .unwrap(),
+    );
+    file.write_all_at(contents, 0).unwrap();
+    file.sync_all().unwrap();
+    file
+}
+
+#[test]
+fn cold_owned_memory_falls_back_to_copy_when_linking_is_unsupported() {
+    let directory = tempfile::tempdir().unwrap();
+    let contents = [0x5a; 4096];
+    let memory = unlinkable_cold_memory(directory.path(), &contents);
+    let mut staging =
+        StagingDirectory::create(directory.path(), &directory.path().join("B")).unwrap();
+    publish_owned_memory_file(
+        &mut staging,
+        &memory,
+        contents.len() as u64,
+        MemoryPublication::SyncedColdFile,
+    )
+    .unwrap();
+    let published = staging.path().join(MEMORY_FILE_NAME);
+    assert_eq!(std::fs::read(&published).unwrap(), contents);
+    assert_ne!(
+        memory.metadata().unwrap().ino(),
+        std::fs::metadata(published).unwrap().ino()
+    );
+}
+
+#[test]
+fn copied_cold_snapshot_falls_back_to_copy_with_its_receipt() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, manifest) = write_instance(directory.path(), false);
+    let contents = vec![0xa5; manifest.memory_size_bytes as usize];
+    let memory = unlinkable_cold_memory(directory.path(), &contents);
+    let observer = std::fs::File::open(format!("/proc/self/fd/{}", memory.as_raw_fd())).unwrap();
+    let receipt = MemoryCopyReceipt::observe(Default::default(), &observer).unwrap();
+    let destination = directory.path().join("B");
+    write_snapshot_from_copied_owned_memory_and_scratch_files(
+        &destination,
+        &manifest,
+        b"state",
+        &memory,
+        None,
+        Default::default(),
+        Some(receipt),
+    )
+    .unwrap();
+    let published = destination.join(MEMORY_FILE_NAME);
+    assert_eq!(std::fs::read(&published).unwrap(), contents);
+    assert_ne!(
+        memory.metadata().unwrap().ino(),
+        std::fs::metadata(published).unwrap().ino()
+    );
 }
 
 #[test]
