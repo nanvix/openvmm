@@ -331,29 +331,6 @@ pub fn write_snapshot_from_overlaid_claimed_memory_and_scratch_files(
     )
 }
 
-/// Publishes a private automatic backing after overlay and independent observation.
-pub fn write_snapshot_from_overlaid_owned_memory_and_scratch_files(
-    dir: &Path,
-    manifest: &SnapshotManifest,
-    saved_state_bytes: &[u8],
-    memory: &std::fs::File,
-    scratch_file: Option<&std::fs::File>,
-    options: SnapshotPublicationOptions<'_>,
-    receipt: MemoryOverlayReceipt,
-) -> Result<(), SnapshotWriteError> {
-    receipt
-        .validate(memory)
-        .map_err(SnapshotWriteError::Overlay)?;
-    write_snapshot_from_synced_memory_and_scratch_files(
-        dir,
-        manifest,
-        saved_state_bytes,
-        memory,
-        scratch_file,
-        options,
-    )
-}
-
 /// Publishes cold copied RAM only after writer and independent-observer sync.
 pub fn write_snapshot_from_copied_owned_memory_and_scratch_files(
     dir: &Path,

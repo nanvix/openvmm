@@ -63,8 +63,6 @@ pub struct SavedState {
 pub struct InPlaceMemoryBacking {
     /// Exact writable RAM file; never the independent writeback observer.
     pub file: std::fs::File,
-    /// Only a new sparse automatic cold file, with no other writer.
-    pub fresh_sparse: bool,
     /// Complete original GPA ranges and packed file offsets.
     pub ranges: Vec<(memory_range::MemoryRange, u64)>,
 }

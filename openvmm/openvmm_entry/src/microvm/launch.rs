@@ -29,9 +29,9 @@ use std::time::Duration;
 
 /// The only authoritative source of RAM for a guest-requested capture.
 pub(crate) enum CaptureMemory {
-    ColdPrivateFile {
+    ColdMemfd {
         handle: std::fs::File,
-        automatic_file: Option<tempfile::NamedTempFile>,
+        automatic_file: tempfile::NamedTempFile,
     },
     ColdSharedFile {
         handle: std::fs::File,
@@ -44,7 +44,7 @@ pub(crate) enum CaptureMemory {
 impl CaptureMemory {
     pub(crate) fn source_directory(&self) -> Option<&Path> {
         match self {
-            Self::ColdSharedFile { .. } | Self::ColdPrivateFile { .. } => None,
+            Self::ColdSharedFile { .. } | Self::ColdMemfd { .. } => None,
             Self::RestoredWorkerMapping(plan) | Self::RestoredClaimedPrivate(plan) => {
                 Some(&plan.source_directory)
             }
@@ -54,10 +54,6 @@ impl CaptureMemory {
     pub(crate) fn validate(&self, memory_path: Option<&Path>, memory: u64) -> anyhow::Result<()> {
         match self {
             Self::ColdSharedFile {
-                handle,
-                automatic_file,
-            }
-            | Self::ColdPrivateFile {
                 handle,
                 automatic_file,
             } => {
@@ -77,6 +73,15 @@ impl CaptureMemory {
                         "automatic snapshot memory backing path changed unexpectedly"
                     );
                 }
+            }
+            Self::ColdMemfd {
+                handle,
+                automatic_file,
+            } => {
+                openvmm_helpers::snapshot::memory_copy::validate_destination_identity(
+                    handle,
+                    automatic_file.as_file(),
+                )?;
             }
             Self::RestoredWorkerMapping(_) | Self::RestoredClaimedPrivate(_) => {}
         }
@@ -100,7 +105,8 @@ pub(crate) struct MicrovmLaunch {
     capture_memory: Option<CaptureMemory>,
     restore: MicrovmRestore,
     claimed_snapshot: Option<openvmm_helpers::snapshot::restore::ClaimedSnapshot>,
-    in_place_memory: Option<openvmm_defs::worker::InPlaceMemoryBacking>,
+    cold_memory_copy: Option<openvmm_defs::worker::ColdMemoryCopyBacking>,
+    copy_pause_requested: bool,
 }
 
 impl MicrovmLaunch {
@@ -112,6 +118,15 @@ impl MicrovmLaunch {
         mut resources: MicrovmResources,
         mut restore: MicrovmRestore,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            opt.microvm.x_snapshot_memory_overlay_pause.is_none()
+                || (opt.restore_snapshot.is_some()
+                    && opt.microvm.snapshot_memory_restore_mode
+                        == Some(
+                            crate::cli_args::microvm::SnapshotMemoryRestoreModeCli::DirectClaimed
+                        )),
+            "--x-snapshot-memory-overlay-pause requires a direct-claimed restore"
+        );
         if let Some(contract) = &restore.machine_contract {
             resources.console_attachment = super::restore::restore_console_contract_attachment(
                 &contract.attachments,
@@ -254,7 +269,8 @@ impl MicrovmLaunch {
             capture_memory,
             restore,
             claimed_snapshot: None,
-            in_place_memory: None,
+            cold_memory_copy: None,
+            copy_pause_requested: opt.microvm.x_snapshot_memory_copy_pause.is_some(),
         })
     }
 
@@ -271,7 +287,7 @@ impl MicrovmLaunch {
         &mut self,
         source_hypervisor: &str,
     ) -> anyhow::Result<Option<SharedMemoryFd>> {
-        let private = self.active
+        let cold_memfd = self.active
             && cfg!(target_os = "linux")
             && source_hypervisor == "kvm"
             && matches!(
@@ -281,39 +297,35 @@ impl MicrovmLaunch {
                     ..
                 })
             );
-        if private {
+        anyhow::ensure!(
+            !self.copy_pause_requested || cold_memfd,
+            "--x-snapshot-memory-copy-pause requires automatic Linux/KVM cold memfd RAM"
+        );
+        if cold_memfd {
             let Some(CaptureMemory::ColdSharedFile {
                 handle,
                 automatic_file,
             }) = self.capture_memory.take()
             else {
-                unreachable!("private selection requires automatic cold RAM");
+                unreachable!("memfd selection requires automatic cold output");
             };
             let file = automatic_file
                 .as_ref()
                 .context("missing automatic RAM owner")?
                 .reopen()
                 .context("failed to reopen automatic RAM for the worker")?;
-            #[cfg(target_os = "linux")]
-            openvmm_helpers::snapshot::memory_overlay::preflight_private_memory(
-                &file,
-                crate::system_page_size(),
-            )?;
+            openvmm_helpers::snapshot::memory_copy::validate_destination_identity(&handle, &file)?;
             file.try_lock()
                 .context("automatic RAM is locked by another holder")?;
-            let mapping = file.try_clone()?;
-            self.in_place_memory = Some(Self::private_memory_backing(
+            self.cold_memory_copy = Some(openvmm_defs::worker::ColdMemoryCopyBacking {
+                ranges: Self::memory_ranges(handle.metadata()?.len())?,
                 file,
-                handle.metadata()?.len(),
-                true,
-            )?);
-            self.capture_memory = Some(CaptureMemory::ColdPrivateFile {
-                handle,
-                automatic_file,
             });
-            return Ok(Some(
-                openvmm_helpers::shared_memory::file_to_copy_on_write_memory_fd(mapping)?,
-            ));
+            self.capture_memory = Some(CaptureMemory::ColdMemfd {
+                handle,
+                automatic_file: automatic_file.context("missing automatic RAM output")?,
+            });
+            return Ok(None);
         }
         let Some(CaptureMemory::ColdSharedFile { handle: file, .. }) = &self.capture_memory else {
             return Ok(None);
@@ -328,12 +340,16 @@ impl MicrovmLaunch {
     pub(crate) fn private_memory_backing(
         file: std::fs::File,
         memory: u64,
-        fresh_sparse: bool,
     ) -> anyhow::Result<openvmm_defs::worker::InPlaceMemoryBacking> {
         Ok(openvmm_defs::worker::InPlaceMemoryBacking {
             file,
-            fresh_sparse,
-            ranges: openvmm_helpers::snapshot::microvm::canonical_microvm_memory_ranges(memory)?
+            ranges: Self::memory_ranges(memory)?,
+        })
+    }
+
+    fn memory_ranges(memory: u64) -> anyhow::Result<Vec<(memory_range::MemoryRange, u64)>> {
+        Ok(
+            openvmm_helpers::snapshot::microvm::canonical_microvm_memory_ranges(memory)?
                 .into_iter()
                 .map(|range| {
                     (
@@ -344,20 +360,13 @@ impl MicrovmLaunch {
                     )
                 })
                 .collect(),
-        })
-    }
-
-    pub(crate) fn private_cold_memory(&self) -> bool {
-        matches!(
-            self.capture_memory,
-            Some(CaptureMemory::ColdPrivateFile { .. })
         )
     }
 
-    pub(crate) fn take_in_place_memory(
+    pub(crate) fn take_cold_memory_copy(
         &mut self,
-    ) -> Option<openvmm_defs::worker::InPlaceMemoryBacking> {
-        self.in_place_memory.take()
+    ) -> Option<openvmm_defs::worker::ColdMemoryCopyBacking> {
+        self.cold_memory_copy.take()
     }
 
     /// Returns the time allowed for post-restore guest repair, if required.
@@ -479,16 +488,10 @@ impl MicrovmLaunch {
         opt.memory_backing_file()
             .cloned()
             .or_else(|| match &self.capture_memory {
-                Some(
-                    CaptureMemory::ColdSharedFile {
-                        automatic_file: Some(file),
-                        ..
-                    }
-                    | CaptureMemory::ColdPrivateFile {
-                        automatic_file: Some(file),
-                        ..
-                    },
-                ) => Some(file.path().to_owned()),
+                Some(CaptureMemory::ColdSharedFile {
+                    automatic_file: Some(file),
+                    ..
+                }) => Some(file.path().to_owned()),
                 _ => None,
             })
     }
@@ -516,6 +519,7 @@ impl MicrovmLaunch {
                 .x_snapshot_publish_pause_after_rename
                 .clone(),
             snapshot_memory_overlay_pause: opt.microvm.x_snapshot_memory_overlay_pause.clone(),
+            snapshot_memory_copy_pause: opt.microvm.x_snapshot_memory_copy_pause.clone(),
             snapshot_memory_export: opt.microvm.x_snapshot_memory_export.unwrap_or_default(),
             snapshot_tier: self.snapshot_tier,
             snapshot_generation_id: self.snapshot_generation_id,

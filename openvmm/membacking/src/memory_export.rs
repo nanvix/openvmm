@@ -204,14 +204,12 @@ pub struct InPlaceMemorySource {
     file: File,
     generation: FileGeneration,
     pagemap: File,
-    fresh_sparse: bool,
     owned: bool,
 }
 
 impl InPlaceMemorySource {
     /// Retains the writer and its pre-load generation, never a controller pagemap.
-    /// `fresh_sparse` requires a newly created, zeroed cold file with no other writer.
-    pub fn new(file: File, fresh_sparse: bool) -> anyhow::Result<Self> {
+    pub fn new(file: File) -> anyhow::Result<Self> {
         let generation = FileGeneration::read(&file)?;
         anyhow::ensure!(
             file.metadata()?.nlink() == 1,
@@ -240,7 +238,6 @@ impl InPlaceMemorySource {
             file,
             generation,
             pagemap,
-            fresh_sparse,
             owned: false,
         })
     }
@@ -309,9 +306,6 @@ impl InPlaceMemorySource {
         after_batch: &mut dyn FnMut() -> anyhow::Result<()>,
     ) -> anyhow::Result<MemoryExportStats> {
         self.validate_mapping(guest, ranges)?;
-        // Only pristine cold provenance proves that unallocated zero runs
-        // already contain the desired bytes; owned retries must clear them.
-        let skip_zero = self.fresh_sparse && !self.owned && self.file.metadata()?.blocks() == 0;
         let (mapping, _) = guest
             .full_mapping()
             .context("missing original RAM mapping")?;
@@ -322,7 +316,7 @@ impl InPlaceMemorySource {
             &self.file,
             ranges,
             (&self.pagemap, mapping.addr() as u64),
-            skip_zero,
+            false,
             &mut stats,
             after_batch,
         )?;

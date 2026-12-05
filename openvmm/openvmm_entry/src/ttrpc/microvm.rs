@@ -888,11 +888,12 @@ pub(super) async fn create(
     let mut launch = MicrovmLaunch::new(&opt, &config, resources, microvm_restore)?;
     let (snapshot_boundary_requests, snapshot_ready, snapshot_requests) =
         launch.snapshot_channels();
+    let capture_shared_memory = launch.capture_shared_memory(&source_hypervisor)?;
     let (shared_memory, saved_state) = if opt.restore_snapshot.is_some() {
         let (shared_memory, saved_state) =
             restore.prepare(&opt, &mut launch, &source_hypervisor)?;
         (Some(shared_memory), Some(saved_state))
-    } else if let Some(shared_memory) = launch.capture_shared_memory(&source_hypervisor)? {
+    } else if let Some(shared_memory) = capture_shared_memory {
         (Some(shared_memory), None)
     } else {
         let shared_memory = opt
@@ -906,10 +907,9 @@ pub(super) async fn create(
     let guest_power_actions = super::guest_power_actions_from_proto(guest_power_actions)?;
     let restore_gate_timeout = launch.restore_gate_timeout(&opt);
     let memory_backing_file = launch.memory_backing_file(&opt);
-    let private_memory = worker_restore.shared_memory_copy_on_write || launch.private_cold_memory();
-    let in_place_memory = worker_restore
-        .in_place_memory
-        .or_else(|| launch.take_in_place_memory());
+    let private_memory = worker_restore.shared_memory_copy_on_write;
+    let in_place_memory = worker_restore.in_place_memory;
+    let cold_memory_copy = launch.take_cold_memory_copy();
     let microvm = launch.into_controller(&opt, source_hypervisor, snapshot_requests);
     let (worker_rpc, rpc) = mesh::channel();
     let (notify_send, notify) = mesh::channel();
@@ -921,7 +921,7 @@ pub(super) async fn create(
             shared_memory,
             shared_memory_copy_on_write: private_memory,
             in_place_memory,
-            cold_memory_copy: None,
+            cold_memory_copy,
             snapshot_restore_guards: worker_restore.guards,
             snapshot_boundary_requests,
             snapshot_ready,
@@ -1534,14 +1534,10 @@ mod tests {
                     crate::microvm::MicrovmRestore::default(),
                 )
                 .unwrap();
-                launch.capture_shared_memory(backend).unwrap().unwrap();
-                let private = cfg!(target_os = "linux") && backend == "kvm" && !explicit;
-                assert_eq!(launch.private_cold_memory(), private);
-                let backing = launch.take_in_place_memory();
-                assert_eq!(backing.is_some(), private);
-                if let Some(backing) = backing {
-                    assert!(backing.fresh_sparse);
-                }
+                let shared = launch.capture_shared_memory(backend).unwrap();
+                let memfd = cfg!(target_os = "linux") && backend == "kvm" && !explicit;
+                assert_eq!(shared.is_none(), memfd);
+                assert_eq!(launch.take_cold_memory_copy().is_some(), memfd);
             }
         }
     }

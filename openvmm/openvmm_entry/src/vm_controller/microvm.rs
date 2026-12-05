@@ -37,6 +37,7 @@ pub(crate) struct MicrovmController {
     pub(crate) snapshot_publish_pause_before_staging: Option<PathBuf>,
     pub(crate) snapshot_publish_pause_after_rename: Option<PathBuf>,
     pub(crate) snapshot_memory_overlay_pause: Option<PathBuf>,
+    pub(crate) snapshot_memory_copy_pause: Option<PathBuf>,
     /// Testing-only exporter selection and same-paused-memory verification.
     pub(crate) snapshot_memory_export: crate::cli_args::microvm::SnapshotMemoryExportCli,
     /// Sandbox capture tier of a guest-requested snapshot.
@@ -449,11 +450,11 @@ impl SnapshotBoundaryController<'_> {
                 snapshot_id: guid::Guid::ZERO,
             };
             let saved_state_bytes = mesh::payload::encode(response.saved_state);
+            let copy_receipt = if let CaptureMemory::ColdMemfd { handle, .. } = capture_memory {
+                Some(memory::copy_worker_memory(self.vm_rpc, handle, self.memory,
+                    self.microvm.snapshot_memory_copy_pause.as_deref()).await?)
+            } else { None };
             let overlay_receipt = match capture_memory {
-                CaptureMemory::ColdPrivateFile { handle, .. } => Some(
-                    memory::overlay_worker_memory(self.vm_rpc, handle, self.memory,
-                        self.microvm.snapshot_memory_overlay_pause.as_deref()).await?
-                ),
                 CaptureMemory::RestoredClaimedPrivate(_) => {
                     let lease = self.microvm.claimed_snapshot.as_ref()
                         .context("private capture lost its claimed lease")?;
@@ -483,7 +484,7 @@ impl SnapshotBoundaryController<'_> {
                 None
             };
             let (memory_file, owned_memory) = match capture_memory {
-                CaptureMemory::ColdPrivateFile { handle, .. } => (handle, true),
+                CaptureMemory::ColdMemfd { handle, .. } => (handle, true),
                 CaptureMemory::ColdSharedFile { handle, automatic_file } => {
                     let memory_handle_flush = openvmm_defs::profile::ProfileSpan::start();
                     openvmm_helpers::snapshot::publish::sync_snapshot_artifact(handle, "RAM")?;
@@ -529,10 +530,10 @@ impl SnapshotBoundaryController<'_> {
                     scratch_file, publication_options,
                     overlay_receipt.context("private RAM publication requires an overlay receipt")?,
                 )
-            } else if matches!(capture_memory, CaptureMemory::ColdPrivateFile { .. }) {
-                openvmm_helpers::snapshot::publish::write_snapshot_from_overlaid_owned_memory_and_scratch_files(
+            } else if matches!(capture_memory, CaptureMemory::ColdMemfd { .. }) {
+                openvmm_helpers::snapshot::publish::write_snapshot_from_copied_owned_memory_and_scratch_files(
                     &destination, &manifest, &saved_state_bytes, memory_file, scratch_file,
-                    publication_options, overlay_receipt.context("private cold publication requires an overlay receipt")?,
+                    publication_options, copy_receipt,
                 )
             } else if let Some(lease) = &self.microvm.claimed_snapshot
                 && lease.has_direct_scratch() {

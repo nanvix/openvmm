@@ -165,7 +165,6 @@ pub(crate) fn prepare_snapshot_restore_for_config(
         Some(microvm::MicrovmLaunch::private_memory_backing(
             memory_file.try_clone()?,
             expected_memory_size,
-            false,
         )?)
     } else {
         None

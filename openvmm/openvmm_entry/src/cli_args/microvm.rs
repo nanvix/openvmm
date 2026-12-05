@@ -409,6 +409,14 @@ pub struct MicrovmCli {
         requires = "snapshot_destination"
     )]
     pub x_snapshot_memory_overlay_pause: Option<PathBuf>,
+    /// Pause after a nonzero cold memfd copy write (testing only).
+    #[clap(
+        long,
+        value_name = "PATH",
+        hide = true,
+        requires = "snapshot_destination"
+    )]
+    pub x_snapshot_memory_copy_pause: Option<PathBuf>,
 
     /// select or verify the recapture RAM exporter (testing only)
     #[clap(
@@ -1012,6 +1020,7 @@ impl Options {
                         .is_none()
                     && self.microvm.x_snapshot_publish_pause_after_rename.is_none()
                     && self.microvm.x_snapshot_memory_overlay_pause.is_none()
+                    && self.microvm.x_snapshot_memory_copy_pause.is_none()
                     && self.microvm.x_snapshot_memory_export.is_none()
                     && self.microvm.snapshot_memory_restore_mode.is_none()
                     && self.microvm.x_snapshot_restore_pause_after_claim.is_none()

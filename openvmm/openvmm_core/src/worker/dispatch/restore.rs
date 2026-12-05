@@ -67,10 +67,7 @@ impl RestoreParameters {
         let memory_overlay = in_place
             .map(|backing| {
                 Ok::<_, anyhow::Error>(InPlaceMemory {
-                    source: membacking::InPlaceMemorySource::new(
-                        backing.file,
-                        backing.fresh_sparse,
-                    )?,
+                    source: membacking::InPlaceMemorySource::new(backing.file)?,
                     ranges: backing.ranges,
                 })
             })

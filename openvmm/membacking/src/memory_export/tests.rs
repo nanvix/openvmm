@@ -88,7 +88,7 @@ fn in_place_overlay_preserves_bytes_holes_and_live_private_pages() {
         file.write_all_at(&[0x91; 4096], 0x1000).unwrap();
         file.write_all_at(&[0x72; 4096], 0x30000).unwrap();
         let ranges = [(MemoryRange::new(0..length), 0)];
-        let mut source = InPlaceMemorySource::new(named.reopen().unwrap(), false).unwrap();
+        let mut source = InPlaceMemorySource::new(named.reopen().unwrap()).unwrap();
         let manager = map_base(file, &ranges, false).await;
         let guest = manager.client().guest_memory().await.unwrap();
         guest.fill_at(0x1000, 0, 4096).unwrap();
@@ -128,68 +128,12 @@ fn in_place_overlay_preserves_bytes_holes_and_live_private_pages() {
 }
 
 #[test]
-fn fresh_sparse_overlay_skips_zero_runs_only_before_ownership() {
-    DefaultPool::run_with(|_| async {
-        for fresh_sparse in [false, true] {
-            let named = tempfile::NamedTempFile::new().unwrap();
-            let file = named.as_file();
-            let length = 8 << 20;
-            file.set_len(length).unwrap();
-            assert_eq!(file.metadata().unwrap().blocks(), 0);
-            let ranges = [(MemoryRange::new(0..length), 0)];
-            let mut source =
-                InPlaceMemorySource::new(named.reopen().unwrap(), fresh_sparse).unwrap();
-            let manager = map_base(file, &ranges, false).await;
-            let guest = manager.client().guest_memory().await.unwrap();
-            guest.fill_at(0x1000, 0x31, 4096).unwrap();
-            guest.fill_at(0x3000, 0, 4096).unwrap();
-            guest.fill_at(0x5000, 0x53, 4096).unwrap();
-            let mut mutations = 0;
-            let stats = source
-                .overlay(&guest, &ranges, &mut || {
-                    mutations += 1;
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(stats.skipped_zero_pages, u64::from(fresh_sparse));
-            assert_eq!(stats.punch_operations, u64::from(!fresh_sparse));
-            assert_eq!(mutations, if fresh_sparse { 2 } else { 3 });
-            assert_eq!(file.metadata().unwrap().blocks() * 512, 2 * PAGE_SIZE);
-            let mut expected = vec![0; length as usize];
-            expected[0x1000..0x2000].fill(0x31);
-            expected[0x5000..0x6000].fill(0x53);
-            let mut actual = vec![0; length as usize];
-            file.read_exact_at(&mut actual, 0).unwrap();
-            assert_eq!(actual, expected);
-
-            guest.fill_at(0x1000, 0, 4096).unwrap();
-            let stats = source.overlay(&guest, &ranges, &mut || Ok(())).unwrap();
-            assert_eq!(stats.skipped_zero_pages, 0);
-            assert_eq!(stats.punch_operations, 2);
-            assert_eq!(file.metadata().unwrap().blocks() * 512, PAGE_SIZE);
-            expected[0x1000..0x2000].fill(0);
-            file.read_exact_at(&mut actual, 0).unwrap();
-            assert_eq!(actual, expected);
-            guest.read_at(0, &mut actual).unwrap();
-            assert_eq!(actual, expected);
-            guest.fill_at(0x5000, 0, 4096).unwrap();
-            for _ in 0..2 {
-                let stats = source.overlay(&guest, &ranges, &mut || Ok(())).unwrap();
-                assert_eq!(stats.skipped_zero_pages, 0);
-                assert!(stats.punched_pages >= 3);
-                assert_eq!(file.metadata().unwrap().blocks(), 0);
-            }
-        }
-    });
-}
-
-#[test]
 fn in_place_generation_is_checked_before_mutation_and_partial_replay_is_idempotent() {
     DefaultPool::run_with(|_| async {
         let named = tempfile::NamedTempFile::new().unwrap();
         named.as_file().set_len(8 << 20).unwrap();
         let ranges = [(MemoryRange::new(0..8 << 20), 0)];
-        let mut source = InPlaceMemorySource::new(named.reopen().unwrap(), false).unwrap();
+        let mut source = InPlaceMemorySource::new(named.reopen().unwrap()).unwrap();
         let manager = map_base(named.as_file(), &ranges, false).await;
         let guest = manager.client().guest_memory().await.unwrap();
         guest.fill_at(0, 0x43, 6 << 20).unwrap();
@@ -199,7 +143,7 @@ fn in_place_generation_is_checked_before_mutation_and_partial_replay_is_idempote
             .set_modified(std::time::SystemTime::UNIX_EPOCH)
             .unwrap();
         assert!(source.overlay(&guest, &ranges, &mut || Ok(())).is_err());
-        let mut source = InPlaceMemorySource::new(named.reopen().unwrap(), false).unwrap();
+        let mut source = InPlaceMemorySource::new(named.reopen().unwrap()).unwrap();
         assert!(
             source
                 .overlay(&guest, &ranges, &mut || anyhow::bail!(
@@ -262,7 +206,7 @@ fn in_place_hole_punch_preserves_read_mapped_large_folio_neighbours() {
             .unwrap();
         guest.read_at(neighbour, &mut page).unwrap();
         assert_eq!(page, [0x7b; 4096]);
-        let mut source = InPlaceMemorySource::new(named.reopen().unwrap(), false).unwrap();
+        let mut source = InPlaceMemorySource::new(named.reopen().unwrap()).unwrap();
         guest.fill_at(2 << 20, 0, 4096).unwrap();
         let stats = source.overlay(&guest, &ranges, &mut || Ok(())).unwrap();
         assert!(stats.punched_pages > 0);

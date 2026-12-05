@@ -33,11 +33,11 @@ version 2, and restore accepts only version 2 (`E_SNAPSHOT_VERSION`). See
 
 ## Prerequisites
 
-Host-driven snapshots require **file-backed guest memory**. Pass `file=<PATH>`
-in the `--memory` option when launching a standard VM. A cold-booted microVM
-launched with `--snapshot-destination` automatically creates temporary
-file-backed RAM in the destination's parent directory when no backing file
-was supplied. A recapturable restore defaults to the worker's private
+Standard VM host-driven snapshots require **file-backed guest memory**.
+Pass `file=<PATH>` in `--memory` for a standard VM. A cold-booted microVM with
+`--snapshot-destination` creates a sparse output in the destination's parent
+when no explicit backing file was supplied; on Linux/KVM it is not live RAM.
+A recapturable restore defaults to the worker's private
 copy-on-write RAM mapping; explicit direct-claimed restores privately map
 the instance's claimed RAM file and overlay private pages at recapture. Capture
 with sandbox blocks additionally requires
@@ -45,14 +45,22 @@ with sandbox blocks additionally requires
 workload-start snapshots are reusable clones; instance checkpoints are
 single-use resumes.
 
-Automatic cold backing is private on Linux/KVM, selected after backend
-resolution. All cold capture tiers use that path, including platform templates.
-Untouched RAM stays sparse; capture overlays private 4-KiB pages, syncs the writer
-and an independently opened observer, and publishes the owned file. Guest writes
-do not continuously dirty the RAM file. Transparent-huge-page policy is unchanged:
-large file-cache folios can coexist with anonymous 4-KiB CoW pages.
-The first overlay skips already-hole zero runs only on a verified fresh sparse
-cold file; owned retries and restored files still clear zero overwrites.
+Automatic Linux/KVM cold capture uses worker-local, size-sealed memfd RAM,
+selected after backend resolution, for every tier including platform templates.
+Guest RAM has the ordinary boot's shmem residency at Ready and while running,
+without disk-file runtime writeback or private-file zero-hole cache duplication.
+The shared memfd mapping is DONTFORK and cannot be exported to other mappers.
+After quiesce, capture copies allocated nonzero shmem pages into the fresh sparse
+automatic disk output, syncs its writer and an independently opened observer,
+then publishes the owned file. Cold copy/observer errors can roll back and retry:
+the memfd is untouched, and each retry resets the destination.
+
+Capture temporarily adds destination page cache for the nonzero data, about
+1.9× RAM-backing residency for 0.1–0.15 s at 128-MiB sparse, or about 1.6 GiB
+for 0.8 s at 1-GiB dense. After producer exit the published file's clean,
+reclaimable cache remains charged to the worker's memcg. This is not a 1×
+capture-peak guarantee. THP policy and write-behind are unchanged; copy-out
+does not use O_DIRECT or default DONTNEED.
 Explicit `--memory file=` remains shared and independently copied on capture.
 MSHV and WHP retain shared automatic cold RAM and its mapped flush. Periodic
 RAM-file rewriting is a known Linux page-cache/THP limitation, expected on

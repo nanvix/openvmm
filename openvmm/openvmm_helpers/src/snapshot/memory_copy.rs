@@ -9,6 +9,16 @@ use anyhow::Context;
 use openvmm_defs::rpc::MemoryCopyStats;
 use std::fs::File;
 
+/// Confirms separately opened cold writer/observer descriptions name the same output.
+pub fn validate_destination_identity(observer: &File, writer: &File) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        opened_file_generation(observer, "cold observer")?
+            == opened_file_generation(writer, "cold writer")?,
+        "cold RAM writer and observer do not name the same file generation"
+    );
+    Ok(())
+}
+
 /// One completed cold copy and independent observer sync, consumed at publication.
 pub struct MemoryCopyReceipt {
     generation: OpenedFileGeneration,

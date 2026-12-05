@@ -120,7 +120,7 @@ pub struct MemoryOverlayStats {
     pub private_pages: u64,
     /// Zero pages successfully punched.
     pub punched_pages: u64,
-    /// Zero pages already holes in the first pristine cold overlay.
+    /// Reserved for exact restored-hole skips; never cold shmem zero pages.
     pub skipped_zero_pages: u64,
     /// Successful punch operations.
     pub punch_operations: u64,

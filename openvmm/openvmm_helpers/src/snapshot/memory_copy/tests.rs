@@ -17,15 +17,21 @@ fn cold_copy_receipt_binds_the_exact_output_generation() {
     assert!(receipt.validate(output.as_file()).is_err());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn missing_cold_copy_cannot_publish_zero_or_stale_ram() {
     let directory = tempfile::tempdir().unwrap();
+    let (_, manifest) =
+        crate::snapshot::restore::claimed_tests::write_instance(directory.path(), false);
     let output = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
-    output.as_file().set_len(4096).unwrap();
+    output
+        .as_file()
+        .set_len(manifest.memory_size_bytes)
+        .unwrap();
     let destination = directory.path().join("snapshot");
     let error = publish::write_snapshot_from_copied_owned_memory_and_scratch_files(
         &destination,
-        &Default::default(),
+        &manifest,
         b"state",
         output.as_file(),
         None,
@@ -35,7 +41,18 @@ fn missing_cold_copy_cannot_publish_zero_or_stale_ram() {
     .unwrap_err();
     assert!(error.is_rollback_safe());
     assert!(!destination.exists());
-    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    let receipt = MemoryCopyReceipt::observe(Default::default(), output.as_file()).unwrap();
+    publish::write_snapshot_from_copied_owned_memory_and_scratch_files(
+        &destination,
+        &manifest,
+        b"state",
+        output.as_file(),
+        None,
+        Default::default(),
+        Some(receipt),
+    )
+    .unwrap();
+    assert!(destination.join("memory.bin").is_file());
 }
 
 #[cfg(target_os = "linux")]

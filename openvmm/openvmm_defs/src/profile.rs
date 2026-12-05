@@ -39,7 +39,7 @@ pub struct ProfileCounters {
     pub cloned_bytes: Option<u64>,
     /// Zero private pages processed by hole punching.
     pub punched_pages: Option<u64>,
-    /// Zero pages skipped only on a pristine sparse cold overlay.
+    /// Selected private zero pages skipped after exact restored-hole proof.
     pub skipped_zero_pages: Option<u64>,
     /// Successful in-place overlay hole-punch syscalls.
     pub punch_operations: Option<u64>,

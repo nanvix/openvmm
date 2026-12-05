@@ -22,6 +22,64 @@ const ZERO_PAGE_SIZE: usize = 4096;
 #[error("in-place RAM capture failed; source cannot resume: {0:#}")]
 pub(super) struct InPlaceMemoryCaptureError(#[source] anyhow::Error);
 
+pub(super) async fn copy_worker_memory(
+    vm_rpc: &mesh::Sender<VmRpc>,
+    observer: &File,
+    memory: u64,
+    pause: Option<&Path>,
+) -> anyhow::Result<openvmm_helpers::snapshot::memory_copy::MemoryCopyReceipt> {
+    let copy = openvmm_defs::profile::ProfileSpan::start();
+    let stats = vm_rpc
+        .call_failable(
+            VmRpc::CopyColdMemory,
+            openvmm_defs::rpc::MemoryCopyRequest {
+                pause_after_batch: pause
+                    .map(|path| {
+                        path.to_str()
+                            .context("copy pause path must be UTF-8")
+                            .map(str::to_owned)
+                    })
+                    .transpose()?,
+            },
+        )
+        .await?;
+    anyhow::ensure!(
+        stats.read_bytes <= memory
+            && stats.read_bytes.is_multiple_of(4096)
+            && stats.zero_pages <= stats.read_bytes / 4096
+            && stats.written_bytes == stats.read_bytes - stats.zero_pages * 4096,
+        "worker returned invalid cold-copy counters"
+    );
+    copy.complete(
+        "capture",
+        "memory_copy_out_memfd",
+        openvmm_defs::profile::ProfileCounters {
+            logical_bytes: Some(memory),
+            written_bytes: Some(stats.written_bytes),
+            written_pages: Some(stats.read_bytes / 4096),
+            copy_zero_pages: Some(stats.zero_pages),
+            copy_read_bytes: Some(stats.read_bytes),
+            copy_extents: Some(stats.extents),
+            punch_operations: Some(0),
+            punch_duration_ns: Some(0),
+            punched_pages: Some(0),
+            ..Default::default()
+        },
+    );
+    let observer_sync = openvmm_defs::profile::ProfileSpan::start();
+    let receipt =
+        openvmm_helpers::snapshot::memory_copy::MemoryCopyReceipt::observe(stats, observer)?;
+    observer_sync.complete(
+        "capture",
+        "memory_handle_flush",
+        openvmm_defs::profile::ProfileCounters {
+            logical_bytes: Some(memory),
+            ..Default::default()
+        },
+    );
+    Ok(receipt)
+}
+
 pub(super) async fn overlay_worker_memory(
     vm_rpc: &mesh::Sender<VmRpc>,
     observer: &File,
@@ -60,7 +118,6 @@ pub(super) async fn overlay_worker_memory(
                 ),
                 written_pages: Some(stats.private_pages),
                 punched_pages: Some(stats.punched_pages),
-                skipped_zero_pages: Some(stats.skipped_zero_pages),
                 punch_operations: Some(stats.punch_operations),
                 punch_duration_ns: Some(stats.punch_duration_ns),
                 ..Default::default()
