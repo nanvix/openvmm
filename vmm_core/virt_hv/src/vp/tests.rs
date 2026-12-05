@@ -157,6 +157,24 @@ fn memory(access_type: AccessType, rip: u64, gva: u64, bytes: &[u8]) -> Message 
     message(MessageType::UNMAPPED_GPA, memory)
 }
 
+/// An access to `gpa`, unmapped MMIO, by the instruction at `rip`, as hv reports it under SVM, whose
+/// nested page faults give no guest-linear address: the message has neither the access's GVA nor
+/// the instruction's bytes, so the emulator translates RIP and the operand's address itself.
+fn memory_without_gva(access_type: AccessType, rip: u64, gpa: u64) -> Message {
+    let memory = MemoryIntercept {
+        header: header(access_type, rip, 0),
+        cache_type: 0,
+        instruction_byte_count: 0,
+        access_info: 0,
+        tpr_priority: 0,
+        reserved: 0,
+        gva: 0,
+        gpa,
+        instruction_bytes: [0; 16],
+    };
+    message(MessageType::UNMAPPED_GPA, memory)
+}
+
 /// An MSR access to `msr` by a 2-byte instruction at `rip`, with `rax` and `rdx`.
 fn msr(access_type: AccessType, rip: u64, msr: u32, rax: u64, rdx: u64) -> Message {
     let msr = MsrIntercept {
@@ -506,6 +524,66 @@ async fn emulates_mmio(driver: DefaultDriver) {
     });
     fake.on_run(id, 0, |run| {
         assert_eq!(run.registers.rip, 0x1004);
+        *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
+    });
+    let dev = Devices {
+        input: 0x1234_5678,
+        ..Default::default()
+    };
+    let reason = run(&mut binder, &dev).await;
+    assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
+    let dword = 0x1234_5678u32.to_le_bytes().to_vec();
+    assert_eq!(*dev.mmio.borrow(), [(MMIO, dword)]);
+    assert!(dev.errors.borrow().is_empty());
+}
+
+// Test: Run a VP in 64-bit mode, with 4-level paging that maps the 2 MiB of guest-linear addresses
+//       at 40_0000h to the first 2 MiB of guest memory, where its code is, and the 2 MiB at
+//       20_0000h to the 2 MiB of physical addresses at FEC0_0000h, around MMIO. The VP reads a dword
+//       from MMIO into EAX (`mov eax, [rbx]`), writes it back (`mov [rbx], eax`), and triple faults.
+//       Each memory exit comes as hv reports it under SVM: without the access's GVA or the
+//       instruction's bytes.
+// Expected: The emulator fetches each instruction through the VP's page tables, since neither
+//       RIP nor RBX holds the physical address that it maps to, and translates RBX's address to
+//       MMIO: it reads the devices' dword into EAX and writes it back to MMIO, not to the address
+//       that RBX holds. Each instruction completes, so the next dispatch takes RIP past it.
+#[async_test]
+async fn emulates_mmio_without_a_gva(driver: DefaultDriver) {
+    let (fake, id, partition, mut binder) = one_vp(&driver).await;
+    let gm = &partition.inner.gm;
+    // The page tables: the PML4, the page-directory-pointer table, and the page directory, whose
+    // 2 MiB pages map 20_0000h to MMIO's 2 MiB and 40_0000h to the first 2 MiB.
+    let (pml4, pdpt, pd) = (0x1_0000, 0x1_1000, 0x1_2000);
+    let (present_writable, large_page) = (0x3, 0x80);
+    let mmio_page = 0xfec0_0000;
+    let entries: [(u64, u64); 4] = [
+        (pml4, pdpt | present_writable),
+        (pdpt, pd | present_writable),
+        (pd + 8, mmio_page | large_page | present_writable),
+        (pd + 16, large_page | present_writable),
+    ];
+    for (gpa, entry) in entries {
+        gm.write_at(gpa, &entry.to_le_bytes()).unwrap();
+    }
+    gm.write_at(0x1000, &[0x8b, 0x03, 0x89, 0x03]).unwrap();
+    let code = 0x40_1000;
+    let address = 0x20_0000 + (MMIO - mmio_page);
+    let read = memory_without_gva(AccessType::READ, code, MMIO);
+    fake.on_run(id, 0, move |run| {
+        flat(run.registers, true);
+        run.registers.cr3 = pml4;
+        run.registers.rip = code;
+        run.registers.gp[Gp::RBX as usize] = address;
+        *run.message = read;
+    });
+    let write = memory_without_gva(AccessType::WRITE, code + 2, MMIO);
+    fake.on_run(id, 0, move |run| {
+        assert_eq!(run.registers.rip, code + 2);
+        assert_eq!(run.registers.gp[Gp::RAX as usize], 0x1234_5678);
+        *run.message = write;
+    });
+    fake.on_run(id, 0, move |run| {
+        assert_eq!(run.registers.rip, code + 4);
         *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
     });
     let dev = Devices {
