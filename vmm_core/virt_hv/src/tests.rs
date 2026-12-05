@@ -66,7 +66,8 @@ fn host(leaf: u32, subleaf: u32) -> [u32; 4] {
 }
 
 /// The root's CPUID in the tests on AMD's processors: [`host`]'s, but with AMD's vendor and a Zen 3
-/// signature, SVM's CPUs having no VMX, and no leaf 04h or 0Ah, which AMD's CPUs reserve.
+/// signature, without VMX, which AMD's processors don't have, and without leaves 04h and 0Ah,
+/// which they reserve.
 pub(crate) fn amd_host(leaf: u32, subleaf: u32) -> [u32; 4] {
     let [auth, enti, camd] = [*b"Auth", *b"enti", *b"cAMD"].map(u32::from_le_bytes);
     match (leaf, subleaf) {
