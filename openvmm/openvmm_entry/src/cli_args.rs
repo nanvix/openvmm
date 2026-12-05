@@ -1078,8 +1078,8 @@ flags:
     ///                          periodic synthetic timers (default 0: no floor).
     ///                          With n > 0, a timer that the guest programs with a
     ///                          shorter period expires every n ms instead; with 0,
-    ///                          every timer keeps the guest's period. For a host
-    ///                          whose exits are too slow for UEFI's ticks
+    ///                          every timer keeps the guest's period. Use it on a
+    ///                          host whose exits are too slow for UEFI's ticks.
     ///
     /// Examples:
     ///   --hypervisor whp

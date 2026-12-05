@@ -93,7 +93,7 @@ describes the source definitions.
   * `stimer_floor_ms=<n>` — the shortest period, in milliseconds, of the
     guest's periodic synthetic timers (default 0: no floor). A timer that the
     guest programs with a shorter period expires at the floor instead, and
-    still reads back the guest's period. It's for a host whose forwarded exits
+    still reads back the guest's period. Use it on a host whose forwarded exits
     are slow enough that UEFI's 10 ms timer ticks would nest until the
     firmware's stack overflows; the firmware measures the time between ticks,
     so its clock stays right.

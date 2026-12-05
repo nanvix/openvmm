@@ -101,8 +101,8 @@ pub struct Hv {
 }
 
 /// The shortest period of a child's periodic synthetic timers by default: zero, which is no floor,
-/// so every timer keeps the period that the guest programs. A floor applies only once
-/// [`Hv::set_periodic_timer_floor`] sets a non-zero one.
+/// so every timer keeps the period that the guest programs. [`Hv::set_periodic_timer_floor`] sets
+/// the floor: a non-zero one applies to the partitions created after it, and zero clears it.
 pub const DEFAULT_PERIODIC_TIMER_FLOOR: Duration = Duration::ZERO;
 
 impl Hv {
