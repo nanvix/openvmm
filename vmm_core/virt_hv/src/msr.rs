@@ -15,7 +15,9 @@
 //!   which the VMM answers as OpenVMM's WHP backend does: zero, but for HWCR's TscFreqSel, and
 //!   writes that go nowhere, since the registers are the host's, whose configuration hv sets
 //!   itself. Linux reads HWCR unchecked on the families after 10h whose TSC is invariant, so a #GP
-//!   there logs an error with a stack trace, and Windows stops on a #GP from EX_CFG;
+//!   there logs an error with a stack trace, and Windows stops on a #GP from EX_CFG. LS_CFG isn't
+//!   among them: on families 15h to 17h without AMD's SSBD in CPUID, Linux takes a readable LS_CFG
+//!   for its control of speculative store bypass, whose writes would go nowhere;
 //! - and #GP for the others, as for an MSR that the CPU doesn't implement.
 
 #[cfg(test)]
@@ -89,6 +91,10 @@ const MISC_ENABLE: MiscEnable = MiscEnable::new()
 /// HWCR's TscFreqSel: the TSC counts at the P0 frequency, as a child's TSC counts at the root's
 /// invariant rate.
 const HWCR_TSC_FREQ_SEL: u64 = 1 << 24;
+
+/// IC_CFG, the first of AMD's implementation-specific unit configurations after LS_CFG, which the
+/// VMM leaves unknown.
+const AMD_MSR_IC_CFG: u32 = X86X_AMD_MSR_LS_CFG + 1;
 
 /// MSRs that Linux probes on Intel CPUs, by model, without the CPUID policy offering their
 /// features: they read as zero and ignore writes.
@@ -183,7 +189,7 @@ impl HvProcessor<'_> {
             | X86X_AMD_MSR_IGNNE
             | X86X_AMD_MSR_NB_CFG
             | X86X_AMD_MSR_OSVW_ID_LENGTH..=X86X_AMD_MSR_OSVW_ID_STATUS
-            | X86X_AMD_MSR_LS_CFG..=X86X_AMD_MSR_EX_CFG
+            | AMD_MSR_IC_CFG..=X86X_AMD_MSR_EX_CFG
                 if amd =>
             {
                 0
@@ -236,7 +242,7 @@ impl HvProcessor<'_> {
             | X86X_AMD_MSR_HW_CFG
             | X86X_AMD_MSR_IGNNE
             | X86X_AMD_MSR_NB_CFG
-            | X86X_AMD_MSR_LS_CFG..=X86X_AMD_MSR_EX_CFG
+            | AMD_MSR_IC_CFG..=X86X_AMD_MSR_EX_CFG
                 if amd => {}
             X86X_MSR_MTRR_CAP
             | X86X_IA32_MSR_FEATURE_CONTROL
