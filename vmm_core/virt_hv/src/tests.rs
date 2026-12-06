@@ -389,7 +389,7 @@ async fn build_two_vps(
     let vmtime = keeper.builder().build(driver).await.unwrap();
     let topology = TopologyBuilder::new_x86().build(2).unwrap();
     let mut hv = test_hv(fake);
-    hv.keep_stage_a(keep_stage_a);
+    hv.set_keep_stage_a(keep_stage_a);
     let (partition, vps) = build_from(hv, &vmtime, &topology, &[], None).unwrap();
     let [id] = fake.partitions()[..] else {
         panic!("one partition expected");
@@ -465,7 +465,7 @@ async fn keeps_stage_a_by_default(driver: DefaultDriver) {
 fn falls_back_to_stage_a_where_hvdrv_refuses_stage_b() {
     let fake = fake_hv_with_stage_b();
     let mut hv = test_hv(&fake);
-    hv.keep_stage_a(false);
+    hv.set_keep_stage_a(false);
     let info = hv.info().unwrap();
     fake.fail_next(io::ErrorKind::InvalidInput, Status::SUCCESS);
     let (child, stage_b) = hv.create_partition(&info).unwrap();
