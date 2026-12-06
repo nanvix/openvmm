@@ -114,7 +114,7 @@ pub struct Hv {
 pub const DEFAULT_PERIODIC_TIMER_FLOOR: Duration = Duration::ZERO;
 
 /// Whether children keep stage A by default where hv offers stage B: they do, until the backend
-/// takes all of stage B, so a partition gets stage B only after `Hv::keep_stage_a(false)`.
+/// takes all of stage B, so a partition gets stage B only after `Hv::set_keep_stage_a(false)`.
 pub const DEFAULT_KEEP_STAGE_A: bool = true;
 
 impl Hv {
@@ -140,10 +140,10 @@ impl Hv {
         }
     }
 
-    /// Keeps stage A, the VMM's APIC, for the partitions created from now on, even where hv offers
-    /// stage B, its own APIC for children (hv's `docs/abi.md`, "Stage B"): for bring-up, and for
-    /// comparisons. The default is [`DEFAULT_KEEP_STAGE_A`].
-    pub fn keep_stage_a(&mut self, keep: bool) {
+    /// Sets whether the partitions created from now on keep stage A, the VMM's APIC, even where hv
+    /// offers stage B, its own APIC for children (hv's `docs/abi.md`, "Stage B"): for bring-up,
+    /// and for comparisons. The default is [`DEFAULT_KEEP_STAGE_A`].
+    pub fn set_keep_stage_a(&mut self, keep: bool) {
         self.keep_stage_a = keep;
     }
 
