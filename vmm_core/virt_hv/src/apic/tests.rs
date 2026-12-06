@@ -10,7 +10,9 @@ use crate::msr::MsrFault;
 use crate::tests::Pic;
 use crate::tests::build;
 use crate::tests::build_on;
+use crate::tests::build_two_vps;
 use crate::tests::fake_hv;
+use crate::tests::fake_hv_with_stage_b;
 use crate::vp::HvProcessor;
 use chipset::pic::DualPic;
 use chipset_device::interrupt::AcknowledgePicInterrupt;
@@ -18,6 +20,8 @@ use chipset_device::interrupt::LineInterruptTarget;
 use chipset_device::pio::ExternallyManagedPortIoIntercepts;
 use chipset_device::pio::PortIoIntercept;
 use hvdef::Vtl;
+use libhv::hv_abi::event::InterruptControl;
+use libhv::hv_abi::event::InterruptType;
 use libhv::hv_abi::hypercall::Status;
 use libhv::hv_abi::register::InterruptState;
 use libhv::hv_abi::register::PendingDebugException;
@@ -692,6 +696,53 @@ async fn injects_the_pics_extint(driver: DefaultDriver) {
     processor.vp.run_page().registers.rflags = IF_ON;
     assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
     assert_eq!(processor.vp.run_page().control.injection, interrupt(0x20));
+}
+
+// Test: In a stage B partition, scan its AP, which hv holds until its SIPI.
+// Expected: the scan dispatches the AP, which the VMM's APIC doesn't hold back.
+#[async_test]
+async fn leaves_an_ap_to_hv_in_stage_b(driver: DefaultDriver) {
+    let fake = fake_hv_with_stage_b();
+    let (_id, _partition, mut binders) = build_two_vps(&driver, &fake, false).await;
+    let mut ap = binders[1].bind().unwrap();
+    assert!(matches!(
+        scan(&mut ap, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+}
+
+// Test: In a stage B partition, have the PIC raise its interrupt through the BSP's LINT0, and scan
+//       with interrupts on; then open the interrupt window, as hv's window exit does, and scan
+//       again, then once more.
+// Expected: the pulse reaches hv's LINT0 too. The first scan asks hv for the interrupt window at
+//       class 0, since only hv knows whether the VP's APIC accepts the PIC's interrupt, and injects
+//       nothing. The second injects the vector that the PIC gives, and asks for no window; the
+//       third asks for none either.
+#[async_test]
+async fn injects_the_pics_interrupt_at_hvs_window_in_stage_b(driver: DefaultDriver) {
+    let fake = fake_hv_with_stage_b();
+    let (id, partition, mut binders) = build_two_vps(&driver, &fake, false).await;
+    let mut processor = binders[0].bind().unwrap();
+    processor.vp.run_page().registers.rflags = IF_ON;
+    let pic = Pic::with_vector(0x20);
+
+    partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
+    let pulse = InterruptControl(InterruptType::LOCAL_INT0.0.into());
+    assert_eq!(fake.virtual_interrupts(id)[0].control, pulse);
+    assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
+    let control = processor.vp.run_page().control;
+    assert!(!control.injection.is_pending());
+    assert_eq!(
+        (control.interrupt_window, control.interrupt_priority),
+        (1, 0)
+    );
+    processor.apic.open_window();
+    assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
+    let control = processor.vp.run_page().control;
+    assert_eq!(control.injection, interrupt(0x20));
+    assert_eq!(control.interrupt_window, 0);
+    assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
+    assert_eq!(processor.vp.run_page().control.interrupt_window, 0);
 }
 
 // Test: With OpenVMM's dual PIC set up as a real-mode BIOS does, with the primary's vectors from 8

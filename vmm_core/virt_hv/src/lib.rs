@@ -307,7 +307,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             vp.set_cpuid(&cpuid::vp_entries(&cpuid, &vp_info))?;
             let vmtime = self.config.vmtime.access(format!("vp-{index}"));
             let vp_hv = hv.as_ref().map(|hv| hv.add_vp(vp_info.base.vp_index));
-            let apic = apic::ApicState::new(&apics, &vp_info, vmtime, &caps, vp_hv)?;
+            let apic = apic::ApicState::new(&apics, &vp_info, vmtime, &caps, vp_hv, self.stage_b)?;
             vps.push((vp, apic));
         }
         self.partition.finalize()?;
