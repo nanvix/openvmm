@@ -13,6 +13,7 @@ mod tests;
 use crate::vp::HvProcessor;
 use hv1_hypercall::X64HypercallRegister;
 use hvdef::Vtl;
+use hvdef::hypercall::MsrHypercallContents;
 use libhv::hv_abi::message::ExecutionState;
 use libhv::hv_abi::message::InterceptHeader;
 use libhv::hv_abi::run_page::RegisterPage;
@@ -33,9 +34,18 @@ impl HypercallExit<'_, '_> {
 }
 
 impl HvProcessor<'_> {
+    /// Whether the partition has the HV#1 interface, and the guest has enabled its hypercall page
+    /// through the interface's MSR, without which the TLFS has VMCALL raise #UD.
+    pub(crate) fn hypercall_page_enabled(&self) -> bool {
+        self.apic.hv.as_ref().is_some_and(|hv| {
+            hv.msr_read(hvdef::HV_X64_MSR_HYPERCALL)
+                .is_ok_and(|value| MsrHypercallContents::from(value).enable())
+        })
+    }
+
     /// Makes the hypercall that exited with `header`, through the HV#1 interface: the call's
     /// result goes to the VP's registers, and RIP moves past the VMCALL. The caller checked that
-    /// the partition has the interface, and that the call comes from kernel mode.
+    /// the guest enabled its hypercall page, and that the call comes from protected mode at CPL 0.
     pub(crate) fn hypercall(&mut self, header: &InterceptHeader) {
         let state = header.execution_state.0;
         let is_64bit =

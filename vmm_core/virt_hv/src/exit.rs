@@ -152,15 +152,17 @@ impl HvProcessor<'_> {
         Ok(())
     }
 
-    /// A hypercall: through the HV#1 interface, if the partition has it and the VP is in kernel
-    /// mode; else VMCALL raises #UD, as the interface specifies.
+    /// A hypercall: through the HV#1 interface, if the partition has it, the VP is in protected
+    /// mode at CPL 0, and the guest has enabled its hypercall page; else VMCALL raises #UD, as the
+    /// TLFS specifies, and as hv does for a partition that has it handle the hypercall page.
     async fn handle_hypercall(
         &mut self,
         dev: &impl CpuIo,
         exit: &HypercallIntercept,
     ) -> Result<(), VpHaltReason> {
-        let cpl = exit.header.execution_state.0 & ExecutionState::CPL;
-        if self.partition.hv.is_some() && cpl == 0 {
+        let state = exit.header.execution_state.0;
+        let kernel = state & ExecutionState::CR0_PE != 0 && state & ExecutionState::CPL == 0;
+        if kernel && self.hypercall_page_enabled() {
             self.hypercall(&exit.header);
         } else {
             (self.inject_exception(UD, None)).map_err(|e| dev.fatal_error(e.into()))?;
