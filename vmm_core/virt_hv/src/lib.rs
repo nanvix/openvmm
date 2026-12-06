@@ -6,9 +6,10 @@
 //! hv is a type-1 hypervisor whose root partition runs Linux. OpenVMM runs in the root, and it
 //! creates and runs child partitions through hvdrv's `/dev/hv`, which libhv wraps. hv's
 //! `docs/openvmm-integration.md` gives the contracts that this backend relies on: the hypercalls
-//! behind libhv, the run page, the exit messages, and the kick protocol. The local APIC is the
-//! VMM's (`virt_support_apic`), as in WHP's user-mode APIC mode: the VMM picks the events, and hv
-//! injects them when it dispatches the VP.
+//! behind libhv, the run page, the exit messages, and the kick protocol. In stage A, the local
+//! APIC is the VMM's (`virt_support_apic`), as in WHP's user-mode APIC mode: the VMM picks the
+//! events, and hv injects them when it dispatches the VP. In stage B, where hv offers it, the APIC
+//! is hv's, which takes the VMM's interrupts (hv's `docs/architecture/openvmm.md`, "Interrupts").
 
 #![cfg(all(target_os = "linux", guest_arch = "x86_64", guest_is_native))]
 
@@ -33,7 +34,10 @@ pub use vp::HvProcessorBinder;
 use guestmem::GuestMemory;
 use hvdef::Vtl;
 use inspect::Inspect;
+use libhv::hv_abi::discovery::Features;
+use libhv::hv_abi::partition::CreatePartitionInput;
 use libhv::hv_abi::partition::Property;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -67,7 +71,7 @@ pub enum Error {
     Capabilities(#[source] virt::PartitionCapabilitiesError),
     /// The kick signal's handler couldn't be set up.
     #[error("failed to set up the kick signal")]
-    KickSignal(#[source] Arc<std::io::Error>),
+    KickSignal(#[source] Arc<io::Error>),
     /// hv found an invalid register value when it dispatched the VP.
     #[error("VP {0} has an invalid register value")]
     InvalidVpRegisterValue(u32),
@@ -98,12 +102,18 @@ pub struct Hv {
     rdtsc: fn() -> u64,
     /// The shortest period of a child's periodic synthetic timers.
     periodic_timer_floor: Duration,
+    /// Whether children keep stage A, the VMM's APIC, where hv offers stage B.
+    keep_stage_a: bool,
 }
 
 /// The shortest period of a child's periodic synthetic timers by default: zero, which is no floor,
 /// so every timer keeps the period that the guest programs. [`Hv::set_periodic_timer_floor`] sets
 /// the floor: a non-zero one applies to the partitions created after it, and zero clears it.
 pub const DEFAULT_PERIODIC_TIMER_FLOOR: Duration = Duration::ZERO;
+
+/// Whether children keep stage A by default where hv offers stage B: they do, until the backend
+/// takes all of stage B, so a partition gets stage B only when [`Hv::keep_stage_a`] asks for it.
+pub const DEFAULT_KEEP_STAGE_A: bool = true;
 
 impl Hv {
     /// Opens `/dev/hv`, which exists while hv runs with hvdrv loaded, and which only root may
@@ -124,7 +134,15 @@ impl Hv {
             cpuid: cpuid::native,
             rdtsc: safe_intrinsics::rdtsc,
             periodic_timer_floor: DEFAULT_PERIODIC_TIMER_FLOOR,
+            keep_stage_a: DEFAULT_KEEP_STAGE_A,
         }
+    }
+
+    /// Keeps stage A, the VMM's APIC, for the partitions created from now on, even where hv offers
+    /// stage B, its own APIC for children (hv's `docs/abi.md`, "Stage B"): for bring-up, and for
+    /// comparisons. The default is [`DEFAULT_KEEP_STAGE_A`].
+    pub fn keep_stage_a(&mut self, keep: bool) {
+        self.keep_stage_a = keep;
     }
 
     /// Sets the floor on the periods of the HV#1 interface's periodic synthetic timers, for the
@@ -180,15 +198,41 @@ impl virt::Hypervisor for Hv {
         }
         let supported = cpuid::Supported::query(&self.hv, self.cpuid)?;
         kick::init()?;
-        let partition = self.hv.create_partition()?;
+        let (partition, stage_b) = self.create_partition(&info)?;
         Ok(HvProtoPartition {
             config,
             info,
             supported,
             partition,
+            stage_b,
             rdtsc: self.rdtsc,
             periodic_timer_floor: self.periodic_timer_floor,
         })
+    }
+}
+
+impl Hv {
+    /// Creates a child, in stage B where hv offers it and the backend doesn't keep stage A; says
+    /// whether it did. An hvdrv that doesn't serve stage B refuses the flag, though an older one
+    /// still passes hv's features on, so the child keeps stage A then.
+    fn create_partition(&self, info: &libhv::Info) -> Result<(libhv::Partition, bool), Error> {
+        if self.keep_stage_a || info.features.0 & Features::APIC.0 == 0 {
+            return Ok((self.hv.create_partition()?, false));
+        }
+        match self
+            .hv
+            .create_partition_with(CreatePartitionInput::FLAG_APIC)
+        {
+            Ok(partition) => Ok((partition, true)),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                tracing::info!(
+                    error = &error as &dyn std::error::Error,
+                    "stage B refused, so the partition keeps stage A"
+                );
+                Ok((self.hv.create_partition()?, false))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -199,6 +243,8 @@ pub struct HvProtoPartition<'a> {
     /// What a child may get.
     supported: cpuid::Supported,
     partition: libhv::Partition,
+    /// hv keeps the VPs' APICs.
+    stage_b: bool,
     /// Reads the root's TSC.
     rdtsc: fn() -> u64,
     /// The shortest period of the periodic synthetic timers.
@@ -228,7 +274,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
         if hv1 {
             vmm_leaves.extend(hv1::cpuid_leaves());
         }
-        let cpuid = cpuid::policy(&self.supported, &vmm_leaves, topology)?;
+        let cpuid = cpuid::policy(&self.supported, &vmm_leaves, topology, self.stage_b)?;
         // The capabilities follow what the VPs see, so they read the policy as hv answers from it.
         let caps = virt::PartitionCapabilities::from_cpuid(topology, &mut |eax, ecx| {
             cpuid::answer(&cpuid, eax, ecx)
@@ -268,6 +314,8 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
 
         let inner = Arc::new(HvPartitionInner {
             partition: self.partition,
+            stage_b: self.stage_b,
+            apic_ids: topology.vps_arch().map(|vp| vp.apic_id).collect(),
             caps,
             vps: vps.iter().map(|_| Arc::new(HvVpInner::new())).collect(),
             apics,
@@ -304,6 +352,11 @@ pub struct HvPartition {
 struct HvPartitionInner {
     #[inspect(rename = "hv_partition_id", with = "|partition| partition.id().0")]
     partition: libhv::Partition,
+    /// hv keeps the VPs' APICs (stage B), which take the VMM's interrupts.
+    stage_b: bool,
+    /// The VPs' APIC IDs, by VP index.
+    #[inspect(skip)]
+    apic_ids: Vec<u32>,
     caps: virt::PartitionCapabilities,
     /// The VPs, by index.
     #[inspect(skip)]

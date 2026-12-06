@@ -17,6 +17,9 @@ use crate::HvPartitionInner;
 use crate::vp::HvProcessor;
 use hv1_emulator::hv::ProcessorVtlHv;
 use hvdef::Vtl;
+use libhv::Interrupt;
+use libhv::VirtualInterrupt;
+use libhv::hv_abi::event::InterruptType;
 use libhv::hv_abi::register::InterruptState;
 use libhv::hv_abi::register::PendingException;
 use libhv::hv_abi::register::PendingInterruption;
@@ -180,13 +183,47 @@ impl ApicState {
 }
 
 impl HvPartitionInner {
-    /// Delivers an MSI to the APICs that it names, and wakes their VPs.
+    /// Delivers an MSI to the APICs that it names, and wakes their VPs. In stage B, hv's APICs
+    /// take it, as the MSHV backend asserts it, and `hvdrv` wakes their halted VPs.
     pub(crate) fn request_msi(&self, request: MsiRequest) {
+        if self.stage_b {
+            let (address, data) = request.as_x86();
+            let control = request.hv_x86_interrupt_control();
+            let interrupt = VirtualInterrupt {
+                kind: InterruptType(control.interrupt_type().0),
+                level_triggered: control.x86_level_triggered(),
+                logical_destination: control.x86_logical_destination_mode(),
+                destination: address.virt_destination().into(),
+                vector: data.vector().into(),
+            };
+            if let Err(error) = self.partition.assert_virtual_interrupt(interrupt) {
+                tracelimit::warn_ratelimited!(
+                    address = request.address,
+                    data = request.data,
+                    error = &error as &dyn std::error::Error,
+                    "hv refused an MSI"
+                );
+            }
+            return;
+        }
         (self.apics).request_interrupt(request.address, request.data, |vp| self.wake(vp));
     }
 
-    /// Requests a SINT's interrupt, `vector`, of VP `vp`'s APIC, and wakes the VP.
+    /// Requests a SINT's interrupt, `vector`, of VP `vp`'s APIC, and wakes the VP. In stage B, hv's
+    /// APIC takes it, without auto-EOI, which the HV#1 interface's leaves deprecate.
     pub(crate) fn synic_interrupt(&self, vp: VpIndex, vector: u32, auto_eoi: bool) {
+        if self.stage_b {
+            let interrupt = Interrupt::Fixed(vector as u8);
+            if let Err(error) = self.partition.assert_interrupt(vp.index(), interrupt) {
+                tracelimit::warn_ratelimited!(
+                    vp = vp.index(),
+                    vector,
+                    error = &error as &dyn std::error::Error,
+                    "hv refused a SINT's interrupt"
+                );
+            }
+            return;
+        }
         let vector = vector as u8;
         (self.apics).synic_interrupt(vp, vector, auto_eoi, |vp| self.wake(vp));
     }
@@ -212,7 +249,45 @@ impl virt::X86Partition for HvPartition {
             return;
         }
         let inner = &self.inner;
+        if inner.stage_b {
+            inner.pulse_lint(vp_index, lint);
+            return;
+        }
         inner.apics.lint(vp_index, lint.into(), |vp| inner.wake(vp));
+    }
+}
+
+impl HvPartitionInner {
+    /// Stage B: pulses LINT `lint` of VP `vp`'s APIC in hv, which delivers it as the pin's LVT
+    /// entry says.
+    fn pulse_lint(&self, vp: VpIndex, lint: u8) {
+        let kind = match lint {
+            0 => InterruptType::LOCAL_INT0,
+            1 => InterruptType::LOCAL_INT1,
+            _ => {
+                tracelimit::warn_ratelimited!(vp = vp.index(), lint, "no such LINT");
+                return;
+            }
+        };
+        let Some(&apic_id) = self.apic_ids.get(vp.index() as usize) else {
+            tracelimit::warn_ratelimited!(vp = vp.index(), lint, "a LINT pulse for no VP");
+            return;
+        };
+        let interrupt = VirtualInterrupt {
+            kind,
+            level_triggered: false,
+            logical_destination: false,
+            destination: apic_id.into(),
+            vector: 0,
+        };
+        if let Err(error) = self.partition.assert_virtual_interrupt(interrupt) {
+            tracelimit::warn_ratelimited!(
+                vp = vp.index(),
+                lint,
+                error = &error as &dyn std::error::Error,
+                "hv refused a LINT pulse"
+            );
+        }
     }
 }
 

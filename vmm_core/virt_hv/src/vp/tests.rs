@@ -15,6 +15,7 @@ use crate::vp::KICK_ATTEMPTS;
 use hvdef::Vtl;
 use libhv::DispatchOutcome;
 use libhv::hv_abi::message::AccessType;
+use libhv::hv_abi::message::ApicEoi;
 use libhv::hv_abi::message::ExecutionState;
 use libhv::hv_abi::message::InterceptHeader;
 use libhv::hv_abi::message::IoPortIntercept;
@@ -214,13 +215,15 @@ fn kick_self() {
     Pthread::current().signal(libc::SIGRTMIN()).unwrap();
 }
 
-/// Devices whose ports and MMIO read as `input`, and which record port and MMIO writes and fatal
-/// errors. An MMIO write also runs `on_mmio_write`, and a port write runs `on_io_write`, if set.
+/// Devices whose ports and MMIO read as `input`, and which record port and MMIO writes, EOIs, and
+/// fatal errors. An MMIO write also runs `on_mmio_write`, and a port write runs `on_io_write`, if
+/// set.
 #[derive(Default)]
 struct Devices {
     input: u64,
     writes: RefCell<Vec<(u16, Vec<u8>)>>,
     mmio: RefCell<Vec<(u64, Vec<u8>)>>,
+    eois: RefCell<Vec<u32>>,
     errors: RefCell<Vec<String>>,
     on_mmio_write: Option<Box<dyn Fn()>>,
     on_io_write: Option<Box<dyn Fn()>>,
@@ -235,7 +238,9 @@ impl CpuIo for Devices {
         None
     }
 
-    fn handle_eoi(&self, _irq: u32) {}
+    fn handle_eoi(&self, irq: u32) {
+        self.eois.borrow_mut().push(irq);
+    }
 
     async fn read_mmio(&self, _vp: VpIndex, _address: u64, data: &mut [u8]) {
         data.copy_from_slice(&self.input.to_le_bytes()[..data.len()]);
@@ -470,6 +475,28 @@ async fn completes_port_io(driver: DefaultDriver) {
     let reason = run(&mut binder, &dev).await;
     assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
     assert_eq!(*dev.writes.borrow(), [(0x80, vec![0x41])]);
+    assert!(dev.errors.borrow().is_empty());
+}
+
+// Test: Run a VP whose dispatch ends with hv's EOI message, as hv's APIC reports a level-triggered
+//       vector's EOI in stage B, and then triple faults.
+// Expected: The devices get the vector's EOI, for the IOAPIC, and the VP runs on.
+#[async_test]
+async fn passes_hvs_eois_to_the_devices(driver: DefaultDriver) {
+    let (fake, id, _partition, mut binder) = one_vp(&driver).await;
+    let eoi = ApicEoi {
+        vp: libhv::hv_abi::vp::VpIndex(0),
+        vector: 0x41,
+    };
+    let eoi = message(MessageType::X64_APIC_EOI, eoi);
+    fake.on_run(id, 0, move |run| *run.message = eoi);
+    fake.on_run(id, 0, |run| {
+        *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
+    });
+    let dev = Devices::default();
+    let reason = run(&mut binder, &dev).await;
+    assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
+    assert_eq!(*dev.eois.borrow(), [0x41]);
     assert!(dev.errors.borrow().is_empty());
 }
 

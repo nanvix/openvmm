@@ -68,8 +68,26 @@ fn hides_the_tsc_deadline_timer() {
     };
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
 
-    let policy = policy(&supported, &[], &topology).unwrap();
+    let policy = policy(&supported, &[], &topology, false).unwrap();
     assert_eq!(policy.result(1, 0, &[0; 4])[2], x2apic);
+}
+
+// Test: Make the CPUID policy of a stage B partition from an AMD root and an hv that report x2APIC
+//       but not the TSC-deadline timer, as hv's supported CPUID never does.
+// Expected: the policy reports the TSC-deadline timer, which hv's APIC has on every host.
+#[test]
+fn reports_the_tsc_deadline_timer_in_stage_b() {
+    let [x2apic, tsc_deadline] = [1 << 21, 1 << 24];
+    let [auth, enti, camd] = [*b"Auth", *b"enti", *b"cAMD"].map(u32::from_le_bytes);
+    let features = CpuidLeaf::new(1, [0, 0, x2apic, 0]);
+    let supported = Supported {
+        base: CpuidLeafSet::new(vec![CpuidLeaf::new(0, [1, auth, camd, enti]), features]),
+        hv: CpuidLeafSet::new(vec![features]),
+    };
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+
+    let policy = policy(&supported, &[], &topology, true).unwrap();
+    assert_eq!(policy.result(1, 0, &[0; 4])[2], x2apic | tsc_deadline);
 }
 
 // Test: Make the CPUID policy from an AMD root whose highest leaf is 10h, with a VMM leaf 00h that
@@ -87,7 +105,7 @@ fn keeps_the_roots_vendor() {
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
     let vmm = [CpuidLeaf::new(0, [0xd, genu, ntel, inei])];
 
-    let policy = policy(&supported, &vmm, &topology).unwrap();
+    let policy = policy(&supported, &vmm, &topology, false).unwrap();
     assert_eq!(policy.result(0, 0, &[0; 4]), [0xd, auth, camd, enti]);
 }
 
