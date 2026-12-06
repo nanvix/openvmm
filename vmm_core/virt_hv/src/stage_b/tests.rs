@@ -1,0 +1,86 @@
+// Copyright(c) The Maintainers of Nanvix.
+// Licensed under the MIT License.
+
+use crate::tests::build_two_vps;
+use crate::tests::fake_hv_with_stage_b;
+use hvdef::Vtl;
+use libhv::hv_abi::register::RegisterName;
+use pal_async::DefaultDriver;
+use pal_async::async_test;
+use virt::BindProcessor;
+use virt::Processor;
+use virt::VpIndex;
+use virt::state::StateElement;
+use virt::x86::vp;
+use virt::x86::vp::AccessVpState;
+use vm_topology::processor::TopologyBuilder;
+
+// Test: Build a two-VP stage B partition.
+// Expected: hv gets each VP's APIC ID from the topology, in setup.
+#[async_test]
+async fn sets_the_apic_ids_in_setup(driver: DefaultDriver) {
+    let fake = fake_hv_with_stage_b();
+    let (id, _partition, _vps) = build_two_vps(&driver, &fake, false).await;
+    let topology = TopologyBuilder::new_x86().build(2).unwrap();
+    for (vp, info) in topology.vps_arch().enumerate() {
+        let apic_id = fake.register(id, vp as u32, RegisterName::INITIAL_APIC_ID.0);
+        assert_eq!(apic_id, info.apic_id.into());
+    }
+}
+
+// Test: In a stage B partition, set VP 0's CR8, and its activity as halted with an NMI pending.
+//       Then restore its APIC as it is at reset, with an error that the ESR latched, and save the
+//       APIC and the activity.
+// Expected: hv takes `ApicBase`, and an APIC state whose errors since the last ESR write are zero,
+//       with IRR bit 2, the pending NMI, kept. CR8 stays. The saved APIC is the restored one,
+//       without the NMI, which the saved activity holds, as halted.
+#[async_test]
+async fn saves_and_restores_hvs_apic_and_activity(driver: DefaultDriver) {
+    let fake = fake_hv_with_stage_b();
+    let (id, _partition, mut vps) = build_two_vps(&driver, &fake, false).await;
+    let mut processor = vps[0].bind().unwrap();
+    let mut access = processor.access_state(Vtl::Vtl0);
+    let topology = TopologyBuilder::new_x86().build(2).unwrap();
+    let vp_info = topology.vp_arch(VpIndex::BSP);
+    let mut registers = vp::Registers::at_reset(access.caps(), &vp_info);
+    registers.cr8 = 5;
+    access.set_registers(&registers).unwrap();
+    let mut activity = vp::Activity::at_reset(access.caps(), &vp_info);
+    activity.mp_state = vp::MpState::Halted;
+    activity.nmi_pending = true;
+    access.set_activity(&activity).unwrap();
+    let mut apic = vp::Apic::at_reset(access.caps(), &vp_info);
+    apic.registers[x86defs::apic::ApicRegister::ESR.0 as usize] = 0x40;
+
+    access.set_apic(&apic).unwrap();
+    assert_eq!(
+        fake.register(id, 0, RegisterName::APIC_BASE.0),
+        apic.apic_base.into()
+    );
+    assert_eq!(fake.register(id, 0, RegisterName::CR8.0), 5);
+    let state = processor.vp.apic_state().unwrap();
+    assert_eq!((state.apic_esr, state.apic_error_status), (0x40, 0));
+    assert_eq!(state.apic_irr[0], 1 << 2);
+    let mut access = processor.access_state(Vtl::Vtl0);
+    assert_eq!(access.apic().unwrap(), apic);
+    assert_eq!(access.activity().unwrap(), activity);
+    assert_eq!(
+        fake.register(id, 0, RegisterName::INTERNAL_ACTIVITY_STATE.0),
+        2
+    );
+}
+
+// Test: In a stage B partition, set VP 1's TSC deadline, and read it back.
+// Expected: hv keeps it, as its APIC's.
+#[async_test]
+async fn sets_and_gets_hvs_tsc_deadline(driver: DefaultDriver) {
+    let fake = fake_hv_with_stage_b();
+    let (id, _partition, mut vps) = build_two_vps(&driver, &fake, false).await;
+    let mut processor = vps[1].bind().unwrap();
+    let mut access = processor.access_state(Vtl::Vtl0);
+    let deadline = vp::TscDeadline { value: 0x1234 };
+
+    access.set_tsc_deadline(&deadline).unwrap();
+    assert_eq!(access.tsc_deadline().unwrap(), deadline);
+    assert_eq!(fake.register(id, 1, RegisterName::TSC_DEADLINE.0), 0x1234);
+}
