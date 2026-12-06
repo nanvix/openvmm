@@ -383,7 +383,8 @@ async fn request_yield_kicks_the_vps_thread(driver: DefaultDriver) {
     assert_eq!(processor.vp.immediate_exit().load(Ordering::Relaxed), 1);
 }
 
-/// A task's waker that asks the VP to yield as it wakes the task, as vmm_core's `VpWaker` does.
+/// A task's waker that, like vmm_core's `VpWaker`, asks the VP to yield when it's woken. The test
+/// polls the task itself, so there's no executor to notify.
 struct YieldingWaker(Arc<HvPartition>);
 
 impl Wake for YieldingWaker {
@@ -455,7 +456,7 @@ fn run_elsewhere(send: fn(Pthread) -> io::Result<()>) -> HvVpInner {
 }
 
 /// A VP's kick state, as if another thread dispatched the VP, whose kicks go through `send`.
-fn running_elsewhere(send: fn(Pthread) -> io::Result<()>) -> HvVpInner {
+fn dispatching_elsewhere(send: fn(Pthread) -> io::Result<()>) -> HvVpInner {
     let inner = run_elsewhere(send);
     inner.dispatching.store(true, Ordering::Relaxed);
     inner
@@ -512,7 +513,7 @@ fn retries_a_kick_that_the_kernel_couldnt_queue() {
             Ok(())
         }
     }
-    let inner = running_elsewhere(send);
+    let inner = dispatching_elsewhere(send);
     inner.request_yield();
     assert_eq!(SENT.load(Ordering::Relaxed), KICK_ATTEMPTS);
     inner.request_yield();
@@ -532,7 +533,7 @@ fn fails_fast_when_a_kick_cant_be_sent() {
     fn send(_thread: Pthread) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(libc::EPERM))
     }
-    running_elsewhere(send).request_yield();
+    dispatching_elsewhere(send).request_yield();
 }
 
 // Test: Run a VP that writes a byte to a port, reads a word from another, and triple faults.
