@@ -22,8 +22,8 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::task::Waker;
-use virt::NeedsYield;
 use virt::StopVp;
 use virt::VpHaltReason;
 use virt::VpIndex;
@@ -34,7 +34,12 @@ const KICK_ATTEMPTS: usize = 8;
 
 /// What other threads reach of a VP: they end its dispatch, and wake its task.
 pub(crate) struct HvVpInner {
-    needs_yield: NeedsYield,
+    /// Whether a yield was requested since the task last yielded, as `virt::NeedsYield` keeps
+    /// it, and which a thread about to dispatch the VP also reads ([`Self::begin_dispatch`]).
+    yield_requested: AtomicBool,
+    /// Whether the thread in `run_vp` dispatches the VP, or is about to: only then does a yield
+    /// request send the kick signal ([`Self::request_yield`]).
+    dispatching: AtomicBool,
     /// The thread in `run_vp`, which the kick signal targets.
     thread: RwLock<Option<Pthread>>,
     /// The waker of the task in `run_vp`.
@@ -44,8 +49,8 @@ pub(crate) struct HvVpInner {
     /// Stage B: whether the PIC raised its interrupt for the VP, through LINT0, since the last
     /// scan, which then asks hv for the interrupt window.
     pub(crate) pic: AtomicBool,
-    /// Whether a yield request's kick didn't reach the thread, which `needs_yield` doesn't tell
-    /// once it holds the request: the next request kicks again.
+    /// Whether a yield request's kick didn't reach the thread, which `yield_requested` doesn't
+    /// tell once it holds the request: the next request kicks again.
     unkicked: AtomicBool,
     /// Sends the kick signal to a thread: [`kick::send`], or a test's.
     send: fn(Pthread) -> io::Result<()>,
@@ -58,7 +63,8 @@ impl HvVpInner {
 
     fn with_send(send: fn(Pthread) -> io::Result<()>) -> Self {
         Self {
-            needs_yield: NeedsYield::new(),
+            yield_requested: AtomicBool::new(false),
+            dispatching: AtomicBool::new(false),
             thread: RwLock::new(None),
             waker: RwLock::new(None),
             scan: AtomicBool::new(false),
@@ -81,12 +87,52 @@ impl HvVpInner {
         }
     }
 
-    /// Ends the VP's dispatch soon, or its next one, so that its task yields:
-    /// `Partition::request_yield`.
+    /// Ends the VP's dispatch soon, or keeps its next one from starting, so that its task yields:
+    /// `Partition::request_yield`. Only a thread that dispatches the VP, or is about to, needs the
+    /// kick signal for that. Any other finds the request before it dispatches
+    /// ([`Self::begin_dispatch`]), and vmm_core's `VpWaker`, which asks for the yield, also wakes
+    /// the task; a signal would only interrupt the thread, with an IPI if it runs elsewhere.
     pub(crate) fn request_yield(&self) {
-        if self.needs_yield.request_yield() || self.unkicked.load(Ordering::Acquire) {
+        // SeqCst, as `begin_dispatch`'s store and load are. In the single total order of the
+        // four, either this load follows the thread's store, and sees the thread dispatching, or
+        // the thread's load follows this store, and sees the request before the run call.
+        let first = !self.yield_requested.swap(true, Ordering::SeqCst);
+        if (first || self.unkicked.load(Ordering::Acquire))
+            && self.dispatching.load(Ordering::SeqCst)
+        {
             self.kick();
         }
+    }
+
+    /// Yields to the executor once if a yield was requested since the task last did, as
+    /// `virt::NeedsYield::maybe_yield` does.
+    async fn maybe_yield(&self) {
+        poll_fn(|cx| {
+            if self.yield_requested.load(Ordering::Acquire) {
+                // The task runs again at once, from the top of its loop. Its waker, vmm_core's
+                // `VpWaker`, asks for a yield as it wakes the task, so the request goes after the
+                // wake, or the task would yield for its own wake's request without end.
+                cx.waker().wake_by_ref();
+                self.yield_requested.store(false, Ordering::Relaxed);
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await
+    }
+
+    /// Marks the thread as dispatching the VP until the result drops, so that a yield request
+    /// kicks it from now on, unless a request came first: then there's no result, and the thread
+    /// yields before it dispatches, since no kick reported that request.
+    fn begin_dispatch(&self) -> Option<Dispatch<'_>> {
+        // SeqCst: see `request_yield`.
+        self.dispatching.store(true, Ordering::SeqCst);
+        let dispatch = Dispatch(self);
+        if self.yield_requested.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(dispatch)
     }
 
     /// Sends the kick signal to the thread in `run_vp`, unless it's the calling thread.
@@ -181,6 +227,16 @@ impl HvProcessor<'_> {
     }
 }
 
+/// The thread's mark as dispatching the VP ([`HvVpInner::begin_dispatch`]), which it withdraws
+/// when it drops, even if the dispatch panics.
+struct Dispatch<'a>(&'a HvVpInner);
+
+impl Drop for Dispatch<'_> {
+    fn drop(&mut self) {
+        self.0.dispatching.store(false, Ordering::Release);
+    }
+}
+
 /// Records the thread that runs the VP, for kicks, with the kick signal unblocked, until `run_vp`
 /// ends.
 struct Running<'a> {
@@ -237,7 +293,7 @@ impl virt::Processor for HvProcessor<'_> {
         };
         let mut last_waker: Option<Waker> = None;
         loop {
-            inner.needs_yield.maybe_yield().await;
+            inner.maybe_yield().await;
             poll_fn(|cx| {
                 stop.check()?;
                 // Stored before the scan takes the flag, so that a wake after the scan finds it.
@@ -252,7 +308,14 @@ impl virt::Processor for HvProcessor<'_> {
             if self.end_dropped_pic_interrupt(&pic_ports).await {
                 continue;
             }
-            match kick::dispatch(self.vp) {
+            let outcome = {
+                // A yield request that came before the mark sent no kick: yield for it first.
+                let Some(_dispatch) = inner.begin_dispatch() else {
+                    continue;
+                };
+                kick::dispatch(self.vp)
+            };
+            match outcome {
                 Ok(DispatchOutcome::Exit) => self.handle_exit(&pic_ports).await?,
                 Ok(DispatchOutcome::Cancelled) => {}
                 Err(error) => return Err(dev.fatal_error(Error::Hv(error).into())),
