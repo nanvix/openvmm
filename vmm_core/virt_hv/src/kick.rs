@@ -3,7 +3,9 @@
 
 //! Kicks: a signal, `SIGRTMIN`, that ends the dispatch of the VP that the signaled thread runs, or
 //! its next dispatch if it isn't dispatching (hv's `docs/openvmm-integration.md`, "Threads,
-//! dispatch, and kicks"). This is `virt_kvm`'s protocol, over the run page's `immediate_exit`.
+//! dispatch, and kicks"). This is `virt_kvm`'s protocol, over the run page's `immediate_exit`. A
+//! yield request sends it only to a thread that dispatches its VP, or is about to
+//! (`HvVpInner::request_yield`): any other thread finds the request before it dispatches.
 
 // UNSAFETY: Registering the kick signal's handler, which sets an `immediate_exit` that a dispatch
 // publishes, and changing the thread's mask for the signal.

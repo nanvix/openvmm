@@ -35,11 +35,14 @@ use pal_async::async_test;
 use sparse_mmap::SparseMapping;
 use std::cell::RefCell;
 use std::io;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+use std::task::Context;
+use std::task::Waker;
 use std::time::Duration;
 use virt::BindProcessor;
 use virt::Partition;
@@ -403,14 +406,55 @@ async fn fails_cleanly_at_other_exits(driver: DefaultDriver) {
 }
 
 /// A VP's kick state, as if another thread ran the VP, whose kicks go through `send`.
-fn running_elsewhere(send: fn(Pthread) -> io::Result<()>) -> HvVpInner {
+fn run_elsewhere(send: fn(Pthread) -> io::Result<()>) -> HvVpInner {
     let inner = HvVpInner::with_send(send);
     *inner.thread.write() = Some(std::thread::spawn(Pthread::current).join().unwrap());
     inner
 }
 
-// Test: Ask a VP that another thread runs to yield twice while the kernel can't queue the kick
-//       signal (EAGAIN), and then twice more once it can.
+/// A VP's kick state, as if another thread dispatched the VP, whose kicks go through `send`.
+fn running_elsewhere(send: fn(Pthread) -> io::Result<()>) -> HvVpInner {
+    let inner = run_elsewhere(send);
+    inner.dispatching.store(true, Ordering::Relaxed);
+    inner
+}
+
+// Test: Ask a VP that another thread runs to yield while that thread doesn't dispatch it, as when
+//       the thread handles an exit or waits for a wake. Then have the thread start a dispatch, as
+//       it would right after the request found it not dispatching; let it yield, and start again.
+//       Ask the VP to yield during that dispatch, and once more after it.
+// Expected: The first request sends no kick, and the thread finds the request when it starts the
+//       dispatch, so it doesn't dispatch, and yields instead, which takes the request. Its second
+//       start dispatches, and the request during the dispatch kicks it. The request after the
+//       dispatch sends no kick: the task hasn't yielded yet, and its thread no longer dispatches.
+#[test]
+fn kicks_the_thread_only_while_it_dispatches() {
+    static SENT: AtomicUsize = AtomicUsize::new(0);
+    fn send(_thread: Pthread) -> io::Result<()> {
+        SENT.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    let inner = run_elsewhere(send);
+    inner.request_yield();
+    assert_eq!(SENT.load(Ordering::Relaxed), 0);
+    assert!(inner.begin_dispatch().is_none());
+    assert!(!inner.dispatching.load(Ordering::Relaxed));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut yielded = pin!(inner.maybe_yield());
+    assert!(yielded.as_mut().poll(&mut cx).is_pending());
+    assert!(yielded.as_mut().poll(&mut cx).is_ready());
+    let dispatch = inner.begin_dispatch();
+    assert!(dispatch.is_some());
+    inner.request_yield();
+    assert_eq!(SENT.load(Ordering::Relaxed), 1);
+    drop(dispatch);
+    assert!(!inner.dispatching.load(Ordering::Relaxed));
+    inner.request_yield();
+    assert_eq!(SENT.load(Ordering::Relaxed), 1);
+}
+
+// Test: Ask a VP that another thread dispatches to yield twice while the kernel can't queue the
+//       kick signal (EAGAIN), and then twice more once it can.
 // Expected: The first request tries the signal a bounded number of times. The second tries again,
 //       although the first latched the request, since no kick reached the thread. The third
 //       delivers the kick, and the fourth sends none, since the request stays latched.
@@ -437,8 +481,8 @@ fn retries_a_kick_that_the_kernel_couldnt_queue() {
     assert_eq!(SENT.load(Ordering::Relaxed), 2 * KICK_ATTEMPTS + 1);
 }
 
-// Test: Ask a VP that another thread runs to yield when the kick signal fails with an error other
-//       than EAGAIN.
+// Test: Ask a VP that another thread dispatches to yield when the kick signal fails with an error
+//       other than EAGAIN.
 // Expected: The request panics, rather than leave the VP running until its next exit.
 #[test]
 #[should_panic(expected = "failed to kick the VP's thread")]
