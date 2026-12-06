@@ -41,6 +41,9 @@ pub(crate) struct HvVpInner {
     waker: RwLock<Option<Waker>>,
     /// Whether [`Self::wake`] asked for a scan since the last one.
     scan: AtomicBool,
+    /// Stage B: whether the PIC raised its interrupt for the VP, through LINT0, since the last
+    /// scan, which then asks hv for the interrupt window.
+    pub(crate) pic: AtomicBool,
     /// Whether a yield request's kick didn't reach the thread, which `needs_yield` doesn't tell
     /// once it holds the request: the next request kicks again.
     unkicked: AtomicBool,
@@ -59,6 +62,7 @@ impl HvVpInner {
             thread: RwLock::new(None),
             waker: RwLock::new(None),
             scan: AtomicBool::new(false),
+            pic: AtomicBool::new(false),
             unkicked: AtomicBool::new(false),
             send,
         }

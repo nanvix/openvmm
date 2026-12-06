@@ -30,6 +30,7 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 use std::cmp::Ordering;
 use std::sync::Arc;
+use std::sync::atomic;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
@@ -95,6 +96,8 @@ pub(crate) struct ApicState {
     startup_suspend: bool,
     nmi_pending: bool,
     extint_pending: bool,
+    /// Stage B: hv reported the interrupt window open, at which the PIC's interrupt can go in.
+    window_open: bool,
     /// The PIC interrupt that the scan dropped, which the run loop then ends in the PIC.
     dropped_pic: Option<DroppedPicInterrupt>,
     /// Why hv didn't take the CR8 that a TPR write set, which fails the VP's next scan: the
@@ -149,13 +152,16 @@ impl Drop for PicsHeld {
 
 impl ApicState {
     /// The APIC of VP `vp`, at reset: in x2APIC mode if the partition's capabilities enable it
-    /// at reset. `hv` is the VP's HV#1 interface, if the partition has one.
+    /// at reset. `hv` is the VP's HV#1 interface, if the partition has one. In stage B, hv's APIC
+    /// takes the VP's interrupts, INIT, and SIPI, so this one stays idle, and never holds an AP
+    /// back.
     pub(crate) fn new(
         apics: &LocalApicSet,
         vp: &X86VpInfo,
         vmtime: VmTimeAccess,
         caps: &virt::PartitionCapabilities,
         hv: Option<ProcessorVtlHv>,
+        stage_b: bool,
     ) -> Result<Self, Error> {
         let mut apic = apics.add_apic(vp, false);
         if caps.x2apic_enabled {
@@ -167,9 +173,10 @@ impl ApicState {
             vp_info: *vp,
             vmtime,
             halted: false,
-            startup_suspend: !vp.base.is_bsp(),
+            startup_suspend: !stage_b && !vp.base.is_bsp(),
             nmi_pending: false,
             extint_pending: false,
+            window_open: false,
             dropped_pic: None,
             cr8_error: None,
             hv,
@@ -179,6 +186,11 @@ impl ApicState {
     /// Halts the VP, as HLT does, until it has an event.
     pub(crate) fn halt(&mut self) {
         self.halted = true;
+    }
+
+    /// Notes that hv's interrupt window opened, which in stage B lets the PIC's interrupt in.
+    pub(crate) fn open_window(&mut self) {
+        self.window_open = true;
     }
 }
 
@@ -259,7 +271,9 @@ impl virt::X86Partition for HvPartition {
 
 impl HvPartitionInner {
     /// Stage B: pulses LINT `lint` of VP `vp`'s APIC in hv, which delivers it as the pin's LVT
-    /// entry says.
+    /// entry says. A LINT0 pulse is the PIC's interrupt too, which hv leaves to the VMM where the
+    /// entry is ExtINT: the VP's thread asks hv for the interrupt window, which opens once the VP
+    /// can take it, and only while its APIC accepts the PIC's interrupts.
     fn pulse_lint(&self, vp: VpIndex, lint: u8) {
         let kind = match lint {
             0 => InterruptType::LOCAL_INT0,
@@ -287,6 +301,10 @@ impl HvPartitionInner {
                 error = &error as &dyn std::error::Error,
                 "hv refused a LINT pulse"
             );
+        }
+        if let (0, Some(inner)) = (lint, self.vps.get(vp.index() as usize)) {
+            inner.pic.store(true, atomic::Ordering::Release);
+            inner.wake();
         }
     }
 }
@@ -336,7 +354,9 @@ impl HvProcessor<'_> {
             let work = state.apic.scan(&mut state.vmtime, scan_irr);
             scan_irr = false;
             state.nmi_pending |= work.nmi;
-            state.extint_pending |= work.extint;
+            // In stage B, the PIC raises its interrupt through hv's LINT0 instead.
+            state.extint_pending |=
+                work.extint | self.inner.pic.swap(false, atomic::Ordering::Acquire);
             if work.init {
                 // INIT drops a pending NMI or ExtINT, as a reset does, the event that waits in the
                 // run page, and those that hv would deliver at the VP's next entry.
@@ -393,7 +413,14 @@ impl HvProcessor<'_> {
                     // The TPR doesn't mask ExtINT, whose vector the PIC gives once the VP can take
                     // it. A PIC with nothing left to deliver gives none, and raises LINT0 again
                     // for its next interrupt, as `virt_whp` expects too.
-                    if free && can_interrupt && interrupts_on {
+                    // In stage B, only hv knows whether the VP's APIC accepts the PIC's interrupt,
+                    // so the window's exit tells when the interrupt can go in.
+                    let can_take = if self.partition.stage_b {
+                        state.window_open
+                    } else {
+                        can_interrupt && interrupts_on
+                    };
+                    if free && can_take {
                         state.extint_pending = false;
                         let pics = self.partition.pics.hold(vp_index);
                         match dev.acknowledge_pic_interrupt() {
@@ -440,6 +467,7 @@ impl HvProcessor<'_> {
                 }
             }
 
+            state.window_open = false;
             // The run loop ends a dropped PIC interrupt before the VP runs or waits.
             if state.dropped_pic.is_some() {
                 return Poll::Ready(Ok(()));

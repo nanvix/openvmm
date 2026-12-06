@@ -364,7 +364,7 @@ async fn refuses_more_vps_than_hv_allows(driver: DefaultDriver) {
 }
 
 /// A fake hv as [`fake_hv`]'s that offers stage B, its own APICs for children.
-fn fake_hv_with_stage_b() -> FakeHv {
+pub(crate) fn fake_hv_with_stage_b() -> FakeHv {
     let fake = fake_hv();
     fake.set_info(libhv::uapi::Info {
         version: libhv::uapi::VERSION,
@@ -380,7 +380,7 @@ fn fake_hv_with_stage_b() -> FakeHv {
 
 /// Builds a two-VP partition on `fake`, whose backend keeps stage A as `keep_stage_a` says, and
 /// returns the fake's ID for it too.
-async fn build_two_vps(
+pub(crate) async fn build_two_vps(
     driver: &DefaultDriver,
     fake: &FakeHv,
     keep_stage_a: bool,
