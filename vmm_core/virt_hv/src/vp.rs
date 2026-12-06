@@ -108,9 +108,12 @@ impl HvVpInner {
     /// `virt::NeedsYield::maybe_yield` does.
     async fn maybe_yield(&self) {
         poll_fn(|cx| {
-            if self.yield_requested.swap(false, Ordering::Acquire) {
-                // The task runs again at once, from the top of its loop.
+            if self.yield_requested.load(Ordering::Acquire) {
+                // The task runs again at once, from the top of its loop. Its waker, vmm_core's
+                // `VpWaker`, asks for a yield as it wakes the task, so the request goes after the
+                // wake, or the task would yield for its own wake's request without end.
                 cx.waker().wake_by_ref();
+                self.yield_requested.store(false, Ordering::Relaxed);
                 Poll::Pending
             } else {
                 Poll::Ready(())

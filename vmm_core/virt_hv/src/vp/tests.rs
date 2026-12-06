@@ -42,6 +42,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::task::Context;
+use std::task::Poll;
+use std::task::Wake;
 use std::task::Waker;
 use std::time::Duration;
 use virt::BindProcessor;
@@ -379,6 +381,46 @@ async fn request_yield_kicks_the_vps_thread(driver: DefaultDriver) {
     ));
     let processor = binder.bind().unwrap();
     assert_eq!(processor.vp.immediate_exit().load(Ordering::Relaxed), 1);
+}
+
+/// A task's waker that asks the VP to yield as it wakes the task, as vmm_core's `VpWaker` does.
+struct YieldingWaker(Arc<HvPartition>);
+
+impl Wake for YieldingWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.request_yield(VpIndex::new(0));
+    }
+}
+
+// Test: Ask the VP to yield, and run it, with a triple fault scripted, from a task whose waker asks
+//       for a yield as it wakes the task, as vmm_core's `VpWaker` does.
+// Expected: The task yields once for the request, although its own wake renews it, then dispatches
+//       the VP, which triple faults, within a few polls.
+#[async_test]
+async fn yields_once_for_a_request_that_its_wake_renews(driver: DefaultDriver) {
+    let (fake, id, partition, mut binder) = one_vp(&driver).await;
+    let partition = Arc::new(partition);
+    let triple_fault = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
+    fake.on_run(id, 0, move |run| *run.message = triple_fault);
+    partition.request_yield(VpIndex::new(0));
+    let waker = Waker::from(Arc::new(YieldingWaker(partition.clone())));
+    let mut cx = Context::from_waker(&waker);
+    let source = StopVpSource::new();
+    let dev = Devices::default();
+    let mut processor = binder.bind().unwrap();
+    let mut running = pin!(processor.run_vp(source.checker(), &dev));
+    let reason = (0..4).find_map(|_| match running.as_mut().poll(&mut cx) {
+        Poll::Ready(Err(reason)) => Some(reason),
+        Poll::Pending => None,
+    });
+    assert!(matches!(
+        reason,
+        Some(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 })
+    ));
 }
 
 // Test: Run VPs whose dispatches end with an invalid register value, and with a message type that
