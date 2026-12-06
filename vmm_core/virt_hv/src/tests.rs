@@ -1,16 +1,25 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
+use crate::DEFAULT_KEEP_STAGE_A;
 use crate::Error;
 use crate::Hv;
 use crate::HvPartition;
 use crate::HvProcessorBinder;
 use guestmem::GuestMemory;
+use hvdef::Vtl;
+use libhv::VirtualInterrupt;
+use libhv::hv_abi::discovery::Features;
+use libhv::hv_abi::event::InterruptControl;
+use libhv::hv_abi::event::InterruptType;
+use libhv::hv_abi::hypercall::Status;
 use libhv::hv_abi::policy::CpuidEntry;
 use libhv_fake::FakeHv;
+use libhv_fake::VirtualInterruptCall;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 use std::cell::Cell;
+use std::io;
 use virt::CpuidLeaf;
 use virt::HvConfig;
 use virt::Hypervisor;
@@ -21,6 +30,7 @@ use virt::ProtoPartitionIsolation;
 use virt::VpHaltReason;
 use virt::VpIndex;
 use virt::io::CpuIo;
+use virt::irqcon::MsiRequest;
 use vm_topology::memory::MemoryLayout;
 use vm_topology::processor::ProcessorTopology;
 use vm_topology::processor::TopologyBuilder;
@@ -28,6 +38,7 @@ use vm_topology::processor::x86::X2ApicState;
 use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeKeeper;
 use vmcore::vmtime::VmTimeSource;
+use x86defs::apic::DeliveryMode;
 
 /// CPUID.01H:ECX's features that the tests use.
 const VMX: u32 = 1 << 5;
@@ -350,4 +361,122 @@ async fn refuses_more_vps_than_hv_allows(driver: DefaultDriver) {
 
     assert!(matches!(result, Err(Error::TooManyVps(2, 1))));
     assert!(fake.partitions().is_empty());
+}
+
+/// A fake hv as [`fake_hv`]'s that offers stage B, its own APICs for children.
+fn fake_hv_with_stage_b() -> FakeHv {
+    let fake = fake_hv();
+    fake.set_info(libhv::uapi::Info {
+        version: libhv::uapi::VERSION,
+        features: Features::APIC.0,
+        max_vps: 256,
+        gpa_width: 48,
+        max_partitions: 256,
+        tsc_frequency: 1_000_000_000,
+        ..Default::default()
+    });
+    fake
+}
+
+/// Builds a two-VP partition on `fake`, whose backend keeps stage A as `keep_stage_a` says, and
+/// returns the fake's ID for it too.
+async fn build_two_vps(
+    driver: &DefaultDriver,
+    fake: &FakeHv,
+    keep_stage_a: bool,
+) -> (u64, HvPartition, Vec<HvProcessorBinder>) {
+    let keeper = VmTimeKeeper::new(driver, VmTime::from_100ns(0));
+    let vmtime = keeper.builder().build(driver).await.unwrap();
+    let topology = TopologyBuilder::new_x86().build(2).unwrap();
+    let mut hv = test_hv(fake);
+    hv.set_keep_stage_a(keep_stage_a);
+    let (partition, vps) = build_from(hv, &vmtime, &topology, &[], None).unwrap();
+    let [id] = fake.partitions()[..] else {
+        panic!("one partition expected");
+    };
+    (id, partition, vps)
+}
+
+/// Asks `partition` for the interrupts that stage B sends to hv: a fixed, level-triggered MSI for
+/// APIC ID 1 with vector 41h, a pulse of VP 1's LINT1, and a SINT's interrupt with vector 52h for
+/// VP 0.
+fn interrupt(partition: &HvPartition) {
+    let msi = MsiRequest::new_x86(DeliveryMode::FIXED, 1, false, 0x41, true);
+    virt::Partition::request_msi(partition, Vtl::Vtl0, msi);
+    virt::X86Partition::pulse_lint(partition, VpIndex::new(1), Vtl::Vtl0, 1);
+    partition.inner.synic_interrupt(VpIndex::BSP, 0x52, false);
+}
+
+// Test: Build a two-VP partition on a fake hv that offers stage B, with the backend asked for it,
+//       and ask it for an MSI, a LINT1 pulse, and a SINT's interrupt.
+// Expected: hv's APICs take them: the MSI as it names its APIC, the pulse at VP 1's APIC ID, both
+//       through the destination-based call, and the SINT's through AssertInterrupt. Each VP's CPUID
+//       reports the TSC-deadline timer, which is hv's APIC's.
+#[async_test]
+async fn sends_a_stage_b_partitions_interrupts_to_hv(driver: DefaultDriver) {
+    let fake = fake_hv_with_stage_b();
+    let (id, partition, _vps) = build_two_vps(&driver, &fake, false).await;
+    for vp in [0, 1] {
+        assert_ne!(
+            entry(&fake.cpuid(id, vp), 1, 0).result.ecx & TSC_DEADLINE,
+            0
+        );
+    }
+    assert!(virt::Partition::caps(&partition).tsc_deadline);
+
+    interrupt(&partition);
+    let level = InterruptControl::LEVEL_TRIGGERED;
+    let taken = [
+        VirtualInterruptCall {
+            control: InterruptControl(u64::from(InterruptType::FIXED.0) | level),
+            destination: 1,
+            vector: 0x41,
+        },
+        VirtualInterruptCall {
+            control: InterruptControl(InterruptType::LOCAL_INT1.0.into()),
+            destination: 1,
+            vector: 0,
+        },
+    ];
+    assert_eq!(fake.virtual_interrupts(id), taken);
+    assert_eq!(fake.interrupts(id, 0), [(InterruptType::FIXED, 0x52)]);
+}
+
+// Test: Build a two-VP partition on a fake hv that offers stage B, with the backend's default, and
+//       ask it for the same interrupts.
+// Expected: it keeps stage A: the VMM's APICs take the interrupts, which never reach hv, and the
+//       VPs' CPUID hides the TSC-deadline timer.
+#[async_test]
+async fn keeps_stage_a_by_default(driver: DefaultDriver) {
+    let fake = fake_hv_with_stage_b();
+    let (id, partition, _vps) = build_two_vps(&driver, &fake, DEFAULT_KEEP_STAGE_A).await;
+    assert!(!partition.inner.stage_b);
+    assert_eq!(entry(&fake.cpuid(id, 0), 1, 0).result.ecx & TSC_DEADLINE, 0);
+    interrupt(&partition);
+    assert!(fake.virtual_interrupts(id).is_empty());
+    assert!(fake.interrupts(id, 0).is_empty());
+}
+
+// Test: Ask for stage B from a fake hv that offers it, with hvdrv refusing stage B's flag, as an
+//       hvdrv from before stage B does.
+// Expected: the backend creates the partition again in stage A, which hv's destination-based call
+//       refuses.
+#[test]
+fn falls_back_to_stage_a_where_hvdrv_refuses_stage_b() {
+    let fake = fake_hv_with_stage_b();
+    let mut hv = test_hv(&fake);
+    hv.set_keep_stage_a(false);
+    let info = hv.info().unwrap();
+    fake.fail_next(io::ErrorKind::InvalidInput, Status::SUCCESS);
+    let (child, stage_b) = hv.create_partition(&info).unwrap();
+    assert!(!stage_b);
+    let msi = VirtualInterrupt {
+        kind: InterruptType::FIXED,
+        level_triggered: false,
+        logical_destination: false,
+        destination: 0,
+        vector: 0x41,
+    };
+    let error = child.assert_virtual_interrupt(msi).unwrap_err();
+    assert_eq!(error.status(), Some(Status::FEATURE_UNAVAILABLE));
 }

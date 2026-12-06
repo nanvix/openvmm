@@ -163,12 +163,15 @@ fn keys(root: &dyn Fn(u32, u32) -> [u32; 4]) -> Vec<(u32, Option<u32>)> {
 }
 
 /// The partition's CPUID: what a child may get, then the VMM's leaves and the topology's over
-/// it, without the TSC-deadline mode, which the VMM's APIC lacks, and without x2APIC if the
-/// topology has none. It keeps the root's vendor and only what hv supports for children.
+/// it, and without x2APIC if the topology has none. It keeps the root's vendor and only what hv
+/// supports for children. The TSC-deadline mode is the APIC's: the VMM's APIC (stage A) lacks it,
+/// so the policy hides it, and hv's (`stage_b`) has it on every host, so the policy reports it,
+/// though hv's supported CPUID never does (hv's `docs/abi.md`, "Stage B").
 pub(crate) fn policy(
     supported: &Supported,
     vmm: &[CpuidLeaf],
     topology: &ProcessorTopology,
+    stage_b: bool,
 ) -> Result<CpuidLeafSet, Error> {
     let mut overlay: Vec<_> = vmm.iter().copied().map(keep_vendor).collect();
     virt::x86::topology::topology_cpuid(
@@ -192,6 +195,10 @@ pub(crate) fn policy(
         let subleaf = leaf.index.unwrap_or(0);
         let supported = supported.hv.result(leaf.function, subleaf, &[0; 4]);
         restrict(leaf.function, subleaf, &mut leaf.result, supported);
+        if stage_b && leaf.function == CpuidFunction::VersionAndFeatures.0 {
+            let deadline = VersionAndFeaturesEcx::new().with_tsc_deadline_tmr(true);
+            leaf.result[2] |= u32::from(deadline);
+        }
     }
     Ok(CpuidLeafSet::new(leaves))
 }

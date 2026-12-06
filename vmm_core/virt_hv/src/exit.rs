@@ -55,6 +55,12 @@ impl HvProcessor<'_> {
             Exit::InterruptionDeliverable(exit) => {
                 self.handle_interruption_deliverable(dev, exit).await
             }
+            // Stage B: hv completed the guest's EOI of a level-triggered vector, which the IOAPIC
+            // takes, as with the MSHV backend.
+            Exit::ApicEoi(exit) => {
+                dev.handle_eoi(exit.vector);
+                Ok(())
+            }
             Exit::UnrecoverableException(_) => Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }),
             Exit::InvalidVpRegisterValue(exit) => {
                 Err(dev.fatal_error(Error::InvalidVpRegisterValue(exit.vp.0).into()))
