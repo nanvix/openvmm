@@ -222,9 +222,17 @@ impl HvPartitionInner {
     }
 
     /// Requests a SINT's interrupt, `vector`, of VP `vp`'s APIC, and wakes the VP. In stage B, hv's
-    /// APIC takes it, without auto-EOI, which the HV#1 interface's leaves deprecate.
+    /// APIC takes it, without auto-EOI, which hv's APIC lacks and the HV#1 interface's leaves
+    /// deprecate: a guest that asks for it anyway gets the interrupt without it, and a warning.
     pub(crate) fn synic_interrupt(&self, vp: VpIndex, vector: u32, auto_eoi: bool) {
         if self.stage_b {
+            if auto_eoi {
+                tracelimit::warn_ratelimited!(
+                    vp = vp.index(),
+                    vector,
+                    "a SINT asks for auto-EOI, which hv's APIC lacks"
+                );
+            }
             let interrupt = Interrupt::Fixed(vector as u8);
             if let Err(error) = self.partition.assert_interrupt(vp.index(), interrupt) {
                 tracelimit::warn_ratelimited!(

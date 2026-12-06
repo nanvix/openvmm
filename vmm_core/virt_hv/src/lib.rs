@@ -112,7 +112,7 @@ pub struct Hv {
 pub const DEFAULT_PERIODIC_TIMER_FLOOR: Duration = Duration::ZERO;
 
 /// Whether children keep stage A by default where hv offers stage B: they do, until the backend
-/// takes all of stage B, so a partition gets stage B only when [`Hv::keep_stage_a`] asks for it.
+/// takes all of stage B, so a partition gets stage B only after `Hv::keep_stage_a(false)`.
 pub const DEFAULT_KEEP_STAGE_A: bool = true;
 
 impl Hv {
