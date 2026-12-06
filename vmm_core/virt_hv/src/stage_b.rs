@@ -1,0 +1,134 @@
+// Copyright(c) The Maintainers of Nanvix.
+// Licensed under the MIT License.
+
+//! Stage B's VP state, which hv keeps: the APIC, in hv's APIC state type and `ApicBase`, and the
+//! activity, in the TLFS internal activity register and the APIC state's pending NMI (hv's
+//! `docs/abi.md`, "Stage B: hv's APIC for children"). The APIC state is the TLFS
+//! `HV_X64_INTERRUPT_CONTROLLER_STATE`, which `virt`'s APIC registers convert as the MSHV backend
+//! uses them, but for the errors that no ESR write has latched yet: OpenVMM's saved state has no
+//! room for them, and the conversion fills them from the ESR, which would latch again errors that
+//! the guest has already read, so a restore sets them to zero.
+
+#[cfg(test)]
+mod tests;
+
+use crate::Error;
+use crate::vp::HvProcessor;
+use hvdef::HvX64InterruptControllerState;
+use libhv::hv_abi::register::RegisterName;
+use libhv::hv_abi::vp::InterruptControllerState;
+use virt::x86::vp;
+use virt::x86::vp::ApicRegisters;
+
+/// The internal activity register's bits: waiting for a SIPI, and halted.
+const STARTUP_SUSPEND: u128 = 1 << 0;
+const HALT_SUSPEND: u128 = 1 << 1;
+
+/// Copies an APIC state between hv-abi's layout and hvdef's, which are both the TLFS's.
+macro_rules! convert {
+    ($state:expr => $to:ident) => {{
+        let state = $state;
+        $to {
+            apic_id: state.apic_id,
+            apic_version: state.apic_version,
+            apic_ldr: state.apic_ldr,
+            apic_dfr: state.apic_dfr,
+            apic_spurious: state.apic_spurious,
+            apic_isr: state.apic_isr,
+            apic_tmr: state.apic_tmr,
+            apic_irr: state.apic_irr,
+            apic_esr: state.apic_esr,
+            apic_icr_high: state.apic_icr_high,
+            apic_icr_low: state.apic_icr_low,
+            apic_lvt_timer: state.apic_lvt_timer,
+            apic_lvt_thermal: state.apic_lvt_thermal,
+            apic_lvt_perfmon: state.apic_lvt_perfmon,
+            apic_lvt_lint0: state.apic_lvt_lint0,
+            apic_lvt_lint1: state.apic_lvt_lint1,
+            apic_lvt_error: state.apic_lvt_error,
+            apic_lvt_cmci: state.apic_lvt_cmci,
+            apic_error_status: state.apic_error_status,
+            apic_initial_count: state.apic_initial_count,
+            apic_counter_value: state.apic_counter_value,
+            apic_divide_configuration: state.apic_divide_configuration,
+            apic_remote_read: state.apic_remote_read,
+        }
+    }};
+}
+
+impl HvProcessor<'_> {
+    /// hv's APIC registers for the VP, with the pending NMI in IRR bit 2.
+    fn hv_apic_registers(&self) -> Result<ApicRegisters, Error> {
+        let state = self.vp.apic_state()?;
+        Ok(convert!(state => HvX64InterruptControllerState).into())
+    }
+
+    /// Sets hv's APIC registers for the VP, with the pending NMI in IRR bit 2.
+    fn set_hv_apic_registers(&self, registers: ApicRegisters) -> Result<(), Error> {
+        let mut state = HvX64InterruptControllerState::from(registers);
+        state.apic_error_status = 0;
+        Ok(self
+            .vp
+            .set_apic_state(&convert!(state => InterruptControllerState))?)
+    }
+
+    /// Stage B: the VP's APIC, without the pending NMI, which its activity holds.
+    pub(crate) fn hv_apic(&mut self) -> Result<vp::Apic, Error> {
+        let mut base = [0];
+        self.vp
+            .get_registers(&[RegisterName::APIC_BASE], &mut base)?;
+        let mut registers = self.hv_apic_registers()?;
+        registers.set_hv_apic_nmi_pending(false);
+        Ok(vp::Apic::new((base[0] as u64).into(), registers, [0; 8]))
+    }
+
+    /// Stage B: sets the VP's APIC, keeping its pending NMI. hv takes `ApicBase` first, whose mode
+    /// the APIC state must fit, and resets the TPR when the mode changes to or from disabled, so
+    /// CR8, which is the TPR's class, goes back afterwards.
+    pub(crate) fn set_hv_apic(&mut self, value: &vp::Apic) -> Result<(), Error> {
+        let mut cr8 = [0];
+        self.vp.get_registers(&[RegisterName::CR8], &mut cr8)?;
+        let nmi_pending = self.hv_apic_registers()?.hv_apic_nmi_pending();
+        let base = u128::from(value.apic_base);
+        self.vp.set_registers(&[RegisterName::APIC_BASE], &[base])?;
+        let mut registers = *value.registers();
+        registers.set_hv_apic_nmi_pending(nmi_pending);
+        self.set_hv_apic_registers(registers)?;
+        Ok(self.vp.set_registers(&[RegisterName::CR8], &cr8)?)
+    }
+
+    /// Stage B: the VP's activity state, and whether it has an NMI pending.
+    pub(crate) fn hv_activity(&mut self) -> Result<(vp::MpState, bool), Error> {
+        let mut activity = [0];
+        let names = [RegisterName::INTERNAL_ACTIVITY_STATE];
+        self.vp.get_registers(&names, &mut activity)?;
+        let mp_state = if activity[0] & STARTUP_SUSPEND != 0 {
+            vp::MpState::WaitForSipi
+        } else if activity[0] & HALT_SUSPEND != 0 {
+            vp::MpState::Halted
+        } else {
+            vp::MpState::Running
+        };
+        Ok((mp_state, self.hv_apic_registers()?.hv_apic_nmi_pending()))
+    }
+
+    /// Stage B: makes an NMI pending for the VP, or not, in its APIC state.
+    pub(crate) fn set_hv_nmi_pending(&mut self, pending: bool) -> Result<(), Error> {
+        let mut registers = self.hv_apic_registers()?;
+        if registers.hv_apic_nmi_pending() != pending {
+            registers.set_hv_apic_nmi_pending(pending);
+            self.set_hv_apic_registers(registers)?;
+        }
+        Ok(())
+    }
+}
+
+/// Stage B: the internal activity register's value for `mp_state`.
+pub(crate) fn activity_value(mp_state: vp::MpState) -> Result<u128, Error> {
+    Ok(match mp_state {
+        vp::MpState::Running => 0,
+        vp::MpState::WaitForSipi => STARTUP_SUSPEND,
+        vp::MpState::Halted => HALT_SUSPEND,
+        vp::MpState::Idle => return Err(Error::NotSupported),
+    })
+}

@@ -2,8 +2,9 @@
 // Licensed under the MIT License.
 
 //! A VP's state. hv keeps its registers, by their TLFS names, which `virt`'s state elements
-//! convert, and its XSAVE state, in the compacted format (hv's `docs/abi.md`, "VP state"). The
-//! VMM keeps the APIC and the halted and wait-for-SIPI states.
+//! convert, and its XSAVE state, in the compacted format (hv's `docs/abi.md`, "VP state"). In
+//! stage A, the VMM keeps the APIC and the halted and wait-for-SIPI states; in stage B, hv does
+//! (`stage_b.rs`).
 
 #[cfg(test)]
 mod tests;
@@ -110,10 +111,24 @@ impl vp::AccessVpState for &mut HvProcessor<'_> {
         Ok(self.partition.reload_tsc_offset()?)
     }
 
-    // The VMM's APIC has no TSC-deadline mode (the CPUID policy hides it); the HV#1 interface
-    // comes later; hv offers no nested virtualization.
+    // The TSC deadline is hv's APIC's, in stage B; the VMM's APIC has no TSC-deadline mode (the
+    // CPUID policy hides it in stage A).
+    fn tsc_deadline(&mut self) -> Result<vp::TscDeadline, Error> {
+        if !self.partition.stage_b {
+            return Err(Error::NotSupported);
+        }
+        self.get_register_state()
+    }
+
+    fn set_tsc_deadline(&mut self, value: &vp::TscDeadline) -> Result<(), Error> {
+        if !self.partition.stage_b {
+            return Err(Error::NotSupported);
+        }
+        self.set_register_state(value)
+    }
+
+    // The HV#1 interface comes later; hv offers no nested virtualization.
     unsupported_state! {
-        tsc_deadline, set_tsc_deadline, vp::TscDeadline;
         synic_msrs, set_synic_msrs, vp::SyntheticMsrs;
         synic_message_page, set_synic_message_page, vp::SynicMessagePage;
         synic_event_flags_page, set_synic_event_flags_page, vp::SynicEventFlagsPage;
@@ -122,7 +137,8 @@ impl vp::AccessVpState for &mut HvProcessor<'_> {
         nested_state, set_nested_state, vp::NestedState;
     }
 
-    // The VMM's APIC holds the VP's activity and its APIC state.
+    // The VMM's APIC holds the VP's activity and its APIC state in stage A, and hv's in stage B
+    // (`stage_b.rs`).
     fn activity(&mut self) -> Result<vp::Activity, Error> {
         self.save_activity()
     }
@@ -132,10 +148,16 @@ impl vp::AccessVpState for &mut HvProcessor<'_> {
     }
 
     fn apic(&mut self) -> Result<vp::Apic, Error> {
+        if self.partition.stage_b {
+            return self.hv_apic();
+        }
         Ok(self.save_apic())
     }
 
     fn set_apic(&mut self, value: &vp::Apic) -> Result<(), Error> {
+        if self.partition.stage_b {
+            return self.set_hv_apic(value);
+        }
         self.restore_apic(value)
     }
 

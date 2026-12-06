@@ -22,6 +22,7 @@ mod hypercall;
 mod kick;
 mod memory;
 mod msr;
+mod stage_b;
 mod state;
 mod vp;
 
@@ -37,6 +38,7 @@ use inspect::Inspect;
 use libhv::hv_abi::discovery::Features;
 use libhv::hv_abi::partition::CreatePartitionInput;
 use libhv::hv_abi::partition::Property;
+use libhv::hv_abi::register::RegisterName;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -304,6 +306,11 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
         for vp_info in topology.vps_arch() {
             let index = vp_info.base.vp_index.index();
             let vp = self.partition.create_vp(index)?;
+            // hv's APIC, in stage B, takes the VP's APIC ID in setup.
+            if self.stage_b {
+                let apic_id = vp_info.apic_id.into();
+                vp.set_registers(&[RegisterName::INITIAL_APIC_ID], &[apic_id])?;
+            }
             vp.set_cpuid(&cpuid::vp_entries(&cpuid, &vp_info))?;
             let vmtime = self.config.vmtime.access(format!("vp-{index}"));
             let vp_hv = hv.as_ref().map(|hv| hv.add_vp(vp_info.base.vp_index));

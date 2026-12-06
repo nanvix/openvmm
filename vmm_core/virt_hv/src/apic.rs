@@ -14,6 +14,7 @@ mod tests;
 use crate::Error;
 use crate::HvPartition;
 use crate::HvPartitionInner;
+use crate::stage_b;
 use crate::vp::HvProcessor;
 use hv1_emulator::hv::ProcessorVtlHv;
 use hvdef::Vtl;
@@ -686,16 +687,22 @@ impl HvProcessor<'_> {
             return Err(Error::NotSupported);
         }
         let interrupt_state = page.registers.interrupt_state.0;
-        let state = &*self.apic;
-        Ok(vp::Activity {
-            mp_state: if state.startup_suspend {
+        let (mp_state, nmi_pending) = if self.partition.stage_b {
+            self.hv_activity()?
+        } else {
+            let state = &*self.apic;
+            let mp_state = if state.startup_suspend {
                 vp::MpState::WaitForSipi
             } else if state.halted {
                 vp::MpState::Halted
             } else {
                 vp::MpState::Running
-            },
-            nmi_pending: state.nmi_pending,
+            };
+            (mp_state, state.nmi_pending)
+        };
+        Ok(vp::Activity {
+            mp_state,
+            nmi_pending,
             nmi_masked: interrupt_state & InterruptState::NMI_MASKED != 0,
             interrupt_shadow: interrupt_state & InterruptState::INTERRUPT_SHADOW != 0,
             pending_event: None,
@@ -729,10 +736,21 @@ impl HvProcessor<'_> {
             interruption,
             exception,
             debug,
+            RegisterName::INTERNAL_ACTIVITY_STATE,
         ];
-        let values = [u128::from(interrupt_state), 0, 0, 0];
-        self.vp.set_registers(&names, &values)?;
+        let activity = if self.partition.stage_b {
+            stage_b::activity_value(value.mp_state)?
+        } else {
+            0
+        };
+        let values = [u128::from(interrupt_state), 0, 0, 0, activity];
+        // In stage B, hv keeps the activity, which the VMM's APIC keeps in stage A.
+        let count = if self.partition.stage_b { 5 } else { 4 };
+        self.vp.set_registers(&names[..count], &values[..count])?;
         self.vp.run_page().control.injection = PendingInterruption::default();
+        if self.partition.stage_b {
+            return self.set_hv_nmi_pending(value.nmi_pending);
+        }
         let state = &mut *self.apic;
         (state.startup_suspend, state.halted) = (startup_suspend, halted);
         state.nmi_pending = value.nmi_pending;
