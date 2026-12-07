@@ -3,6 +3,9 @@
 
 //! Bounded local outcome reporting for direct microVM runs.
 
+use super::completion::{
+    CaptureCompletion, CaptureNotifications, FileIdentity, ProducerReference, UpperIdentity,
+};
 use crate::cli_args::Options;
 use crate::cli_args::microvm::MachineProfileCli;
 use crate::cli_args::microvm::MicrovmLifecycleCli;
@@ -14,6 +17,8 @@ use serde::Serialize;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Serialize)]
 struct MicrovmOutcomeReport {
@@ -23,6 +28,16 @@ struct MicrovmOutcomeReport {
     outcome: Outcome,
     network_policy: NetworkPolicyOutcome,
     teardown: TeardownOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retirement: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    producer: Option<ProducerReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    a_raw_mono_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_directory: Option<FileIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uppers: Option<std::collections::BTreeMap<&'static str, UpperIdentity>>,
 }
 
 #[derive(Serialize)]
@@ -42,15 +57,15 @@ struct NetworkPolicyOutcome {
     host_loopback: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 struct TeardownOutcome {
-    guest_workload_stopped: bool,
-    vm_stopped: bool,
-    openvmm_process_terminated: bool,
-    virtiofs_released: bool,
-    network_released: bool,
-    temporary_storage_removed: bool,
-    control_channels_closed: bool,
+    guest_workload_stopped: Option<bool>,
+    vm_stopped: Option<bool>,
+    openvmm_process_terminated: Option<bool>,
+    virtiofs_released: Option<bool>,
+    network_released: Option<bool>,
+    temporary_storage_removed: Option<bool>,
+    control_channels_closed: Option<bool>,
 }
 
 pub(crate) struct MicrovmReportPlan {
@@ -63,6 +78,7 @@ pub(crate) struct MicrovmReportPlan {
     allow_rule_count: usize,
     deny_rule_count: usize,
     host_loopback: &'static str,
+    pending_written: AtomicBool,
 }
 
 impl MicrovmReportPlan {
@@ -162,10 +178,14 @@ impl MicrovmReportPlan {
             allow_rule_count,
             deny_rule_count,
             host_loopback,
+            pending_written: AtomicBool::new(false),
         }))
     }
 
-    pub(crate) fn write(self, result: &anyhow::Result<i32>) -> anyhow::Result<()> {
+    pub(crate) fn write(&self, result: &anyhow::Result<i32>) -> anyhow::Result<()> {
+        if self.pending_written.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let teardown_failure = result
             .as_ref()
             .err()
@@ -191,8 +211,8 @@ impl MicrovmReportPlan {
         );
         let report = MicrovmOutcomeReport {
             schema_version: 1,
-            instance_id: self.instance_id,
-            backend: self.backend,
+            instance_id: self.instance_id.clone(),
+            backend: self.backend.clone(),
             outcome: Outcome {
                 operation: self.operation,
                 category,
@@ -207,15 +227,21 @@ impl MicrovmReportPlan {
                 host_loopback: self.host_loopback,
             },
             teardown: TeardownOutcome {
-                guest_workload_stopped: teardown.vm_worker_stopped,
-                vm_stopped: teardown.vm_worker_stopped,
-                openvmm_process_terminated: true,
-                virtiofs_released: teardown.vm_worker_stopped,
-                network_released: teardown.vm_worker_stopped,
-                temporary_storage_removed: true,
-                control_channels_closed: teardown.vm_worker_stopped
-                    && teardown.auxiliary_workers_stopped,
+                guest_workload_stopped: Some(teardown.vm_worker_stopped),
+                vm_stopped: Some(teardown.vm_worker_stopped),
+                openvmm_process_terminated: Some(true),
+                virtiofs_released: Some(teardown.vm_worker_stopped),
+                network_released: Some(teardown.vm_worker_stopped),
+                temporary_storage_removed: Some(true),
+                control_channels_closed: Some(
+                    teardown.vm_worker_stopped && teardown.auxiliary_workers_stopped,
+                ),
             },
+            retirement: None,
+            producer: None,
+            a_raw_mono_ns: None,
+            raw_directory: None,
+            uppers: None,
         };
         // `tempfile` publishes the report with Win32 functions that take a path
         // beyond the legacy MAX_PATH limits only in its extended-length form.
@@ -223,7 +249,7 @@ impl MicrovmReportPlan {
         let path = pal::windows::fs::extended_length_path(&self.path)
             .context("failed to resolve the microVM report path")?;
         #[cfg(not(windows))]
-        let path = self.path;
+        let path = self.path.clone();
         let parent = path.parent().unwrap_or(Path::new("."));
         let mut temporary = tempfile::NamedTempFile::new_in(parent)
             .context("failed to create the microVM report staging file")?;
@@ -243,6 +269,85 @@ impl MicrovmReportPlan {
             .context("failed to publish the microVM report")?;
         Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn write_pending(&self, completion: &CaptureCompletion) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.pending_written.load(Ordering::Acquire),
+            "sealed report was already published"
+        );
+        anyhow::ensure!(
+            self.operation == "capture",
+            "sealed report requires a capture operation"
+        );
+        let report = MicrovmOutcomeReport {
+            schema_version: 1,
+            instance_id: self.instance_id.clone(),
+            backend: self.backend.clone(),
+            outcome: Outcome {
+                operation: "capture",
+                category: "success",
+                status_code: 0,
+            },
+            network_policy: NetworkPolicyOutcome {
+                status: if self.policy_requested {
+                    "applied"
+                } else {
+                    "not-requested"
+                },
+                status_code: 0,
+                mode: self.policy_mode,
+                allow_rule_count: self.allow_rule_count,
+                deny_rule_count: self.deny_rule_count,
+                host_loopback: self.host_loopback,
+            },
+            teardown: TeardownOutcome::default(),
+            retirement: Some("pending"),
+            producer: Some(completion.producer.clone()),
+            a_raw_mono_ns: Some(completion.a_raw_mono_ns),
+            raw_directory: Some(completion.raw_directory.clone()),
+            uppers: Some(completion.uppers.clone()),
+        };
+        let mut bytes = serde_json::to_vec_pretty(&report)?;
+        bytes.push(b'\n');
+        anyhow::ensure!(bytes.len() <= 4096, "sealed report exceeds its bound");
+        publish_pending_report(&self.path, &bytes)?;
+        self.pending_written.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn publish_pending_report(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let parent = path.parent().context("sealed report has no parent")?;
+    let directory = std::fs::File::open(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    let (file, temporary) = temporary.into_parts();
+    let temporary = temporary
+        .keep()
+        .context("failed to disarm report staging cleanup")?;
+    let result = pal::unix::fs::rename_no_replace_at(
+        &directory,
+        Path::new(
+            temporary
+                .file_name()
+                .context("report staging name is missing")?,
+        ),
+        &directory,
+        Path::new(
+            path.file_name()
+                .context("report destination name is missing")?,
+        ),
+    );
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error).context("failed to publish sealed report without replacement");
+    }
+    // The rename is the last namespace operation. This same-boot report needs
+    // no fsync, and the remaining plain descriptors only close.
+    drop(file);
+    Ok(())
 }
 
 fn validate_destination(path: &Path) -> anyhow::Result<()> {
@@ -284,10 +389,28 @@ pub(crate) fn validate_early_options(opt: &Options) -> anyhow::Result<()> {
 
 /// Runs the VM control process and, when requested, writes the bounded microVM
 /// outcome report after the run completes.
-pub(crate) async fn run_control(driver: &DefaultDriver, opt: Options) -> anyhow::Result<i32> {
-    let Some(report) = MicrovmReportPlan::from_options(&opt)? else {
-        return crate::run_control(driver, opt).await;
+pub(crate) async fn run_control(
+    driver: &DefaultDriver,
+    opt: Options,
+    pidfile: Option<crate::pidfile::PidfileRetention>,
+) -> anyhow::Result<i32> {
+    let report = MicrovmReportPlan::from_options(&opt)?;
+    let mut notifications = match CaptureNotifications::from_options(&opt) {
+        Ok(notifications) => notifications,
+        Err(error) => {
+            let result = Err(error);
+            if let Some(report) = report {
+                report.write(&result)?;
+            }
+            return result;
+        }
     };
+    notifications.pidfile = pidfile;
+    let Some(report) = report else {
+        return crate::run_control(driver, opt, notifications).await;
+    };
+    let report = Arc::new(report);
+    notifications.report = Some(Arc::clone(&report));
     let mut mesh = match VmmMesh::new(&driver, opt.single_process) {
         Ok(mesh) => Some(mesh),
         Err(error) => {
@@ -296,7 +419,7 @@ pub(crate) async fn run_control(driver: &DefaultDriver, opt: Options) -> anyhow:
             return result;
         }
     };
-    let result = crate::run_control_inner(driver, &mut mesh, opt).await;
+    let result = crate::run_control_inner(driver, &mut mesh, opt, notifications).await;
     // If setup failed before the mesh was handed to the controller, shut it
     // down so the child host process exits cleanly without noisy logs.
     if let Some(mesh) = mesh {
@@ -333,12 +456,73 @@ mod tests {
             allow_rule_count: 2,
             deny_rule_count: 1,
             host_loopback: "deny",
+            pending_written: AtomicBool::new(false),
         }
     }
 
     fn read_report(path: &Path) -> Value {
         serde_json::from_str(&fs_err::read_to_string(path).expect("the report should be readable"))
             .expect("the report should be valid JSON")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_capture_preserves_all_sections_and_is_not_rewritten_after_teardown_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let capture = directory.path().join("capture");
+        std::fs::create_dir(&capture).unwrap();
+        std::fs::write(capture.join("memory.bin"), vec![0x51; 4096]).unwrap();
+        let info = CaptureCompletion::from_published(&capture).unwrap();
+        let path = directory.path().join("outcome.json");
+        let mut plan = test_plan(path.clone());
+        plan.operation = "capture";
+        plan.backend = "kvm".to_owned();
+        plan.write_pending(&info).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let report = read_report(&path);
+        assert_eq!(report.as_object().unwrap().len(), 11);
+        assert_eq!(
+            report["outcome"],
+            serde_json::json!({"operation":"capture","category":"success","status_code":0})
+        );
+        assert_eq!(report["retirement"], "pending");
+        assert_eq!(report["teardown"].as_object().unwrap().len(), 7);
+        assert!(
+            report["teardown"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(Value::is_null)
+        );
+        assert_eq!(report["network_policy"].as_object().unwrap().len(), 6);
+        assert_eq!(report["producer"]["pid"], std::process::id());
+        let result = Err(anyhow::Error::new(MicrovmTeardownError(
+            MicrovmTeardownStatus {
+                vm_worker_stopped: false,
+                auxiliary_workers_stopped: false,
+            },
+        )));
+        plan.write(&result).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_report_rename_never_replaces_an_existing_report_or_leaves_a_staging_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let capture = directory.path().join("capture");
+        std::fs::create_dir(&capture).unwrap();
+        std::fs::write(capture.join("memory.bin"), vec![0x51; 4096]).unwrap();
+        let info = CaptureCompletion::from_published(&capture).unwrap();
+        let path = directory.path().join("outcome.json");
+        let mut plan = test_plan(path.clone());
+        plan.operation = "capture";
+        std::fs::write(&path, b"previous report").unwrap();
+        assert!(plan.write_pending(&info).is_err());
+        assert!(!plan.pending_written.load(Ordering::Acquire));
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous report");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
     }
 
     #[test]

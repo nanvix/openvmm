@@ -3,6 +3,7 @@
 
 //! MicroVM machine profile support for the OpenVMM entry point.
 
+pub(crate) mod completion;
 mod config;
 mod console;
 mod filesystem;

@@ -385,6 +385,12 @@ pub struct MicrovmCli {
     #[clap(long, value_name = "DIR")]
     pub snapshot_destination: Option<PathBuf>,
 
+    /// Write one sealed-publication JSON line to an inherited pipe (Linux only).
+    #[cfg(target_os = "linux")]
+    #[clap(long, value_name = "FD", requires = "snapshot_destination",
+        value_parser = clap::value_parser!(i32).range(3..))]
+    pub snapshot_completion_fd: Option<i32>,
+
     /// pause snapshot publication before its final rename (testing only)
     #[clap(
         long,

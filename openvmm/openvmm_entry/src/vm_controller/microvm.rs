@@ -66,6 +66,7 @@ pub(crate) struct MicrovmController {
     /// Durable instance claim and inode locks, retained through worker teardown.
     pub(crate) claimed_snapshot: Option<openvmm_helpers::snapshot::restore::ClaimedSnapshot>,
     pub(crate) single_process: bool,
+    pub(crate) notifications: crate::microvm::completion::CaptureNotifications,
     pub(crate) _sealed_files: Vec<openvmm_defs::worker::CloseOnly<std::fs::File>>,
     pub(crate) _sealed_claim: Option<
         openvmm_defs::worker::CloseOnly<openvmm_helpers::snapshot::restore::ClaimedSnapshot>,
@@ -731,7 +732,8 @@ impl SnapshotBoundaryController<'_> {
                         self.vm_rpc
                             .call_failable(VmRpc::SealSnapshotCaptureFiles, ())
                             .await?;
-                        self.microvm.seal_local_capture_files(destination)
+                        self.microvm.seal_local_capture_files(destination)?;
+                        self.microvm.notifications.notify(destination)
                     }
                     .await;
                     if let Err(error) = sealed {

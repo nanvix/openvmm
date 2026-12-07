@@ -6,7 +6,8 @@
 //! On Unix, the pidfile is held open with an exclusive `flock` lock for
 //! the lifetime of the [`Pidfile`] guard. If the process crashes, the
 //! kernel releases the lock, and the stale file can be detected by
-//! attempting to acquire the lock. The file is deleted on [`Drop`].
+//! attempting to acquire the lock. The file is deleted on [`Drop`] unless a
+//! sealed capture transferred its pathname cleanup to the caller.
 //!
 //! On Windows, the pidfile is opened with `FILE_FLAG_DELETE_ON_CLOSE` and
 //! shared read access (but not write or delete), so the OS removes it
@@ -15,6 +16,8 @@
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Error returned by [`Pidfile::new`].
 #[derive(Debug, thiserror::Error)]
@@ -41,9 +44,24 @@ pub struct Pidfile {
     #[cfg(unix)]
     path: PathBuf,
     _file: std::fs::File,
+    retain_namespace: Arc<AtomicBool>,
+}
+
+/// Disarms pathname cleanup without releasing the running producer's pidfile lock.
+#[derive(Clone, Debug)]
+pub(crate) struct PidfileRetention(Arc<AtomicBool>);
+
+impl PidfileRetention {
+    pub(crate) fn keep_namespace(&self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 impl Pidfile {
+    pub(crate) fn retention(&self) -> PidfileRetention {
+        PidfileRetention(Arc::clone(&self.retain_namespace))
+    }
+
     /// Create a new pidfile at `path` containing the current process ID.
     ///
     /// Returns [`PidfileError::Locked`] if another process already holds
@@ -103,6 +121,7 @@ impl Pidfile {
         Ok(Self {
             path: path.to_owned(),
             _file: file,
+            retain_namespace: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -149,7 +168,10 @@ impl Pidfile {
             file: path.to_owned(),
             error: e,
         })?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: file,
+            retain_namespace: Arc::new(AtomicBool::new(false)),
+        })
     }
 }
 
@@ -159,7 +181,9 @@ impl Drop for Pidfile {
         // Best-effort removal. The flock is released automatically when
         // the file is closed (which happens when `_file` is dropped after
         // this).
-        let _ = std::fs::remove_file(&self.path);
+        if !self.retain_namespace.load(Ordering::Acquire) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -168,6 +192,24 @@ impl Drop for Pidfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test_with_tracing::test]
+    fn sealed_pidfile_keeps_its_name_and_lock_until_producer_teardown() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("producer.pid");
+        let producer = Pidfile::new(&path).unwrap();
+        producer.retention().keep_namespace();
+        assert!(matches!(
+            Pidfile::new(&path),
+            Err(PidfileError::Locked { .. })
+        ));
+        drop(producer);
+        assert!(path.exists(), "sealed teardown must perform no unlink");
+        let next = Pidfile::new(&path).unwrap();
+        drop(next);
+        assert!(!path.exists(), "ordinary pidfile cleanup is unchanged");
+    }
 
     #[test]
     fn pidfile_contains_pid() {

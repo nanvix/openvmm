@@ -116,6 +116,7 @@ pub(crate) struct MicrovmLaunch {
     claimed_snapshot: Option<openvmm_helpers::snapshot::restore::ClaimedSnapshot>,
     cold_memory_copy: Option<openvmm_defs::worker::ColdMemoryCopyBacking>,
     copy_pause_requested: bool,
+    notifications: super::completion::CaptureNotifications,
 }
 
 impl MicrovmLaunch {
@@ -280,6 +281,7 @@ impl MicrovmLaunch {
             claimed_snapshot: None,
             cold_memory_copy: None,
             copy_pause_requested: opt.microvm.x_snapshot_memory_copy_pause.is_some(),
+            notifications: Default::default(),
         })
     }
 
@@ -288,6 +290,13 @@ impl MicrovmLaunch {
         lease: Option<openvmm_helpers::snapshot::restore::ClaimedSnapshot>,
     ) {
         self.claimed_snapshot = lease;
+    }
+
+    pub(crate) fn set_capture_notifications(
+        &mut self,
+        notifications: super::completion::CaptureNotifications,
+    ) {
+        self.notifications = notifications;
     }
 
     /// Duplicates the exact RAM handle used for guest-requested snapshot
@@ -541,6 +550,7 @@ impl MicrovmLaunch {
             _private_scratch_dir: self.restore.private_scratch_dir,
             claimed_snapshot: self.claimed_snapshot,
             single_process: opt.single_process,
+            notifications: self.notifications,
             ..Default::default()
         }
     }

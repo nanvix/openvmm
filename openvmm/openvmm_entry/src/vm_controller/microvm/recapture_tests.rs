@@ -28,6 +28,56 @@ const LAST_BYTE: u8 = 0xe7;
 
 #[cfg(target_os = "linux")]
 #[test]
+fn qualified_capture_publishes_pending_success_before_its_termination_action() {
+    use crate::microvm::report::MicrovmReportPlan;
+    use std::sync::Arc;
+    if !capture_pidfds_available() {
+        return;
+    }
+    for fault in [CaptureFault::None, CaptureFault::RejectSeal] {
+        let fixture = RecaptureFixture::new(Some(SnapshotTierCli::WorkloadStart), false, None);
+        let report_path = fixture.directory.path().join("outcome.json");
+        let mut options = fixture.options();
+        options.single_process = true;
+        options.microvm.snapshot_destination = Some(fixture.directory.path().join("B"));
+        options.microvm.microvm_report = Some(report_path.clone());
+        let report = Arc::new(MicrovmReportPlan::from_options(&options).unwrap().unwrap());
+        let mut controller = restored_controller_with_options(&fixture, options);
+        controller.notifications.report = Some(Arc::clone(&report));
+        let (action, _) = block_on(capture(
+            &mut controller,
+            fixture.manifest.memory_size_bytes,
+            next_capture(&fixture),
+            fault,
+        ));
+        if fault == CaptureFault::None {
+            assert!(matches!(
+                action,
+                GuestSnapshotAction::Terminate { exit_code: 0 }
+            ));
+            let before = std::fs::read(&report_path).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&before).unwrap();
+            assert_eq!(value["retirement"], "pending");
+            assert_eq!(value["producer"]["pid"], std::process::id());
+            report
+                .write(&Err(anyhow::anyhow!("injected later teardown failure")))
+                .unwrap();
+            assert_eq!(std::fs::read(&report_path).unwrap(), before);
+        } else {
+            assert!(matches!(
+                action,
+                GuestSnapshotAction::Terminate { exit_code: 1 }
+            ));
+            assert!(
+                !report_path.exists(),
+                "a rejected seal must not acknowledge publication"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn qualified_publication_seals_worker_before_retaining_controller_files_close_only() {
     if !capture_pidfds_available() {
         return;

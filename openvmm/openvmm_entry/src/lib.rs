@@ -2937,7 +2937,8 @@ fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> 
         }
     }
 
-    DefaultPool::run_with(async |driver| microvm::report::run_control(&driver, opt).await)
+    let pidfile = pidfile_guard.as_ref().map(pidfile::Pidfile::retention);
+    DefaultPool::run_with(async |driver| microvm::report::run_control(&driver, opt, pidfile).await)
 }
 
 fn new_hvsock_service_id(port: u32) -> Guid {
@@ -2949,9 +2950,13 @@ fn new_hvsock_service_id(port: u32) -> Guid {
     }
 }
 
-async fn run_control(driver: &DefaultDriver, opt: Options) -> anyhow::Result<i32> {
+async fn run_control(
+    driver: &DefaultDriver,
+    opt: Options,
+    notifications: microvm::completion::CaptureNotifications,
+) -> anyhow::Result<i32> {
     let mut mesh = Some(VmmMesh::new(&driver, opt.single_process)?);
-    let result = run_control_inner(driver, &mut mesh, opt).await;
+    let result = run_control_inner(driver, &mut mesh, opt, notifications).await;
     // If setup failed before the mesh was handed to the controller, shut it
     // down so the child host process exits cleanly without noisy logs.
     if let Some(mesh) = mesh {
@@ -2964,6 +2969,7 @@ async fn run_control_inner(
     driver: &DefaultDriver,
     mesh_slot: &mut Option<VmmMesh>,
     mut opt: Options,
+    notifications: microvm::completion::CaptureNotifications,
 ) -> anyhow::Result<i32> {
     let mesh = mesh_slot.as_ref().unwrap();
     let mut restore = snapshot_restore::SnapshotRestore::open(&opt)?;
@@ -2976,6 +2982,7 @@ async fn run_control_inner(
         std::mem::take(&mut resources.microvm),
         microvm_restore,
     )?;
+    microvm.set_capture_notifications(notifications);
 
     let mut vnc_worker = None;
     if opt.gfx || opt.vnc.vnc {

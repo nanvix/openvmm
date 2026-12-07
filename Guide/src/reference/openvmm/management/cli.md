@@ -413,8 +413,9 @@ describes the source definitions.
   endpoint failed, is saved in the snapshot and written by the restored VM.
   A request with no configured destination is ignored and the guest
   continues. Capture requires 1, 2, 4, or 8 vCPUs and KVM, MSHV, or WHP.
-  Cold capture requires file-backed RAM. Automatic Linux/KVM backing is private
-  and overlaid in place at capture; MSHV/WHP automatic and explicit files remain
+  Automatic Linux/KVM cold RAM is worker-local memfd RAM copied out at capture;
+  direct-claimed restored RAM is privately mapped and overlaid at recapture.
+  MSHV/WHP automatic and explicit files remain
   shared, with their existing mapped flush. Sandbox block
   media must be cached regular raw files with nonzero 512-byte-aligned geometry.
   An attached virtio console saves accepted but undelivered input and the offset
@@ -450,6 +451,17 @@ describes the source definitions.
   publish `scratch.img`. `/sbin/nvx-snapshot --fresh-scratch` is for a
   pre-mount boundary and records that restore must supply a fresh scratch,
   or declare it absent with `--restore-absent-scratch`.
+* `--snapshot-completion-fd <FD>`: On Linux, send one durable-publication
+  acknowledgement to an inherited writable pipe descriptor numbered at least 3.
+  Requires `--snapshot-destination`. With single-process KVM and memfd cold
+  copy-out, claimed-private overlay, or reusable RAM export, completion is a
+  compact UTF-8 JSON line (`event: "capture-sealed"`) written atomically within
+  `PIPE_BUF`. The record contains absolute `CLOCK_MONOTONIC` nanoseconds,
+  producer PID/start-time/boot, and raw-directory/upper-file identities.
+  Read the terminating LF, not EOF. Without the descriptor or these
+  qualifications, retain exit completion. The producer still tears down after
+  the acknowledgement; wait for its verified exit before restore or source
+  cleanup. See [Publication completion and retirement](../../../user_guide/openvmm/snapshots.md#publication-completion-and-retirement).
 * `--microvm-workload-identity <UID:GID>`: Add a fixed non-root numeric
   workload identity to the host-owned microVM command line. UID and GID zero
   are rejected. The guest workload supervisor must resolve both values in the
@@ -465,11 +477,16 @@ describes the source definitions.
   authenticated `--microvm-control-console`. Snapshot restore takes the
   captured lifecycle and rejects an override.
 * `--microvm-report <PATH>`: Atomically create one bounded local JSON outcome
-  report after the microVM controller and worker mesh finish teardown. The
+  report after ordinary teardown, or at sealed publication for a qualified
+  capture. The
   report contains a schema version, opaque instance ID, backend category,
   workload operation/category and numeric status, network-policy
   applied/rejected state with rule counts, and explicit resource-release
-  booleans. Worker join failures produce a `teardown-failure` outcome and a
+  booleans. A qualified capture instead records `capture/success/0`, seven
+  null teardown steps, `retirement: "pending"` and producer/artifact identities,
+  retaining schema version 1. That report is written once with no fsync or
+  later rewrite; later teardown failures use process status and the log.
+  Ordinary worker join failures retain their `teardown-failure` report and
   nonzero process status.
 
   The destination must not exist and its parent must be a plain directory.

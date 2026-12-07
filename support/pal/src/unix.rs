@@ -10,6 +10,8 @@ pub mod credentials;
 #[cfg(target_os = "linux")]
 pub mod fd_table;
 pub mod fs;
+#[cfg(target_os = "linux")]
+pub mod inherited_io;
 pub mod pipe;
 pub mod process;
 pub mod pthread;

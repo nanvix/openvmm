@@ -90,6 +90,40 @@ bound distro and `--restore-generation-id`, takes its command line from the
 snapshot, and refuses a scratch block or `--restore-absent-scratch`. It maps
 RAM copy-on-write by default and copies no artifact at restore.
 
+## Publication completion and retirement
+
+Single-process Linux/KVM captures can acknowledge publication before producer
+teardown for memfd cold copy-out, claimed-private overlays and reusable RAM
+exports. Explicit memory files, shared automatic RAM, other platforms and
+hosts without pidfds retain exit completion. All artifact and directory
+durability checks, owned temporary cleanup, and close-only sealing precede
+acknowledgement; rename visibility alone is not the completion proof.
+
+Raw launchers provide `--snapshot-completion-fd FD`, an inherited writable pipe.
+The producer writes one compact JSON object followed by LF, atomically within
+`PIPE_BUF`. Its `event` is `capture-sealed`; remaining fields are
+`a_raw_mono_ns`, `producer` (`pid`, `startTime`, `boot`), `raw_directory`
+(`device`, `inode`) and `uppers` (fixed `memory.bin` and optional `scratch.img`,
+each with `device`, `inode`, `length`). Read one line, not EOF. The timestamp
+is absolute `CLOCK_MONOTONIC` nanoseconds, not a profile-relative timer.
+Without this transport a raw launcher still waits for exit.
+
+When `--microvm-report` is configured, a qualified capture writes its report
+once at this same point: `capture/success/0`, all seven teardown steps null,
+and `retirement: "pending"` plus the same identity fields. It uses
+`RENAME_NOREPLACE` and no report fsync; readers are in the same boot. No final
+report rewrite occurs. Capture success is immutable; diagnose later teardown
+failure from process exit status and the retained log.
+
+The original producer retains its mappings, scratch and inode locks while
+retiring, but performs no published-artifact access or namespace changes.
+Before restoring or cleaning source state, wait on its verified PID/start-time/
+boot reference and exit event; a durable acknowledgement is not exit proof.
+Caller-owned predecessor names remain caller-owned. If `--pidfile` was supplied,
+an early acknowledgement also disarms its pathname cleanup: its lock closes
+at teardown, but the caller removes the retained file after verified exit.
+Ordinary exit-completed runs keep automatic pidfile cleanup.
+
 ```admonish warning
 The automatic RAM file (MSHV/WHP) or cold capture output (Linux/KVM) and the
 snapshot destination are on the same filesystem so OpenVMM can promote that
