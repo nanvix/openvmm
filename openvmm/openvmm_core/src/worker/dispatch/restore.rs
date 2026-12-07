@@ -32,6 +32,9 @@ use std::time::Duration;
 use vm_resource::ResourceId;
 use vmm_core::partition_unit::StopGuard;
 
+#[cfg(all(test, target_os = "linux"))]
+mod capture_seal_tests;
+
 /// Snapshot-restore inputs taken from the [`VmWorkerParameters`].
 pub(super) struct RestoreParameters {
     /// Restore state handed to the loaded VM.
@@ -184,6 +187,12 @@ pub(super) struct SnapshotRestore {
     /// Original immutable memory-file generation for capture-only export.
     #[cfg(target_os = "linux")]
     pub(super) memory_export: Option<membacking::MemoryExportSource>,
+    #[cfg(target_os = "linux")]
+    _sealed_cold_memory: Option<openvmm_defs::worker::CloseOnly<ColdMemoryCopy>>,
+    #[cfg(target_os = "linux")]
+    _sealed_overlay: Option<openvmm_defs::worker::CloseOnly<InPlaceMemory>>,
+    #[cfg(target_os = "linux")]
+    _sealed_export: Option<openvmm_defs::worker::CloseOnly<membacking::MemoryExportSource>>,
     /// The time ABI inputs of a restore, validated by the controller.
     #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
     pub(super) time_abi: Option<openvmm_defs::time_abi::RestoreTimeInput>,
@@ -240,6 +249,22 @@ pub(super) enum RestoreEvent {
 }
 
 impl SnapshotRestore {
+    #[cfg(target_os = "linux")]
+    pub(super) fn seal_capture_files(&mut self) {
+        self._sealed_cold_memory = self
+            .cold_memory_copy
+            .take()
+            .map(openvmm_defs::worker::CloseOnly::new);
+        self._sealed_overlay = self
+            .memory_overlay
+            .take()
+            .map(openvmm_defs::worker::CloseOnly::new);
+        self._sealed_export = self
+            .memory_export
+            .take()
+            .map(openvmm_defs::worker::CloseOnly::new);
+    }
+
     /// Discards the binders after the restore VP prefix, if any, before
     /// binding creates their VPs. Returns the number of VPs to instantiate.
     pub(super) fn select_instantiated_vps<T>(

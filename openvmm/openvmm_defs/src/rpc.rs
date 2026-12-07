@@ -75,6 +75,8 @@ pub enum VmRpc {
     /// handle to write to (typically a temporary file that gets renamed
     /// into place on success).
     DumpState(FailableRpc<File, ()>),
+    /// Make retained capture descriptors close-only after durable publication.
+    SealSnapshotCaptureFiles(FailableRpc<(), ()>),
 }
 
 /// An already-created destination and its canonical RAM layout.
@@ -219,6 +221,7 @@ impl fmt::Debug for VmRpc {
             VmRpc::AddVpciDevice(_) => "AddVpciDevice",
             VmRpc::RemoveVpciDevice(_) => "RemoveVpciDevice",
             VmRpc::DumpState(_) => "DumpState",
+            VmRpc::SealSnapshotCaptureFiles(_) => "SealSnapshotCaptureFiles",
         };
         f.pad(s)
     }

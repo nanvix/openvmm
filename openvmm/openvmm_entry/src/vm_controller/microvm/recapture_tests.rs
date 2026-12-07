@@ -26,6 +26,89 @@ const PRIVATE_SCRATCH_BYTE: u8 = 0x73;
 const STATUS_WORD: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
 const LAST_BYTE: u8 = 0xe7;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn qualified_publication_seals_worker_before_retaining_controller_files_close_only() {
+    if !capture_pidfds_available() {
+        return;
+    }
+    let fixture = RecaptureFixture::new(Some(SnapshotTierCli::WorkloadStart), false, None);
+    let mut controller = restored_controller(&fixture);
+    controller.single_process = true;
+    let (action, operations) = block_on(capture(
+        &mut controller,
+        fixture.manifest.memory_size_bytes,
+        next_capture(&fixture),
+        CaptureFault::None,
+    ));
+    assert!(matches!(
+        action,
+        GuestSnapshotAction::Terminate { exit_code: 0 }
+    ));
+    assert_eq!(operations.last(), Some(&Operation::Seal));
+    assert!(controller.capture_memory.is_none());
+    assert!(!controller._sealed_files.is_empty());
+    assert!(
+        fixture
+            .directory
+            .path()
+            .join("B")
+            .join("scratch.img")
+            .exists()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn close_only_refusal_preserves_committed_output_but_cannot_complete_capture() {
+    if !capture_pidfds_available() {
+        return;
+    }
+    let fixture = RecaptureFixture::new(Some(SnapshotTierCli::WorkloadStart), false, None);
+    let mut controller = restored_controller(&fixture);
+    controller.single_process = true;
+    let (action, operations) = block_on(capture(
+        &mut controller,
+        fixture.manifest.memory_size_bytes,
+        next_capture(&fixture),
+        CaptureFault::RejectSeal,
+    ));
+    assert!(matches!(
+        action,
+        GuestSnapshotAction::Terminate { exit_code: 1 }
+    ));
+    assert_eq!(operations.last(), Some(&Operation::Seal));
+    assert!(controller.capture_memory.is_some());
+    assert!(
+        fixture
+            .directory
+            .path()
+            .join("B")
+            .join("memory.bin")
+            .exists()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restored_export_and_claimed_overlay_are_the_other_two_sealable_modes() {
+    let fixture = RecaptureFixture::new(None, false, None);
+    let mut controller = restored_controller(&fixture);
+    controller.single_process = true;
+    assert_eq!(
+        controller.supports_sealed_publication(),
+        capture_pidfds_available()
+    );
+    let Some(CaptureMemory::RestoredWorkerMapping(plan)) = controller.capture_memory.take() else {
+        panic!("export fixture");
+    };
+    controller.capture_memory = Some(CaptureMemory::RestoredClaimedPrivate(plan));
+    assert_eq!(
+        controller.supports_sealed_publication(),
+        capture_pidfds_available()
+    );
+}
+
 fn read_bytes(path: &Path, offset: u64, length: usize) -> Vec<u8> {
     let mut file = fs_err::File::open(path).unwrap();
     file.seek(SeekFrom::Start(offset)).unwrap();
@@ -139,6 +222,7 @@ enum CaptureFault {
     #[cfg(unix)]
     ParentMovesIntoSource,
     RejectQuiesce,
+    RejectSeal,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -147,6 +231,7 @@ enum Operation {
     ReadMemory,
     Rollback,
     Release,
+    Seal,
 }
 
 async fn capture(
@@ -197,6 +282,15 @@ async fn capture(
             let mut reads = 0;
             while let Some(request) = requests.next().await {
                 match request {
+                    VmRpc::SealSnapshotCaptureFiles(rpc) => {
+                        assert!(stopped && destination.exists());
+                        operations.push(Operation::Seal);
+                        if fault == CaptureFault::RejectSeal {
+                            rpc.fail(anyhow::anyhow!("injected close-only sealing refusal"));
+                        } else {
+                            rpc.complete(Ok(()));
+                        }
+                    }
                     VmRpc::QuiesceForSnapshot(rpc) => {
                         assert!(!stopped);
                         operations.push(Operation::Quiesce);

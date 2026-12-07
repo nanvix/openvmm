@@ -20,6 +20,16 @@ use std::os::unix::prelude::*;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 
+/// Opens a close-on-exec Linux exit-event handle without signalling the process.
+#[cfg(target_os = "linux")]
+pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open retains no pointers and returns a new descriptor on success.
+    let fd =
+        (unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int).syscall_result()?;
+    // SAFETY: the successful syscall returned a newly owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
 #[cfg(target_os = "linux")]
 use caps::CapsHashSet;
 #[cfg(target_os = "linux")]

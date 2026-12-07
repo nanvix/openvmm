@@ -322,7 +322,8 @@ pub struct VmWorker {
     rpc: mesh::Receiver<VmRpc>,
     device_thread: JoinHandle<()>,
     /// Restored snapshot handles, dropped when `run` returns after the device thread exits.
-    _snapshot_restore_guards: Option<openvmm_defs::worker::SnapshotRestoreGuards>,
+    _snapshot_restore_guards:
+        Option<openvmm_defs::worker::CloseOnly<openvmm_defs::worker::SnapshotRestoreGuards>>,
 }
 
 impl Worker for VmWorker {
@@ -411,7 +412,9 @@ impl Worker for VmWorker {
             vm,
             rpc: parameters.rpc,
             device_thread,
-            _snapshot_restore_guards: restore_params.guards,
+            _snapshot_restore_guards: restore_params
+                .guards
+                .map(openvmm_defs::worker::CloseOnly::new),
         })
     }
 
@@ -4395,11 +4398,13 @@ impl LoadedVm {
                     }
                     VmRpc::ReadMemory(rpc) => {
                         rpc.handle_failable_sync(|(gpa, size)| {
+                            self.snapshot_boundary.require_retryable()?;
                             let mut bytes = vec![0u8; size];
                             self.inner
                                 .gm
                                 .read_at(gpa, bytes.as_mut_slice())
                                 .map(|_| bytes)
+                                .map_err(anyhow::Error::from)
                         });
                     }
                     VmRpc::ExportMemory(rpc) => {
@@ -4410,6 +4415,9 @@ impl LoadedVm {
                     }
                     VmRpc::CopyColdMemory(rpc) => {
                         rpc.handle_failable_sync(|request| self.copy_cold_memory(request));
+                    }
+                    VmRpc::SealSnapshotCaptureFiles(rpc) => {
+                        rpc.handle_failable_sync(|()| self.seal_snapshot_capture_files());
                     }
                     VmRpc::WriteMemory(rpc) => rpc.handle_failable_sync(|(gpa, bytes)| {
                         self.inner.gm.write_at(gpa, bytes.as_slice())

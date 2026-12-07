@@ -6,6 +6,8 @@
 mod memory;
 #[cfg(test)]
 mod recapture_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod seal_tests;
 
 use super::VmController;
 use super::VmControllerEvent;
@@ -63,9 +65,113 @@ pub(crate) struct MicrovmController {
     pub(crate) _private_scratch_dir: Option<tempfile::TempDir>,
     /// Durable instance claim and inode locks, retained through worker teardown.
     pub(crate) claimed_snapshot: Option<openvmm_helpers::snapshot::restore::ClaimedSnapshot>,
+    pub(crate) single_process: bool,
+    pub(crate) _sealed_files: Vec<openvmm_defs::worker::CloseOnly<std::fs::File>>,
+    pub(crate) _sealed_claim: Option<
+        openvmm_defs::worker::CloseOnly<openvmm_helpers::snapshot::restore::ClaimedSnapshot>,
+    >,
+}
+
+fn capture_pidfds_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        pal::unix::process::pidfd_open(std::process::id()).is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+fn retire_automatic_capture_file(
+    temporary: tempfile::NamedTempFile,
+) -> anyhow::Result<std::fs::File> {
+    let (file, path) = temporary.into_parts();
+    let path = path
+        .keep()
+        .context("failed to disarm automatic RAM pathname cleanup")?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let expected = file.metadata()?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(actual) => {
+                anyhow::ensure!(
+                    actual.is_file()
+                        && !actual.file_type().is_symlink()
+                        && (actual.dev(), actual.ino()) == (expected.dev(), expected.ino()),
+                    "automatic RAM pathname no longer names the owned file"
+                );
+                std::fs::remove_file(&path).context("failed to remove owned automatic RAM name")?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        std::fs::File::open(path.parent().context("automatic RAM has no parent")?)?
+            .sync_all()
+            .context("failed to sync automatic RAM name removal")?;
+    }
+    #[cfg(target_os = "linux")]
+    return Ok(file);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, path);
+        anyhow::bail!("automatic capture sealing requires Linux")
+    }
 }
 
 impl MicrovmController {
+    pub(crate) fn supports_sealed_publication(&self) -> bool {
+        self.active
+            && self.single_process
+            && self.source_hypervisor == "kvm"
+            && self
+                .capture_memory
+                .as_ref()
+                .is_some_and(CaptureMemory::supports_sealed_publication)
+            && capture_pidfds_available()
+    }
+
+    fn seal_local_capture_files(&mut self, destination: &std::path::Path) -> anyhow::Result<()> {
+        use openvmm_defs::worker::CloseOnly;
+
+        if let Some(memory) = self.capture_memory.take() {
+            match memory {
+                CaptureMemory::ColdMemfd {
+                    handle,
+                    automatic_file,
+                } => {
+                    let file = retire_automatic_capture_file(automatic_file)?;
+                    self._sealed_files
+                        .extend([CloseOnly::new(handle), CloseOnly::new(file)]);
+                }
+                CaptureMemory::RestoredWorkerMapping(_)
+                | CaptureMemory::RestoredClaimedPrivate(_) => {}
+                CaptureMemory::ColdSharedFile { .. } => {
+                    anyhow::bail!("shared RAM cannot be sealed")
+                }
+            }
+        }
+        for source in &mut self.resources.sandbox_block_sources {
+            if let Some(file) = source.file.take() {
+                self._sealed_files.push(CloseOnly::new(file));
+            }
+        }
+        self._sealed_claim = self.claimed_snapshot.take().map(CloseOnly::new);
+        if let Some(directory) = self._private_scratch_dir.take() {
+            // This is caller-owned predecessor state, not a publication temporary.
+            // Disarm its destructor; the caller retires it after verified exit.
+            let _ = directory.keep();
+        }
+        #[cfg(target_os = "linux")]
+        std::fs::File::open(
+            destination
+                .parent()
+                .context("capture destination has no parent")?,
+        )?
+        .sync_all()
+        .context("failed to sync pre-acknowledgement capture cleanup")?;
+        Ok(())
+    }
+
     fn validate_snapshot_capture(
         &self,
         scratch_policy: chipset_resources::microvm::MicrovmSnapshotScratchPolicy,
@@ -593,8 +699,13 @@ impl SnapshotBoundaryController<'_> {
     ) -> GuestSnapshotAction {
         match result {
             Ok(()) => {
+                let seal = self.microvm.supports_sealed_publication();
                 if let Some(cleanup) = self.microvm.resources.console_socket_cleanup.take()
-                    && let Err(error) = cleanup.remove_if_owned()
+                    && let Err(error) = if seal {
+                        cleanup.remove_and_sync_if_owned()
+                    } else {
+                        cleanup.remove_if_owned()
+                    }
                 {
                     tracing::error!(
                         error = error.as_ref() as &dyn std::error::Error,
@@ -603,13 +714,33 @@ impl SnapshotBoundaryController<'_> {
                     return GuestSnapshotAction::Terminate { exit_code: 1 };
                 }
                 if let Some(cleanup) = self.microvm.resources.control_console_socket_cleanup.take()
-                    && let Err(error) = cleanup.remove_if_owned()
+                    && let Err(error) = if seal {
+                        cleanup.remove_and_sync_if_owned()
+                    } else {
+                        cleanup.remove_if_owned()
+                    }
                 {
                     tracing::error!(
                         error = error.as_ref() as &dyn std::error::Error,
                         "snapshot committed but the source control console socket could not be removed"
                     );
                     return GuestSnapshotAction::Terminate { exit_code: 1 };
+                }
+                if seal {
+                    let sealed: anyhow::Result<()> = async {
+                        self.vm_rpc
+                            .call_failable(VmRpc::SealSnapshotCaptureFiles, ())
+                            .await?;
+                        self.microvm.seal_local_capture_files(destination)
+                    }
+                    .await;
+                    if let Err(error) = sealed {
+                        tracing::error!(
+                            error = error.as_ref() as &dyn std::error::Error,
+                            "snapshot committed but close-only sealing failed"
+                        );
+                        return GuestSnapshotAction::Terminate { exit_code: 1 };
+                    }
                 }
                 tracing::info!(
                     path = %destination.display(),

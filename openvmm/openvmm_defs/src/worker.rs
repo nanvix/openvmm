@@ -76,6 +76,40 @@ pub struct ColdMemoryCopyBacking {
     pub ranges: Vec<(memory_range::MemoryRange, u64)>,
 }
 
+/// Retains a published artifact's descriptors and locks with no access API.
+/// The retained value must already be quiesced and have pathname cleanup
+/// disarmed; its remaining teardown may only close handles or unmap memory.
+///
+/// Even the cold copy destination cannot be written or truncated after sealing:
+///
+/// ```compile_fail
+/// use openvmm_defs::worker::{CloseOnly, ColdMemoryCopyBacking};
+/// fn truncate(file: std::fs::File) {
+///     let sealed = CloseOnly::new(ColdMemoryCopyBacking { file, ranges: vec![] });
+///     sealed.file.set_len(0).unwrap();
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use openvmm_defs::worker::{CloseOnly, ColdMemoryCopyBacking};
+/// use std::io::Write;
+/// fn write(file: std::fs::File) {
+///     let mut sealed = CloseOnly::new(ColdMemoryCopyBacking { file, ranges: vec![] });
+///     sealed.file.write_all(b"post-publication mutation").unwrap();
+/// }
+/// ```
+pub struct CloseOnly<T> {
+    _retained: T,
+}
+
+impl<T> CloseOnly<T> {
+    pub fn new(retained: T) -> Self {
+        Self {
+            _retained: retained,
+        }
+    }
+}
+
 /// Launch parameters for the VM worker.
 #[derive(MeshPayload)]
 pub struct VmWorkerParameters {

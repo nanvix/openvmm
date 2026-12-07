@@ -42,6 +42,15 @@ pub(crate) enum CaptureMemory {
 }
 
 impl CaptureMemory {
+    pub(crate) fn supports_sealed_publication(&self) -> bool {
+        matches!(
+            self,
+            Self::ColdMemfd { .. }
+                | Self::RestoredWorkerMapping(_)
+                | Self::RestoredClaimedPrivate(_)
+        )
+    }
+
     pub(crate) fn source_directory(&self) -> Option<&Path> {
         match self {
             Self::ColdSharedFile { .. } | Self::ColdMemfd { .. } => None,
@@ -531,6 +540,8 @@ impl MicrovmLaunch {
             filesystems: self.filesystems,
             _private_scratch_dir: self.restore.private_scratch_dir,
             claimed_snapshot: self.claimed_snapshot,
+            single_process: opt.single_process,
+            ..Default::default()
         }
     }
 }

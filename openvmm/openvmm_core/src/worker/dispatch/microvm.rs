@@ -218,12 +218,16 @@ impl SnapshotBoundary {
         Ok(finish())
     }
 
-    fn require_retryable(&self) -> anyhow::Result<()> {
+    pub(super) fn require_retryable(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.writeback_failed,
-            "shared RAM writeback failed; capture rollback is forbidden"
+            "capture is irreversible; memory access and rollback are forbidden"
         );
         Ok(())
+    }
+
+    fn seal_capture(&mut self) {
+        self.writeback_failed = true;
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -305,6 +309,28 @@ pub(super) fn load_linux_x86_mptable(
 }
 
 impl LoadedVm {
+    pub(super) fn seal_snapshot_capture_files(&mut self) -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            anyhow::ensure!(
+                self.inner.machine_profile == MachineProfile::Microvm
+                    && !self.running
+                    && !self.state_units.is_running()
+                    && self.snapshot_boundary.capture_quiesced
+                    && self.snapshot_boundary.stop_guard.is_some(),
+                "capture sealing requires a completely quiesced microVM"
+            );
+            self.snapshot_boundary.require_retryable()?;
+            self.snapshot_restore.seal_capture_files();
+            // Reuse the existing irreversible boundary: neither rollback nor another
+            // capture may regain write access after the descriptors become close-only.
+            self.snapshot_boundary.seal_capture();
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        anyhow::bail!("capture sealing requires Linux")
+    }
+
     pub(super) fn validate_in_place_memory(&self) -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(memory) = &self.snapshot_restore.memory_overlay {
@@ -1243,6 +1269,34 @@ mod tests {
         boundary.apply_memory_overlay(|| Ok(())).unwrap();
         boundary.require_retryable().unwrap();
         boundary.apply_memory_overlay(|| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn sealed_capture_refuses_cold_destination_write_truncate_and_rollback() {
+        use std::io::Write;
+        let mut destination = tempfile::tempfile().unwrap();
+        destination.write_all(b"durable captured RAM").unwrap();
+        let length = destination.metadata().unwrap().len();
+        let mut boundary = SnapshotBoundary::default();
+        boundary.seal_capture();
+        assert!(
+            boundary
+                .apply_memory_copy(|| {
+                    destination.set_len(0)?;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(
+            boundary
+                .apply_memory_copy(|| {
+                    destination.write_all(b"post-ack write")?;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(boundary.require_retryable().is_err());
+        assert_eq!(destination.metadata().unwrap().len(), length);
     }
 
     fn hold_transaction(
