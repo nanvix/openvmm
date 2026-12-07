@@ -16,7 +16,9 @@
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Error returned by [`Pidfile::new`].
@@ -44,14 +46,16 @@ pub struct Pidfile {
     #[cfg(unix)]
     path: PathBuf,
     _file: std::fs::File,
+    #[cfg(unix)]
     retain_namespace: Arc<AtomicBool>,
 }
 
 /// Disarms pathname cleanup without releasing the running producer's pidfile lock.
 #[derive(Clone, Debug)]
-pub(crate) struct PidfileRetention(Arc<AtomicBool>);
+pub(crate) struct PidfileRetention(#[cfg(target_os = "linux")] Arc<AtomicBool>);
 
 impl PidfileRetention {
+    #[cfg(target_os = "linux")]
     pub(crate) fn keep_namespace(&self) {
         self.0.store(true, Ordering::Release);
     }
@@ -59,7 +63,10 @@ impl PidfileRetention {
 
 impl Pidfile {
     pub(crate) fn retention(&self) -> PidfileRetention {
-        PidfileRetention(Arc::clone(&self.retain_namespace))
+        PidfileRetention(
+            #[cfg(target_os = "linux")]
+            Arc::clone(&self.retain_namespace),
+        )
     }
 
     /// Create a new pidfile at `path` containing the current process ID.
@@ -168,10 +175,7 @@ impl Pidfile {
             file: path.to_owned(),
             error: e,
         })?;
-        Ok(Self {
-            _file: file,
-            retain_namespace: Arc::new(AtomicBool::new(false)),
-        })
+        Ok(Self { _file: file })
     }
 }
 

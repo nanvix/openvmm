@@ -27,6 +27,23 @@ const STATUS_WORD: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
 const LAST_BYTE: u8 = 0xe7;
 
 #[cfg(target_os = "linux")]
+fn request_completion_report(
+    fixture: &RecaptureFixture,
+    controller: &mut MicrovmController,
+) -> PathBuf {
+    let path = fixture.directory.path().join("outcome.json");
+    let mut options = fixture.options();
+    options.microvm.snapshot_destination = Some(fixture.directory.path().join("B"));
+    options.microvm.microvm_report = Some(path.clone());
+    controller.notifications.report = Some(std::sync::Arc::new(
+        crate::microvm::report::MicrovmReportPlan::from_options(&options)
+            .unwrap()
+            .unwrap(),
+    ));
+    path
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn qualified_capture_publishes_pending_success_before_its_termination_action() {
     use crate::microvm::report::MicrovmReportPlan;
@@ -85,6 +102,7 @@ fn qualified_publication_seals_worker_before_retaining_controller_files_close_on
     let fixture = RecaptureFixture::new(Some(SnapshotTierCli::WorkloadStart), false, None);
     let mut controller = restored_controller(&fixture);
     controller.single_process = true;
+    request_completion_report(&fixture, &mut controller);
     let (action, operations) = block_on(capture(
         &mut controller,
         fixture.manifest.memory_size_bytes,
@@ -117,6 +135,7 @@ fn close_only_refusal_preserves_committed_output_but_cannot_complete_capture() {
     let fixture = RecaptureFixture::new(Some(SnapshotTierCli::WorkloadStart), false, None);
     let mut controller = restored_controller(&fixture);
     controller.single_process = true;
+    request_completion_report(&fixture, &mut controller);
     let (action, operations) = block_on(capture(
         &mut controller,
         fixture.manifest.memory_size_bytes,
@@ -156,6 +175,75 @@ fn restored_export_and_claimed_overlay_are_the_other_two_sealable_modes() {
     assert_eq!(
         controller.supports_sealed_publication(),
         capture_pidfds_available()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn eligible_capture_without_a_transport_does_not_seal_or_fail_on_a_seal_refusal() {
+    let fixture = RecaptureFixture::new(Some(SnapshotTierCli::WorkloadStart), false, None);
+    let mut controller = restored_controller(&fixture);
+    controller.single_process = true;
+    let (action, operations) = block_on(capture(
+        &mut controller,
+        fixture.manifest.memory_size_bytes,
+        next_capture(&fixture),
+        CaptureFault::RejectSeal,
+    ));
+    assert!(matches!(
+        action,
+        GuestSnapshotAction::Terminate { exit_code: 0 }
+    ));
+    assert!(!operations.contains(&Operation::Seal));
+    assert!(controller.capture_memory.is_some());
+    assert!(controller._sealed_files.is_empty());
+    assert_no_capture_temporaries(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_scratch_removal_failure_preserves_output_without_acknowledging() {
+    if !capture_pidfds_available() {
+        return;
+    }
+    let fixture = RecaptureFixture::new(Some(SnapshotTierCli::WorkloadStart), false, None);
+    let mut controller = restored_controller(&fixture);
+    controller.single_process = true;
+    let report = request_completion_report(&fixture, &mut controller);
+    let private = controller
+        ._private_scratch_dir
+        .as_ref()
+        .unwrap()
+        .path()
+        .to_owned();
+    fs_err::rename(
+        &private,
+        fixture.directory.path().join("moved-private-copy"),
+    )
+    .unwrap();
+    fs_err::write(&private, b"replacement is not a directory").unwrap();
+    let (action, _) = block_on(capture(
+        &mut controller,
+        fixture.manifest.memory_size_bytes,
+        next_capture(&fixture),
+        CaptureFault::None,
+    ));
+    assert!(matches!(
+        action,
+        GuestSnapshotAction::Terminate { exit_code: 1 }
+    ));
+    assert!(!report.exists());
+    assert!(
+        fixture
+            .directory
+            .path()
+            .join("B")
+            .join("memory.bin")
+            .exists()
+    );
+    assert_eq!(
+        fs_err::read(&private).unwrap(),
+        b"replacement is not a directory"
     );
 }
 

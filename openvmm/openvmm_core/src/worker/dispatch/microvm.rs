@@ -226,6 +226,7 @@ impl SnapshotBoundary {
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn seal_capture(&mut self) {
         self.writeback_failed = true;
     }

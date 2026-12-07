@@ -3,9 +3,9 @@
 
 //! Bounded local outcome reporting for direct microVM runs.
 
-use super::completion::{
-    CaptureCompletion, CaptureNotifications, FileIdentity, ProducerReference, UpperIdentity,
-};
+use super::completion::CaptureNotifications;
+#[cfg(target_os = "linux")]
+use super::completion::{CaptureCompletion, FileIdentity, ProducerReference, UpperIdentity};
 use crate::cli_args::Options;
 use crate::cli_args::microvm::MachineProfileCli;
 use crate::cli_args::microvm::MicrovmLifecycleCli;
@@ -28,14 +28,19 @@ struct MicrovmOutcomeReport {
     outcome: Outcome,
     network_policy: NetworkPolicyOutcome,
     teardown: TeardownOutcome,
+    #[cfg(target_os = "linux")]
     #[serde(skip_serializing_if = "Option::is_none")]
     retirement: Option<&'static str>,
+    #[cfg(target_os = "linux")]
     #[serde(skip_serializing_if = "Option::is_none")]
     producer: Option<ProducerReference>,
+    #[cfg(target_os = "linux")]
     #[serde(skip_serializing_if = "Option::is_none")]
     a_raw_mono_ns: Option<u64>,
+    #[cfg(target_os = "linux")]
     #[serde(skip_serializing_if = "Option::is_none")]
     raw_directory: Option<FileIdentity>,
+    #[cfg(target_os = "linux")]
     #[serde(skip_serializing_if = "Option::is_none")]
     uppers: Option<std::collections::BTreeMap<&'static str, UpperIdentity>>,
 }
@@ -237,10 +242,15 @@ impl MicrovmReportPlan {
                     teardown.vm_worker_stopped && teardown.auxiliary_workers_stopped,
                 ),
             },
+            #[cfg(target_os = "linux")]
             retirement: None,
+            #[cfg(target_os = "linux")]
             producer: None,
+            #[cfg(target_os = "linux")]
             a_raw_mono_ns: None,
+            #[cfg(target_os = "linux")]
             raw_directory: None,
+            #[cfg(target_os = "linux")]
             uppers: None,
         };
         // `tempfile` publishes the report with Win32 functions that take a path
@@ -377,6 +387,12 @@ fn validate_destination(path: &Path) -> anyhow::Result<()> {
 /// Rejects microVM options that must fail before any host resource is opened,
 /// writing the bounded outcome report for the failure.
 pub(crate) fn validate_early_options(opt: &Options) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        opt.microvm.snapshot_completion_fd.is_none()
+            || (opt.ttrpc.is_none() && opt.grpc.is_none() && opt.rpc.is_none()),
+        "--snapshot-completion-fd is unavailable in RPC server mode"
+    );
     if let Err(error) = opt.validate_microvm_host_loopback() {
         let result = Err(error);
         if let Some(report) = MicrovmReportPlan::from_options(opt)? {

@@ -79,9 +79,7 @@ fn receiver_loss_does_not_revoke_the_sealed_capture() {
 
 #[test]
 fn no_notification_sink_keeps_exit_completion_without_examining_artifacts() {
-    CaptureNotifications::default()
-        .notify(Path::new("/nonexistent/c3-capture"))
-        .unwrap();
+    assert!(!CaptureNotifications::default().requested());
 }
 
 #[test]
@@ -89,13 +87,11 @@ fn absent_completion_sink_does_not_change_ordinary_pidfile_cleanup() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("producer.pid");
     let producer = crate::pidfile::Pidfile::new(&path).unwrap();
-    let mut notifications = CaptureNotifications {
+    let notifications = CaptureNotifications {
         pidfile: Some(producer.retention()),
         ..Default::default()
     };
-    notifications
-        .notify(Path::new("/nonexistent/c3-capture"))
-        .unwrap();
+    assert!(!notifications.requested());
     drop(producer);
     assert!(!path.exists());
 }
@@ -133,10 +129,12 @@ fn malformed_capture_cannot_write_a_completion_record() {
     let directory = tempfile::tempdir().unwrap();
     let (mut reader, writer) = pal::unix::pipe::pair().unwrap();
     pal::unix::pipe::set_nonblocking(&reader, true).unwrap();
+    let pidfile_path = directory.path().join("producer.pid");
+    let producer = crate::pidfile::Pidfile::new(&pidfile_path).unwrap();
     let mut notifications = CaptureNotifications {
         pipe: Some(CompletionPipe::new(writer.as_raw_fd()).unwrap()),
         report: None,
-        pidfile: None,
+        pidfile: Some(producer.retention()),
     };
     assert!(notifications.notify(directory.path()).is_err());
     let mut byte = [0];
@@ -144,4 +142,34 @@ fn malformed_capture_cannot_write_a_completion_record() {
         reader.read(&mut byte).unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+    drop(producer);
+    assert!(
+        !pidfile_path.exists(),
+        "failed identity validation retains automatic pidfile cleanup"
+    );
+}
+
+#[test]
+fn completion_fd_is_rejected_in_all_rpc_server_modes_before_it_is_opened() {
+    use clap::Parser;
+    for (flag, value) in [
+        ("--ttrpc", "ttrpc.sock"),
+        ("--grpc", "grpc.sock"),
+        ("--rpc", "path=rpc.sock,transport=auto"),
+    ] {
+        let options = crate::Options::try_parse_from([
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--snapshot-destination",
+            "B",
+            "--snapshot-completion-fd",
+            "42",
+            flag,
+            value,
+        ])
+        .unwrap();
+        let error = super::super::report::validate_early_options(&options).unwrap_err();
+        assert!(error.to_string().contains("RPC server mode"));
+    }
 }

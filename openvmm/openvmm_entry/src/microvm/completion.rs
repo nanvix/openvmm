@@ -4,13 +4,17 @@
 //! One sealed-publication notification, never an exit proof or a raw outcome report.
 
 use super::report::MicrovmReportPlan;
+#[cfg(target_os = "linux")]
 use anyhow::Context;
+#[cfg(target_os = "linux")]
 use serde::Serialize;
+#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize)]
+#[cfg(target_os = "linux")]
 pub(crate) struct ProducerReference {
     pid: u32,
     #[serde(rename = "startTime")]
@@ -19,12 +23,14 @@ pub(crate) struct ProducerReference {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[cfg(target_os = "linux")]
 pub(crate) struct FileIdentity {
     device: u64,
     inode: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[cfg(target_os = "linux")]
 pub(crate) struct UpperIdentity {
     device: u64,
     inode: u64,
@@ -32,6 +38,7 @@ pub(crate) struct UpperIdentity {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[cfg(target_os = "linux")]
 pub(crate) struct CaptureCompletion {
     pub(crate) a_raw_mono_ns: u64,
     pub(crate) producer: ProducerReference,
@@ -165,6 +172,15 @@ pub(crate) struct CaptureNotifications {
 }
 
 impl CaptureNotifications {
+    pub(crate) fn requested(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.pipe.is_some() || self.report.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
     pub(crate) fn from_options(opt: &crate::Options) -> anyhow::Result<Self> {
         #[cfg(target_os = "linux")]
         {
@@ -195,13 +211,10 @@ impl CaptureNotifications {
     pub(crate) fn notify(&mut self, destination: &Path) -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
         {
-            if self.pipe.is_none() && self.report.is_none() {
-                return Ok(());
-            }
+            let completion = CaptureCompletion::from_published(destination)?;
             if let Some(pidfile) = &self.pidfile {
                 pidfile.keep_namespace();
             }
-            let completion = CaptureCompletion::from_published(destination)?;
             if let Some(report) = &self.report {
                 report.write_pending(&completion)?;
             }

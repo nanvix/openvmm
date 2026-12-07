@@ -179,13 +179,14 @@ impl MicrovmConsoleSocketCleanup {
         Ok(())
     }
 
-    pub(crate) fn remove_and_sync_if_owned(&self) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn remove_for_capture(self) -> anyhow::Result<PathBuf> {
         self.remove_if_owned()?;
-        #[cfg(unix)]
-        std::fs::File::open(self.path.parent().context("console socket has no parent")?)?
-            .sync_all()
-            .context("failed to sync removed capture console socket")?;
-        Ok(())
+        Ok(self
+            .path
+            .parent()
+            .context("console socket has no parent")?
+            .to_owned())
     }
 }
 

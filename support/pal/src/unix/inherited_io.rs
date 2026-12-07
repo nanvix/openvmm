@@ -30,7 +30,7 @@ pub fn duplicate_pipe_writer(fd: RawFd) -> io::Result<File> {
             "completion descriptor is not a pipe",
         ));
     }
-    // SAFETY: the duplicate is owned and both operations only inspect or update fd flags.
+    // SAFETY: the owned duplicate is live and F_GETFL only reads its status flags.
     let access = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) }.syscall_result()?;
     if access & libc::O_ACCMODE == libc::O_RDONLY {
         return Err(io::Error::new(
@@ -38,7 +38,9 @@ pub fn duplicate_pipe_writer(fd: RawFd) -> io::Result<File> {
             "completion pipe is not writable",
         ));
     }
+    // SAFETY: F_GETFD only reads the original inherited descriptor's flags.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) }.syscall_result()?;
+    // SAFETY: F_SETFD updates flags on the original without closing or replacing it.
     unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) }.syscall_result()?;
     super::pipe::set_nonblocking(&file, true)?;
     Ok(file)
