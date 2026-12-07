@@ -723,10 +723,7 @@ impl SnapshotBoundaryController<'_> {
                         ..Default::default()
                     },
                 );
-                if self.microvm.supports_sealed_publication()
-                    && self.microvm.notifications.requested() {
-                    self.microvm.publication_memory = exported_memory;
-                }
+                self.microvm.publication_memory = exported_memory;
             }
             write_result.map_err(anyhow::Error::new)
         }.await;
@@ -761,6 +758,7 @@ impl SnapshotBoundaryController<'_> {
                         return GuestSnapshotAction::Terminate { exit_code: 1 };
                     }
                 } else {
+                    drop(self.microvm.publication_memory.take());
                     for cleanup in [
                         self.microvm.resources.console_socket_cleanup.take(),
                         self.microvm.resources.control_console_socket_cleanup.take(),

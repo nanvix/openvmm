@@ -103,6 +103,7 @@ impl RecaptureFixture {
         )
     }
 
+    #[cfg(unix)]
     pub(crate) fn with_disconnected_console() -> Self {
         let opt = Options::try_parse_from([
             "openvmm",
@@ -708,14 +709,16 @@ fn recapture_destination_canonical_parent_excludes_descendants() {
     let opened = fixture.opened();
     let child = fixture.source.join("child");
     fs_err::create_dir(&child).unwrap();
-    let mut parents = vec![child.clone()];
+    let parents = vec![child.clone()];
     #[cfg(unix)]
     let link = fixture.directory.path().join("alias");
     #[cfg(unix)]
-    {
+    let parents = {
+        let mut parents = parents;
         std::os::unix::fs::symlink(&fixture.source, &link).unwrap();
         parents.push(link.join("child"));
-    }
+        parents
+    };
     for parent in parents {
         let mut opt = fixture.options();
         opt.microvm.snapshot_destination = Some(parent.join("B"));

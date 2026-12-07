@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::cli_args::DiskCliKind;
+#[cfg(unix)]
 use crate::cli_args::SerialConfigCli;
 use crate::cli_args::microvm::SnapshotTierCli;
 use crate::microvm::MicrovmLaunch;
@@ -103,6 +104,27 @@ fn qualified_publication_seals_worker_before_retaining_controller_files_close_on
     let mut controller = restored_controller(&fixture);
     controller.single_process = true;
     request_completion_report(&fixture, &mut controller);
+    let private_scratch = controller
+        ._private_scratch_dir
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("scratch.img");
+    let scratch = controller
+        .resources
+        .sandbox_block_sources
+        .iter()
+        .find(|source| source.role == MicrovmSandboxBlockRole::Scratch)
+        .unwrap()
+        .file
+        .as_ref()
+        .unwrap();
+    scratch.try_lock().unwrap();
+    let observer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&private_scratch)
+        .unwrap();
     let (action, operations) = block_on(capture(
         &mut controller,
         fixture.manifest.memory_size_bytes,
@@ -116,6 +138,11 @@ fn qualified_publication_seals_worker_before_retaining_controller_files_close_on
     assert_eq!(operations.last(), Some(&Operation::Seal));
     assert!(controller.capture_memory.is_none());
     assert!(!controller._sealed_files.is_empty());
+    assert!(!private_scratch.exists());
+    assert!(
+        observer.try_lock().is_err(),
+        "the retained scratch descriptor still owns its lock"
+    );
     assert!(
         fixture
             .directory
@@ -123,6 +150,16 @@ fn qualified_publication_seals_worker_before_retaining_controller_files_close_on
             .join("B")
             .join("scratch.img")
             .exists()
+    );
+    use std::os::unix::fs::MetadataExt;
+    let output = fixture.directory.path().join("B").join("scratch.img");
+    let before = std::fs::metadata(&output).unwrap();
+    drop(controller);
+    observer.try_lock().unwrap();
+    let after = std::fs::metadata(&output).unwrap();
+    assert_eq!(
+        (before.dev(), before.ino(), before.len()),
+        (after.dev(), after.ino(), after.len())
     );
 }
 
@@ -920,6 +957,7 @@ fn successor_uses_private_scratch_not_parent_image() {
     block_on(async {
         let fixture = RecaptureFixture::new(Some(SnapshotTierCli::WorkloadStart), false, None);
         let mut microvm = restored_controller(&fixture);
+        #[cfg(target_os = "linux")]
         let scratch = microvm
             .resources
             .sandbox_block_sources
