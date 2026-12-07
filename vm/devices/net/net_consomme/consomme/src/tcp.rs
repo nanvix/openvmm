@@ -1160,37 +1160,32 @@ impl<T: Client> Access<'_, T> {
                     } else {
                         // Resolve virtual mapped addresses back to real host
                         // addresses before establishing the connection.
-                        let resolved_dst = sender.state.resolve_destination(&sender.ft.dst);
+                        let Some(route) = sender
+                            .state
+                            .resolve_flow_destination(&sender.ft.dst, IpProtocol::Tcp)
+                        else {
+                            return Err(DropReason::DestinationNotAllowed);
+                        };
+                        let resolved_dst = route.host_address();
                         // If this is directed to a local port owned by the guest, use the
                         // appropriate host port substitution.
                         let is_local_address = sender.state.params.is_local_address(&resolved_dst);
                         let key =
                             PortForwardKey::from_socket_addr(resolved_dst, resolved_dst.port());
-                        let ft = if is_local_address
-                            && let Some(listener) = self.inner.tcp.listeners.get(&key)
-                        {
-                            FourTuple {
-                                src: sender.ft.src,
-                                dst: SocketAddr::new(resolved_dst.ip(), listener.host_port),
-                            }
-                        } else if resolved_dst != sender.ft.dst {
-                            FourTuple {
-                                src: sender.ft.src,
-                                dst: resolved_dst,
-                            }
-                        } else {
-                            ft
-                        };
-                        let mut sender = Sender {
-                            ft: &ft,
-                            client: sender.client,
-                            state: sender.state,
-                        };
+                        let host_dst =
+                            if matches!(route, crate::static_ipv4::FlowDestination::Host(_))
+                                && is_local_address
+                                && let Some(listener) = self.inner.tcp.listeners.get(&key)
+                            {
+                                SocketAddr::new(resolved_dst.ip(), listener.host_port)
+                            } else {
+                                resolved_dst
+                            };
                         TcpConnection::new(
                             &mut sender,
                             &tcp,
                             &self.inner.tcp.connection_params,
-                            is_local_address,
+                            host_dst,
                             inspect_static_dns,
                         )?
                     };
@@ -1466,14 +1461,14 @@ impl TcpConnection {
         sender: &mut Sender<'_, impl Client>,
         tcp: &TcpRepr<'_>,
         params: &ConnectionParams,
-        is_local_address: bool,
+        host_dst: SocketAddr,
         inspect_static_dns: bool,
     ) -> Result<Self, DropReason> {
         let mut inner = Self::new_base(params);
         inner.initialize_from_first_client_packet(*sender.ft, tcp)?;
 
         let socket = Socket::new(
-            match sender.ft.dst {
+            match host_dst {
                 SocketAddr::V4(_) => Domain::IPV4,
                 SocketAddr::V6(_) => Domain::IPV6,
             },
@@ -1489,7 +1484,7 @@ impl TcpConnection {
         // to wait and try again. This is different than the Linux behavior of
         // immediately failing. Default to the Linux behavior.
         #[cfg(windows)]
-        if sender.ft.dst.ip().is_loopback() {
+        if host_dst.ip().is_loopback() {
             if let Err(err) = crate::windows::disable_connection_retries(&socket) {
                 tracing::trace!(
                     err,
@@ -1501,7 +1496,7 @@ impl TcpConnection {
         }
 
         let socket = PolledSocket::new(sender.client.driver(), socket).map_err(DropReason::Io)?;
-        match socket.get().connect(&SockAddr::from(sender.ft.dst)) {
+        match socket.get().connect(&SockAddr::from(host_dst)) {
             Ok(_) => unreachable!(),
             Err(err) if is_connect_incomplete_error(&err) => (),
             Err(err) => {
@@ -1510,7 +1505,9 @@ impl TcpConnection {
                 return Err(DropReason::Io(err));
             }
         }
-        if is_local_address && let Ok(addr) = socket.get().local_addr() {
+        if sender.state.params.is_local_address(&host_dst)
+            && let Ok(addr) = socket.get().local_addr()
+        {
             match addr.as_socket() {
                 None => {
                     tracing::warn!(

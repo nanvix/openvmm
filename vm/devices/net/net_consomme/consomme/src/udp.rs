@@ -29,6 +29,7 @@ use crate::dns_resolver::DnsFlow;
 use crate::dns_resolver::DnsRequest;
 use crate::dns_resolver::DnsResponse;
 use crate::limits::FlowProtocol;
+use crate::static_ipv4::FlowDestination;
 use inspect::Inspect;
 use inspect::InspectMut;
 use inspect_counters::Counter;
@@ -69,10 +70,35 @@ use std::time::Instant;
 use crate::DNS_PORT;
 
 pub(crate) struct Udp {
-    connections: HashMap<SocketAddr, UdpConnection>,
+    connections: HashMap<UdpFlow, UdpConnection>,
     listeners: HashMap<PortForwardKey, UdpListener>,
     timeout: Duration,
     max_connections: Option<usize>,
+}
+
+// A guest port can talk both to the gateway and to a virtual address mapping
+// to the same host peer. Distinct sockets keep the reply identities unambiguous.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+enum UdpFlow {
+    Ordinary(SocketAddr),
+    Gateway(SocketAddr),
+}
+
+impl UdpFlow {
+    fn guest(self) -> SocketAddr {
+        match self {
+            Self::Ordinary(addr) | Self::Gateway(addr) => addr,
+        }
+    }
+}
+
+impl std::fmt::Display for UdpFlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ordinary(addr) => write!(f, "{addr}"),
+            Self::Gateway(addr) => write!(f, "{addr}-gateway"),
+        }
+    }
 }
 
 impl Udp {
@@ -87,12 +113,12 @@ impl Udp {
 
     /// Rejects a new guest flow when the active-flow limit is reached, before
     /// a host socket is bound for it.
-    fn check_flow_limit(&self, guest_addr: &SocketAddr) -> Result<(), DropReason> {
+    fn check_flow_limit(&self, flow: &UdpFlow) -> Result<(), DropReason> {
         crate::limits::check_flow_limit(
             FlowProtocol::Udp,
             &self.connections,
             self.max_connections,
-            guest_addr,
+            flow,
         )
     }
 }
@@ -151,7 +177,7 @@ impl UdpConnection {
     fn poll_conn(
         &mut self,
         cx: &mut Context<'_>,
-        dst_addr: &SocketAddr,
+        flow: UdpFlow,
         state: &mut ConsommeState,
         client: &mut impl Client,
     ) -> bool {
@@ -159,6 +185,7 @@ impl UdpConnection {
             return false;
         }
 
+        let dst_addr = flow.guest();
         let mut eth = EthernetFrame::new_unchecked(&mut state.buffer);
         loop {
             // Receive UDP packets while there are receive buffers available. This
@@ -186,17 +213,21 @@ impl UdpConnection {
                 },
             ) {
                 Poll::Ready(Ok((n, src_addr))) => {
-                    let ft = match ConsommeState::translate_remote_address(
-                        &state.params,
-                        &mut state.local_addr_map,
-                        &src_addr,
-                        dst_addr.port(),
-                    ) {
-                        Some(ft) => ft,
-                        None => FourTuple {
-                            src: src_addr,
-                            dst: *dst_addr,
+                    let ft = match flow {
+                        UdpFlow::Gateway(_) => FourTuple {
+                            src: SocketAddr::from((state.params.gateway_ip, src_addr.port())),
+                            dst: dst_addr,
                         },
+                        UdpFlow::Ordinary(_) => ConsommeState::translate_remote_address(
+                            &state.params,
+                            &mut state.local_addr_map,
+                            &src_addr,
+                            dst_addr.port(),
+                        )
+                        .unwrap_or(FourTuple {
+                            src: src_addr,
+                            dst: dst_addr,
+                        }),
                     };
                     let (packet_len, checksum_state) = build_udp_packet(
                         &mut eth,
@@ -233,7 +264,7 @@ impl UdpListener {
         cx: &mut Context<'_>,
         state: &mut ConsommeState,
         client: &mut impl Client,
-        connections: &HashMap<SocketAddr, UdpConnection>,
+        connections: &HashMap<UdpFlow, UdpConnection>,
     ) {
         let Some(socket) = self.socket.as_mut() else {
             return;
@@ -259,7 +290,7 @@ impl UdpListener {
                     if state.params.is_local_address(&other_addr) {
                         for (guest_addr, connection) in connections.iter() {
                             if other_addr.port() == connection.host_port {
-                                other_addr.set_port(guest_addr.port());
+                                other_addr.set_port(guest_addr.guest().port());
                                 break;
                             }
                         }
@@ -321,7 +352,7 @@ impl<T: Client> Access<'_, T> {
                 return false;
             }
 
-            conn.poll_conn(cx, dst_addr, &mut self.inner.state, self.client)
+            conn.poll_conn(cx, *dst_addr, &mut self.inner.state, self.client)
         });
 
         for listener in self.inner.udp.listeners.values_mut() {
@@ -466,8 +497,19 @@ impl<T: Client> Access<'_, T> {
         };
 
         // Resolve virtual mapped addresses back to the real host address.
-        let mut dst_sock_addr = self.inner.state.resolve_destination(&dst_sock_addr);
-        if self.inner.state.params.is_local_address(&dst_sock_addr) {
+        let route = self
+            .inner
+            .state
+            .resolve_flow_destination(&dst_sock_addr, IpProtocol::Udp)
+            .ok_or(DropReason::DestinationNotAllowed)?;
+        let mut dst_sock_addr = route.host_address();
+        let flow = match route {
+            FlowDestination::GatewayLoopback(_) => UdpFlow::Gateway(guest_addr),
+            FlowDestination::Host(_) => UdpFlow::Ordinary(guest_addr),
+        };
+        if matches!(flow, UdpFlow::Ordinary(_))
+            && self.inner.state.params.is_local_address(&dst_sock_addr)
+        {
             // This packet is destined for a local address. If the port matches a listener,
             // translate it so that the connection loops back to the expected destination.
             let key = PortForwardKey::from_socket_addr(dst_sock_addr, dst_sock_addr.port());
@@ -476,7 +518,7 @@ impl<T: Client> Access<'_, T> {
             }
         }
 
-        let conn = self.get_or_insert(guest_addr, Some(frame.src_addr))?;
+        let conn = self.get_or_insert(flow, Some(frame.src_addr))?;
         let socket = conn.socket.as_ref().unwrap().get();
         if conn.gso_size != checksum.gso {
             platform::set_udp_gso_size(socket, checksum.gso.unwrap_or(0))
@@ -503,19 +545,20 @@ impl<T: Client> Access<'_, T> {
 
     fn get_or_insert(
         &mut self,
-        guest_addr: SocketAddr,
+        flow: UdpFlow,
         guest_mac: Option<EthernetAddress>,
     ) -> Result<&mut UdpConnection, DropReason> {
-        self.inner.udp.check_flow_limit(&guest_addr)?;
-        let entry = self.inner.udp.connections.entry(guest_addr);
+        self.inner.udp.check_flow_limit(&flow)?;
+        let entry = self.inner.udp.connections.entry(flow);
         match entry {
             hash_map::Entry::Occupied(conn) => Ok(conn.into_mut()),
             hash_map::Entry::Vacant(e) => {
-                let bind_addr: SocketAddr = match guest_addr {
-                    SocketAddr::V4(_) => {
+                let bind_addr: SocketAddr = match flow {
+                    UdpFlow::Gateway(_) => SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+                    UdpFlow::Ordinary(SocketAddr::V4(_)) => {
                         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
                     }
-                    SocketAddr::V6(_) => {
+                    UdpFlow::Ordinary(SocketAddr::V6(_)) => {
                         SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
                     }
                 };

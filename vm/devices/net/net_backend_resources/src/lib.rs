@@ -27,6 +27,8 @@ pub mod null {
 
 /// Consomme backend.
 pub mod consomme {
+    pub mod static_ipv4;
+
     use mesh::MeshPayload;
     use vm_resource::ResourceId;
     use vm_resource::kind::NetEndpointHandleKind;
@@ -144,6 +146,18 @@ pub mod consomme {
         pub internal_dns: bool,
         /// Optional channel for runtime port bind/unbind after the endpoint starts.
         pub recv: Option<mesh::Receiver<ConsommeRequest>>,
+        /// Optional exact static identity, mutually exclusive with `cidr`.
+        pub static_ipv4: Option<static_ipv4::StaticIpv4Config>,
+        /// Override guest access to host-local destination addresses.
+        pub allow_host_local_access: Option<bool>,
+        /// Translate IPv4 gateway TCP/UDP to host loopback (`true`) or drop
+        /// it (`false`). A static identity enables translation by default;
+        /// otherwise an endpoint without either gateway option routes normally.
+        pub map_gateway_to_host_loopback: Option<bool>,
+        /// Exact gateway TCP port translated to host loopback even when the
+        /// general gateway mapping is disabled. On its own, this option only
+        /// permits that TCP port.
+        pub gateway_loopback_proxy_port: Option<u16>,
     }
 
     impl ResourceId<NetEndpointHandleKind> for ConsommeHandle {

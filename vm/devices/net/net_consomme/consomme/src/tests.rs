@@ -3,6 +3,7 @@
 
 mod fragments;
 mod limits;
+mod static_ipv4;
 
 use super::*;
 use pal_async::DefaultDriver;
@@ -757,27 +758,45 @@ fn build_ipv4_dns_query(
     src_port: u16,
     dns_payload: &[u8],
 ) -> usize {
+    build_ipv4_udp(
+        buf,
+        src_mac,
+        dst_mac,
+        (src_ip, src_port),
+        (dst_ip, DNS_PORT),
+        dns_payload,
+    )
+}
+
+fn build_ipv4_udp(
+    buf: &mut [u8],
+    src_mac: EthernetAddress,
+    dst_mac: EthernetAddress,
+    src: (Ipv4Address, u16),
+    dst: (Ipv4Address, u16),
+    payload: &[u8],
+) -> usize {
     let mut eth = EthernetFrame::new_unchecked(buf);
     eth.set_src_addr(src_mac);
     eth.set_dst_addr(dst_mac);
     eth.set_ethertype(EthernetProtocol::Ipv4);
 
     let ip_repr = Ipv4Repr {
-        src_addr: src_ip,
-        dst_addr: dst_ip,
+        src_addr: src.0,
+        dst_addr: dst.0,
         next_header: IpProtocol::Udp,
-        payload_len: UDP_HEADER_LEN + dns_payload.len(),
+        payload_len: UDP_HEADER_LEN + payload.len(),
         hop_limit: 64,
     };
     let mut ipv4 = Ipv4Packet::new_unchecked(eth.payload_mut());
     ip_repr.emit(&mut ipv4, &ChecksumCapabilities::default());
 
     let mut udp = UdpPacket::new_unchecked(ipv4.payload_mut());
-    udp.set_src_port(src_port);
-    udp.set_dst_port(DNS_PORT);
-    udp.set_len((UDP_HEADER_LEN + dns_payload.len()) as u16);
-    udp.payload_mut().copy_from_slice(dns_payload);
-    udp.fill_checksum(&src_ip.into(), &dst_ip.into());
+    udp.set_src_port(src.1);
+    udp.set_dst_port(dst.1);
+    udp.set_len((UDP_HEADER_LEN + payload.len()) as u16);
+    udp.payload_mut().copy_from_slice(payload);
+    udp.fill_checksum(&src.0.into(), &dst.0.into());
 
     ETHERNET_HEADER_LEN + ipv4.total_len() as usize
 }

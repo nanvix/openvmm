@@ -25,6 +25,7 @@ mod icmp;
 pub mod limits;
 mod local_addr_map;
 mod ndp;
+pub mod static_ipv4;
 mod tcp;
 mod udp;
 
@@ -195,6 +196,13 @@ pub struct ConsommeParams {
     /// If true, start the built-in DNS resolver. If false, the guest is given
     /// the host's DNS servers instead. Static DNS records are still answered.
     pub internal_dns: bool,
+    /// Translate IPv4 gateway TCP/UDP to host loopback (`Some(true)`) or drop
+    /// it (`Some(false)`), except for the TCP proxy port. With neither option
+    /// set, preserve ordinary destination routing.
+    pub map_gateway_to_host_loopback: Option<bool>,
+    /// Exact gateway TCP port translated to host loopback independently of the
+    /// general gateway mapping.
+    pub gateway_loopback_proxy_port: Option<u16>,
     /// Per-connection TCP receive ring buffer bounds (guest-to-host).
     pub tcp_rx_buffer: TcpBufferBounds,
     /// Per-connection TCP transmit ring buffer bounds (host-to-guest).
@@ -267,6 +275,8 @@ impl ConsommeParams {
             skip_ipv6_checks: false,
             allow_host_local_access: false,
             internal_dns: true,
+            map_gateway_to_host_loopback: None,
+            gateway_loopback_proxy_port: None,
             tcp_rx_buffer: DEFAULT_TCP_BUFFER_BOUNDS,
             tcp_tx_buffer: DEFAULT_TCP_BUFFER_BOUNDS,
             flow_limits: limits::FlowLimits::default(),

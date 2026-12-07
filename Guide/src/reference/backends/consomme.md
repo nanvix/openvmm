@@ -47,7 +47,24 @@ flowchart TB
 | Subnet mask | `255.255.255.0` |
 
 The subnet is configurable via the `--net consomme:<cidr>` CLI option.
-The gateway is always `.1` and the guest is always `.2`.
+With this option the gateway and guest are the first and second host
+addresses of the subnet, respectively.
+
+VM creators using `ConsommeHandle` can instead supply `static_ipv4`: the
+guest IPv4 address, prefix length (1–30), gateway IPv4 address (the first
+host in the subnet), and gateway MAC. The guest must be a different usable
+host in that subnet. This disables routable IPv6 prefix advertisement.
+
+Without a static identity or gateway policy, TCP and UDP to the gateway
+follow ordinary host routing after Consomme handles its own DNS and DHCP
+traffic. With a static identity, the default instead routes them to the
+same port on `127.0.0.1` on the host. Configure
+`map_gateway_to_host_loopback = false` to drop them; an optional
+`gateway_loopback_proxy_port` allows just that TCP port through. On a
+non-static endpoint, specifying only the proxy port likewise drops other
+gateway traffic. These settings do not enable direct access to host-local
+addresses or change IPv6 routing. Do not enable loopback translation for a
+guest that should not have access to host loopback services.
 
 ## Port forwarding
 
