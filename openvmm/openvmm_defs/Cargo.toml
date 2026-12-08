@@ -39,6 +39,9 @@ unix_socket = { workspace = true, features = ["mesh"] }
 anyhow.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+pal.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 virt_whp.workspace = true
 vmbus_proxy.workspace = true

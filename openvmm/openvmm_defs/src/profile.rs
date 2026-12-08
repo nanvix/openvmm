@@ -2,6 +2,13 @@
 // Licensed under the MIT License.
 
 //! Opt-in snapshot lifecycle profiling shared by OpenVMM components.
+//!
+//! Records contain whitespace-separated `key=value` fields after
+//! [`SNAPSHOT_PROFILE_PREFIX`]. When available, `monotonic_end_ns` follows `pid`
+//! and gives an absolute `CLOCK_MONOTONIC` sample immediately after the span
+//! ends. Subtracting `duration_ns` estimates its start in the same host-boot
+//! clock domain; scheduling can separate the two adjacent clock reads.
+//! Unsupported or failed clock reads omit the field without affecting the VM.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -107,6 +114,10 @@ impl ProfileSpan {
             return;
         };
         let ended = Instant::now();
+        #[cfg(target_os = "linux")]
+        let monotonic_end_ns = pal::unix::inherited_io::monotonic_time_ns().ok();
+        #[cfg(not(target_os = "linux"))]
+        let monotonic_end_ns = None;
         let process_started = PROCESS_STARTED.get().copied().unwrap_or(started);
         let line = format_record(
             operation,
@@ -115,6 +126,7 @@ impl ProfileSpan {
             ended.duration_since(started),
             ended.duration_since(process_started),
             std::process::id(),
+            monotonic_end_ns,
             counters,
         );
         // Profiling must never change VM behavior. In particular, a closed
@@ -123,6 +135,7 @@ impl ProfileSpan {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn format_record(
     operation: &str,
     phase: &str,
@@ -130,6 +143,7 @@ fn format_record(
     duration: Duration,
     process_elapsed: Duration,
     pid: u32,
+    monotonic_end_ns: Option<u64>,
     counters: ProfileCounters,
 ) -> String {
     let mut line = format!(
@@ -139,6 +153,9 @@ fn format_record(
         duration.as_nanos(),
         process_elapsed.as_nanos(),
     );
+    if let Some(value) = monotonic_end_ns {
+        let _ = write!(line, " monotonic_end_ns={value}");
+    }
     if let Some(value) = counters.logical_bytes {
         let _ = write!(line, " logical_bytes={value}");
     }
@@ -209,6 +226,7 @@ mod tests {
                 Duration::from_nanos(12),
                 Duration::from_nanos(34),
                 56,
+                Some(123456),
                 ProfileCounters {
                     logical_bytes: Some(78),
                     allocated_bytes: Some(90),
@@ -219,7 +237,26 @@ mod tests {
             ),
             "OPENVMM_SNAPSHOT_PROFILE_V1 operation=restore phase=artifact_open \
              exclusive=1 duration_ns=12 process_elapsed_ns=34 pid=56 \
+             monotonic_end_ns=123456 \
              logical_bytes=78 allocated_bytes=90"
+        );
+    }
+
+    #[test]
+    fn unavailable_monotonic_clock_omits_the_absolute_timestamp() {
+        assert_eq!(
+            format_record(
+                "restore",
+                "guest_resume",
+                false,
+                Duration::from_nanos(12),
+                Duration::from_nanos(34),
+                56,
+                None,
+                ProfileCounters::default(),
+            ),
+            "OPENVMM_SNAPSHOT_PROFILE_V1 operation=restore phase=guest_resume \
+             exclusive=0 duration_ns=12 process_elapsed_ns=34 pid=56"
         );
     }
 
@@ -232,6 +269,7 @@ mod tests {
             Duration::ZERO,
             Duration::ZERO,
             1,
+            None,
             ProfileCounters {
                 written_bytes: Some(4096),
                 written_pages: Some(5),

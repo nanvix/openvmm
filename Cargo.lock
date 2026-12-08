@@ -6254,6 +6254,7 @@ dependencies = [
  "mesh_worker",
  "net_backend_resources",
  "openvmm_pcat_locator",
+ "pal",
  "serial_uart_resources",
  "smbios_defs",
  "state_unit",
