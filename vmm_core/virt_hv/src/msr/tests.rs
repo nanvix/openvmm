@@ -14,7 +14,6 @@ use libhv_fake::FakeHv;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 use std::io;
-use virt::BindProcessor;
 use virt::x86::MsrError;
 use vm_topology::processor::TopologyBuilder;
 
@@ -36,7 +35,7 @@ async fn one_vp(driver: &DefaultDriver) -> (FakeHv, u64, HvPartition, HvProcesso
 #[async_test]
 async fn keeps_the_mtrrs_in_hvs_registers(driver: DefaultDriver) {
     let (fake, id, _partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let dev = Pic::default();
 
     let mtrrs = [
@@ -66,7 +65,7 @@ async fn keeps_the_mtrrs_in_hvs_registers(driver: DefaultDriver) {
 #[async_test]
 async fn fails_mtrr_writes_that_hv_refuses(driver: DefaultDriver) {
     let (fake, _id, _partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let dev = Pic::default();
 
     let invalid = Status::INVALID_REGISTER_VALUE;
@@ -91,7 +90,7 @@ async fn fails_mtrr_writes_that_hv_refuses(driver: DefaultDriver) {
 #[async_test]
 async fn answers_the_msrs_that_linux_reads(driver: DefaultDriver) {
     let (_fake, _id, _partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let dev = Pic::default();
 
     let reads = [
@@ -134,7 +133,7 @@ async fn answers_the_msrs_that_linux_reads(driver: DefaultDriver) {
 async fn answers_amds_msrs_on_amd(driver: DefaultDriver) {
     let fake = fake_hv();
     let (_partition, mut binders) = build_on_amd(&driver, &fake).await.unwrap();
-    let mut processor = binders[0].bind().unwrap();
+    let mut processor = binders[0].access();
     let dev = Pic::default();
 
     let (hwcr, ls_cfg) = (0xc001_0015, 0xc001_1020);
@@ -170,7 +169,7 @@ async fn answers_amds_msrs_on_amd(driver: DefaultDriver) {
     ));
 
     let (_fake, _id, _partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     assert!(matches!(
         processor.read_msr(&dev, hwcr),
         Err(MsrFault::Gp(MsrError::Unknown))

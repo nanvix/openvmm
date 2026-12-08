@@ -15,7 +15,7 @@ use crate::Error;
 use crate::HvPartition;
 use crate::HvPartitionInner;
 use crate::stage_b;
-use crate::vp::HvProcessor;
+use crate::vp::VpAccess;
 use hv1_emulator::hv::ProcessorVtlHv;
 use hvdef::Vtl;
 use libhv::Interrupt;
@@ -330,7 +330,7 @@ impl IoApicRouting for HvPartitionInner {
     }
 }
 
-impl HvProcessor<'_> {
+impl VpAccess<'_> {
     /// Prepares the VP's next dispatch with an event from its APIC, and says whether to dispatch:
     /// `Ready(Ok(()))` dispatches the VP, once the run loop has ended the PIC interrupt that the
     /// scan dropped, if any ([`Self::end_dropped_pic_interrupt`]); `Pending` waits for a wake, as
@@ -376,11 +376,9 @@ impl HvProcessor<'_> {
                 }
                 // `x86_init` resets the VP's registers and APIC, and makes an AP wait for a SIPI
                 // through its activity, whether it ran before or not; the BSP runs from the reset
-                // vector. It takes the VP's state access, which `&mut HvProcessor` implements, by
-                // reference.
+                // vector.
                 let vp_info = self.apic.vp_info;
-                let mut access = &mut *self;
-                if let Err(error) = vp::x86_init(&mut access, &vp_info) {
+                if let Err(error) = vp::x86_init(self, &vp_info) {
                     return Poll::Ready(Err(dev.fatal_error(error.into())));
                 }
                 self.apic.halted = false;
@@ -670,7 +668,7 @@ impl HvProcessor<'_> {
         } = &mut *self.apic;
         let client = HvApicClient {
             partition: self.partition,
-            vp: &mut *self.vp,
+            vp: &mut self.vp,
             vmtime,
             cr8_error,
             dev,

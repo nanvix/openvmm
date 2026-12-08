@@ -13,7 +13,7 @@ use crate::tests::build_on;
 use crate::tests::build_two_vps;
 use crate::tests::fake_hv;
 use crate::tests::fake_hv_with_stage_b;
-use crate::vp::HvProcessor;
+use crate::vp::VpAccess;
 use chipset::pic::DualPic;
 use chipset_device::interrupt::AcknowledgePicInterrupt;
 use chipset_device::interrupt::LineInterruptTarget;
@@ -46,7 +46,6 @@ use std::task::Wake;
 use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
-use virt::BindProcessor;
 use virt::Partition;
 use virt::VpHaltReason;
 use virt::VpIndex;
@@ -87,7 +86,7 @@ async fn vps(driver: &DefaultDriver, count: u32) -> (HvPartition, Vec<HvProcesso
     let topology = TopologyBuilder::new_x86().build(count).unwrap();
     let (partition, mut binders) = build(driver, &fake, &topology, &[]).await.unwrap();
     {
-        let mut processor = binders[0].bind().unwrap();
+        let mut processor = binders[0].access();
         processor.apic_write(&Pic::default(), 0xfee0_00f0, &0x1ff_u32.to_le_bytes());
         processor.vp.run_page().registers.rflags = IF_ON;
     }
@@ -101,7 +100,7 @@ async fn one_vp(driver: &DefaultDriver) -> (HvPartition, HvProcessorBinder) {
 }
 
 /// Scans the VP's APIC, as the run loop does before a dispatch.
-fn scan(processor: &mut HvProcessor<'_>, dev: &impl CpuIo) -> Poll<Result<(), VpHaltReason>> {
+fn scan(processor: &mut VpAccess<'_>, dev: &impl CpuIo) -> Poll<Result<(), VpHaltReason>> {
     processor.scan(dev, &mut Context::from_waker(Waker::noop()), true)
 }
 
@@ -126,7 +125,7 @@ fn sipi(vector: u8) -> Icr {
 /// Has `from` send the APIC whose ID is `apic_id` the IPI `icr`, as a guest does: it writes the
 /// ICR's high half, which names the destination, then its low half, which sends the IPI. The
 /// xAPIC's ICR takes 8-bit APIC IDs.
-fn send_ipi(from: &mut HvProcessor<'_>, apic_id: u32, icr: Icr) {
+fn send_ipi(from: &mut VpAccess<'_>, apic_id: u32, icr: Icr) {
     let destination = u8::try_from(apic_id).expect("an xAPIC destination");
     let icr = u64::from(icr.with_xapic_mda(destination));
     for (offset, value) in [(0x310, icr >> 32), (0x300, icr & 0xffff_ffff)] {
@@ -144,7 +143,7 @@ async fn an_ap_that_waits_for_a_sipi_takes_no_events(driver: DefaultDriver) {
     let fake = fake_hv();
     let topology = TopologyBuilder::new_x86().build(2).unwrap();
     let (partition, mut binders) = build(&driver, &fake, &topology, &[]).await.unwrap();
-    let mut ap = binders[1].bind().unwrap();
+    let mut ap = binders[1].access();
     let apic_id = topology.vps_arch().nth(1).unwrap().apic_id;
     let nmi = MsiRequest {
         address: 0xfee0_0000 | u64::from(apic_id) << 12,
@@ -173,7 +172,7 @@ async fn an_ap_that_waits_for_a_sipi_takes_no_events(driver: DefaultDriver) {
 #[async_test]
 async fn injects_an_interrupt_that_the_vp_can_take(driver: DefaultDriver) {
     let (partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
 
     partition.request_msi(Vtl::Vtl0, msi(0x30));
     assert!(matches!(
@@ -198,7 +197,7 @@ async fn injects_an_interrupt_that_the_vp_can_take(driver: DefaultDriver) {
 #[async_test]
 async fn waits_for_a_window_until_the_vp_can_take_it(driver: DefaultDriver) {
     let (partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
 
     partition.request_msi(Vtl::Vtl0, msi(0x30));
     for (rflags, cr8) in [(IF_OFF, 0), (IF_ON, 3)] {
@@ -233,7 +232,7 @@ async fn waits_for_a_window_until_the_vp_can_take_it(driver: DefaultDriver) {
 #[async_test]
 async fn a_halted_vp_waits_for_an_interrupt(driver: DefaultDriver) {
     let (partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
 
     processor.apic.halt();
     assert!(scan(&mut processor, &Pic::default()).is_pending());
@@ -250,7 +249,7 @@ async fn a_halted_vp_waits_for_an_interrupt(driver: DefaultDriver) {
 #[async_test]
 async fn routes_ioapic_interrupts_to_the_apic(driver: DefaultDriver) {
     let (partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let routing = partition.ioapic_routing();
     routing.set_irq_route(4, Some(msi(0x34)));
 
@@ -273,7 +272,7 @@ async fn routes_ioapic_interrupts_to_the_apic(driver: DefaultDriver) {
 #[async_test]
 async fn waits_for_an_nmi_window(driver: DefaultDriver) {
     let (partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
 
     partition.request_msi(Vtl::Vtl0, msi(0x400));
     processor.vp.run_page().registers.interrupt_state = InterruptState(InterruptState::NMI_MASKED);
@@ -308,7 +307,7 @@ async fn starts_an_ap_with_init_and_sipi(driver: DefaultDriver) {
     let [bsp, ap] = &mut binders[..] else {
         panic!("two VPs expected");
     };
-    let (mut bsp, mut ap) = (bsp.bind().unwrap(), ap.bind().unwrap());
+    let (mut bsp, mut ap) = (bsp.access(), ap.access());
     let apic_id = ap.apic.vp_info.apic_id;
     let nmi = MsiRequest {
         address: 0xfee0_0000 | u64::from(apic_id) << 12,
@@ -359,7 +358,7 @@ async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
     let [bsp, ap] = &mut binders[..] else {
         panic!("two VPs expected");
     };
-    let (mut bsp, mut ap) = (bsp.bind().unwrap(), ap.bind().unwrap());
+    let (mut bsp, mut ap) = (bsp.access(), ap.access());
     let apic_id = ap.apic.vp_info.apic_id;
     send_ipi(&mut bsp, apic_id, init());
     send_ipi(&mut bsp, apic_id, sipi(0x9a));
@@ -412,7 +411,7 @@ async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
 #[async_test]
 async fn switches_to_x2apic_through_the_base_msr(driver: DefaultDriver) {
     let (_partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let dev = Pic::default();
 
     let mut svr = [0; 4];
@@ -445,13 +444,13 @@ async fn starts_in_x2apic_mode_when_the_topology_enables_it(driver: DefaultDrive
     let dev = Pic::default();
 
     for (index, binder) in binders.iter_mut().enumerate() {
-        let mut processor = binder.bind().unwrap();
+        let mut processor = binder.access();
         let base = if index == 0 { 0xfee0_0d00 } else { 0xfee0_0c00 };
         assert!(matches!(processor.read_msr(&dev, 0x1b), Ok(value) if value == base));
         assert_eq!(processor.apic_base(), None);
         assert!(matches!(processor.read_msr(&dev, 0x802), Ok(id) if id == index as u64));
     }
-    let mut processor = binders[0].bind().unwrap();
+    let mut processor = binders[0].access();
     assert!(processor.write_msr(&dev, 0x808, 0x30).is_ok());
     let mut cr8 = [0];
     processor
@@ -469,7 +468,7 @@ async fn starts_in_x2apic_mode_when_the_topology_enables_it(driver: DefaultDrive
 #[async_test]
 async fn aliases_the_tpr_to_cr8(driver: DefaultDriver) {
     let (_partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let dev = Pic::default();
 
     processor.apic_write(&dev, 0xfee0_0080, &0x50_u32.to_le_bytes());
@@ -495,7 +494,7 @@ async fn halts_a_vp_whose_cr8_hv_doesnt_take(driver: DefaultDriver) {
     let fake = fake_hv();
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
     let (_partition, mut binders) = build(&driver, &fake, &topology, &[]).await.unwrap();
-    let mut processor = binders[0].bind().unwrap();
+    let mut processor = binders[0].access();
     let dev = Errors::default();
 
     fake.fail_next(io::ErrorKind::InvalidInput, Status::INVALID_PARAMETER);
@@ -519,9 +518,9 @@ async fn halts_a_vp_whose_cr8_hv_doesnt_take(driver: DefaultDriver) {
 #[async_test]
 async fn keeps_the_tprs_reserved_bits_out_of_cr8(driver: DefaultDriver) {
     let (_partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let dev = Errors::default();
-    let cr8 = |processor: &HvProcessor<'_>| {
+    let cr8 = |processor: &VpAccess<'_>| {
         let mut cr8 = [0];
         let names = [RegisterName::CR8];
         processor.vp.get_registers(&names, &mut cr8).unwrap();
@@ -590,7 +589,7 @@ async fn wakes_a_halted_vp_for_its_timer(driver: DefaultDriver) {
     let fake = fake_hv();
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
     let (_partition, mut binders) = build_on(&vmtime, &fake, &topology, &[], None).unwrap();
-    let mut processor = binders[0].bind().unwrap();
+    let mut processor = binders[0].access();
     let dev = Pic::default();
     // The spurious-interrupt register enables the APIC, and the timer counts at 200 MHz, divided
     // by 1, down from 4000000, then raises vector 40h once.
@@ -623,7 +622,7 @@ async fn wakes_a_halted_vp_for_its_timer(driver: DefaultDriver) {
 #[async_test]
 async fn saves_and_restores_the_activity(driver: DefaultDriver) {
     let (_partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let activity = vp::Activity {
         mp_state: vp::MpState::Halted,
         nmi_pending: true,
@@ -646,8 +645,8 @@ async fn saves_and_restores_the_activity(driver: DefaultDriver) {
 #[async_test]
 async fn restores_an_activity_without_the_events_that_the_vp_held(driver: DefaultDriver) {
     let (_partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
-    let holds: [fn(&mut HvProcessor<'_>); 4] = [
+    let mut processor = binder.access();
+    let holds: [fn(&mut VpAccess<'_>); 4] = [
         |processor| processor.vp.run_page().control.injection = interrupt(0x40),
         |processor| {
             let name = [RegisterName::PENDING_INTERRUPTION];
@@ -679,7 +678,7 @@ async fn restores_an_activity_without_the_events_that_the_vp_held(driver: Defaul
 #[async_test]
 async fn injects_the_pics_extint(driver: DefaultDriver) {
     let (partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let lint0 = 0x700_u32.to_le_bytes();
     processor.apic_write(&Pic::default(), 0xfee0_0350, &lint0);
     let pic = Pic::with_vector(0x20);
@@ -704,7 +703,7 @@ async fn injects_the_pics_extint(driver: DefaultDriver) {
 async fn leaves_an_ap_to_hv_in_stage_b(driver: DefaultDriver) {
     let fake = fake_hv_with_stage_b();
     let (_id, _partition, mut binders) = build_two_vps(&driver, &fake, false).await;
-    let mut ap = binders[1].bind().unwrap();
+    let mut ap = binders[1].access();
     assert!(matches!(
         scan(&mut ap, &Pic::default()),
         Poll::Ready(Ok(()))
@@ -722,7 +721,7 @@ async fn leaves_an_ap_to_hv_in_stage_b(driver: DefaultDriver) {
 async fn injects_the_pics_interrupt_at_hvs_window_in_stage_b(driver: DefaultDriver) {
     let fake = fake_hv_with_stage_b();
     let (id, partition, mut binders) = build_two_vps(&driver, &fake, false).await;
-    let mut processor = binders[0].bind().unwrap();
+    let mut processor = binders[0].access();
     processor.vp.run_page().registers.rflags = IF_ON;
     let pic = Pic::with_vector(0x20);
 
@@ -756,7 +755,7 @@ async fn injects_the_pics_interrupt_at_hvs_window_in_stage_b(driver: DefaultDriv
 #[async_test]
 async fn ends_the_pic_interrupts_that_it_drops(driver: DefaultDriver) {
     let (partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let lint0 = 0x700_u32.to_le_bytes();
     processor.apic_write(&Pic::default(), 0xfee0_0350, &lint0);
     let dev = PicDevices::new(8, 0x70);
@@ -785,7 +784,7 @@ async fn ends_the_pic_interrupts_that_it_drops(driver: DefaultDriver) {
 #[async_test]
 async fn leaves_the_other_pics_interrupt_in_service(driver: DefaultDriver) {
     let (partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let lint0 = 0x700_u32.to_le_bytes();
     processor.apic_write(&Pic::default(), 0xfee0_0350, &lint0);
 
@@ -814,7 +813,7 @@ async fn leaves_the_other_pics_interrupt_in_service(driver: DefaultDriver) {
 /// the run loop does. Says whether the scan dropped one.
 async fn raise(
     partition: &HvPartition,
-    processor: &mut HvProcessor<'_>,
+    processor: &mut VpAccess<'_>,
     dev: &PicDevices,
     irq: u32,
 ) -> bool {
@@ -839,7 +838,7 @@ async fn raise(
 #[async_test]
 async fn holds_the_pics_until_a_dropped_interrupt_ends(driver: DefaultDriver) {
     let (partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let lint0 = 0x700_u32.to_le_bytes();
     processor.apic_write(&Pic::default(), 0xfee0_0350, &lint0);
     let dev = PicDevices::new(8, 0x70);
@@ -973,7 +972,7 @@ impl CpuIo for PortWrites {
 #[async_test]
 async fn asks_for_a_window_for_an_interrupt_behind_an_nmi(driver: DefaultDriver) {
     let (partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
 
     partition.request_msi(Vtl::Vtl0, msi(0x400));
     partition.request_msi(Vtl::Vtl0, msi(0x30));
@@ -1008,7 +1007,7 @@ async fn asks_for_a_window_for_an_interrupt_behind_an_nmi(driver: DefaultDriver)
 #[async_test]
 async fn asks_for_windows_while_the_run_page_holds_an_event(driver: DefaultDriver) {
     let (partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     processor.vp.run_page().control.injection = interrupt(0x50);
 
     partition.request_msi(Vtl::Vtl0, msi(0x400));
@@ -1042,7 +1041,7 @@ async fn a_timer_shorter_than_a_scan_doesnt_hold_it(driver: DefaultDriver) {
     let fake = fake_hv();
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
     let (_partition, mut binders) = build_on(&vmtime, &fake, &topology, &[], None).unwrap();
-    let mut processor = binders[0].bind().unwrap();
+    let mut processor = binders[0].access();
     let dev = Pic::default();
     // The spurious-interrupt register enables the APIC, and the timer counts at 200 MHz, divided
     // by 1, down from 1, then raises vector 40h and starts again. The timer has fired by the first

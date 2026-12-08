@@ -15,6 +15,8 @@ use hvdef::Vtl;
 use inspect::InspectMut;
 use libhv::DispatchOutcome;
 use pal::unix::pthread::Pthread;
+use parking_lot::Mutex;
+use parking_lot::MutexGuard;
 use parking_lot::RwLock;
 use std::convert::Infallible;
 use std::future::poll_fn;
@@ -125,8 +127,7 @@ impl HvVpInner {
 
 /// Binds a VP to the thread that runs it.
 pub struct HvProcessorBinder {
-    /// The VP, which lives as long as its binder, and goes before its partition.
-    vp: libhv::Vp,
+    vp: Arc<Mutex<libhv::Vp>>,
     partition: Arc<HvPartitionInner>,
     inner: Arc<HvVpInner>,
     apic: ApicState,
@@ -136,7 +137,7 @@ impl HvProcessorBinder {
     pub(crate) fn new(
         partition: Arc<HvPartitionInner>,
         inner: Arc<HvVpInner>,
-        vp: libhv::Vp,
+        vp: Arc<Mutex<libhv::Vp>>,
         apic: ApicState,
     ) -> Self {
         Self {
@@ -146,6 +147,17 @@ impl HvProcessorBinder {
             apic,
         }
     }
+
+    /// Binding lasts for the VP thread's lifetime, including stops. Borrow the run page only for
+    /// the duration of a run or state access, so the partition can use the idle BSP's registers.
+    pub(crate) fn access(&mut self) -> VpAccess<'_> {
+        VpAccess {
+            vp: self.vp.lock(),
+            partition: &self.partition,
+            inner: &self.inner,
+            apic: &mut self.apic,
+        }
+    }
 }
 
 impl virt::BindProcessor for HvProcessorBinder {
@@ -153,29 +165,23 @@ impl virt::BindProcessor for HvProcessorBinder {
     type Error = Error;
 
     fn bind(&mut self) -> Result<HvProcessor<'_>, Error> {
-        Ok(HvProcessor {
-            vp: &mut self.vp,
-            partition: &self.partition,
-            inner: &self.inner,
-            apic: &mut self.apic,
-        })
+        Ok(HvProcessor(self))
     }
 }
 
 /// A VP bound to the current thread.
 #[derive(InspectMut)]
-pub struct HvProcessor<'a> {
-    #[inspect(skip)]
-    pub(crate) vp: &'a mut libhv::Vp,
-    #[inspect(skip)]
+pub struct HvProcessor<'a>(#[inspect(skip)] &'a mut HvProcessorBinder);
+
+/// Exclusive access to a VP and its run page.
+pub struct VpAccess<'a> {
+    pub(crate) vp: MutexGuard<'a, libhv::Vp>,
     pub(crate) partition: &'a HvPartitionInner,
-    #[inspect(skip)]
     pub(crate) inner: &'a HvVpInner,
-    #[inspect(skip)]
     pub(crate) apic: &'a mut ApicState,
 }
 
-impl HvProcessor<'_> {
+impl VpAccess<'_> {
     pub(crate) fn vp_index(&self) -> VpIndex {
         VpIndex::new(self.vp.index().0)
     }
@@ -211,7 +217,7 @@ impl Drop for Running<'_> {
 
 impl virt::Processor for HvProcessor<'_> {
     type StateAccess<'b>
-        = &'b mut Self
+        = VpAccess<'b>
     where
         Self: 'b;
 
@@ -223,6 +229,23 @@ impl virt::Processor for HvProcessor<'_> {
         Err(Error::NotSupported)
     }
 
+    async fn run_vp(
+        &mut self,
+        stop: StopVp<'_>,
+        dev: &impl CpuIo,
+    ) -> Result<Infallible, VpHaltReason> {
+        self.0.access().run_vp(stop, dev).await
+    }
+
+    fn flush_async_requests(&mut self) {}
+
+    fn access_state(&mut self, vtl: Vtl) -> VpAccess<'_> {
+        assert_eq!(vtl, Vtl::Vtl0);
+        self.0.access()
+    }
+}
+
+impl VpAccess<'_> {
     async fn run_vp(
         &mut self,
         stop: StopVp<'_>,
@@ -252,18 +275,11 @@ impl virt::Processor for HvProcessor<'_> {
             if self.end_dropped_pic_interrupt(&pic_ports).await {
                 continue;
             }
-            match kick::dispatch(self.vp) {
+            match kick::dispatch(&self.vp) {
                 Ok(DispatchOutcome::Exit) => self.handle_exit(&pic_ports).await?,
                 Ok(DispatchOutcome::Cancelled) => {}
                 Err(error) => return Err(dev.fatal_error(Error::Hv(error).into())),
             }
         }
-    }
-
-    fn flush_async_requests(&mut self) {}
-
-    fn access_state(&mut self, vtl: Vtl) -> &mut Self {
-        assert_eq!(vtl, Vtl::Vtl0);
-        self
     }
 }

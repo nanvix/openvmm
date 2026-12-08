@@ -7,6 +7,7 @@ use crate::tests::Pic;
 use crate::tests::build_with;
 use crate::tests::fake_hv;
 use hvdef::Vtl;
+use libhv::hv_abi::discovery::FastPaths;
 use libhv::hv_abi::message::AccessType;
 use libhv::hv_abi::message::ExecutionState;
 use libhv::hv_abi::message::HypercallIntercept;
@@ -27,6 +28,10 @@ use std::task::Poll;
 use virt::BindProcessor;
 use virt::Hv1;
 use virt::HvConfig;
+use virt::PartitionAccessState;
+use virt::Processor;
+use virt::x86::vm::AccessVmState;
+use virt::x86::vm::HypercallMsrs;
 use vm_topology::processor::TopologyBuilder;
 use vmcore::synic::EventPort;
 use vmcore::synic::MessagePort;
@@ -66,7 +71,16 @@ async fn one_vp(
     driver: &DefaultDriver,
     hv1: bool,
 ) -> (FakeHv, u64, HvPartition, HvProcessorBinder) {
+    one_vp_with_paths(driver, hv1, FastPaths::default()).await
+}
+
+async fn one_vp_with_paths(
+    driver: &DefaultDriver,
+    hv1: bool,
+    paths: FastPaths,
+) -> (FakeHv, u64, HvPartition, HvProcessorBinder) {
     let fake = fake_hv();
+    fake.set_fast_paths(paths);
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
     let hv_config = hv1.then_some(HvConfig {
         allow_device_assignment: false,
@@ -164,7 +178,7 @@ async fn posts_messages_and_signals_events(driver: DefaultDriver) {
     input[12..16].copy_from_slice(&4_u32.to_le_bytes());
     input[16..].copy_from_slice(&[1, 2, 3, 4]);
     partition.inner.gm.write_at(0x30_000, &input).unwrap();
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let dev = Pic::default();
     processor
         .write_msr(&dev, HYPERCALL, HYPERCALL_PAGE)
@@ -204,7 +218,7 @@ async fn fails_unknown_calls_and_takes_the_32_bit_convention(driver: DefaultDriv
     let _event_port = ports
         .add_event_port(8, Vtl::Vtl0, flags.clone(), None)
         .unwrap();
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let dev = Pic::default();
     processor
         .write_msr(&dev, HYPERCALL, HYPERCALL_PAGE)
@@ -253,7 +267,7 @@ async fn fails_unknown_calls_and_takes_the_32_bit_convention(driver: DefaultDriv
 #[async_test]
 async fn returns_32_bit_results_in_edx_and_eax(driver: DefaultDriver) {
     let (_fake, _id, _partition, mut binder) = one_vp(&driver, true).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let dev = Pic::default();
     processor
         .write_msr(&dev, HYPERCALL, HYPERCALL_PAGE)
@@ -288,7 +302,7 @@ async fn raises_ud_outside_the_interfaces_rules(driver: DefaultDriver) {
     ];
     for (hv1, writes, state, cs_attributes) in cases {
         let (fake, id, _partition, mut binder) = one_vp(&driver, hv1).await;
-        let mut processor = binder.bind().unwrap();
+        let mut processor = binder.access();
         let dev = Pic::default();
         for &value in writes {
             processor.write_msr(&dev, HYPERCALL, value).unwrap();
@@ -302,4 +316,104 @@ async fn raises_ud_outside_the_interfaces_rules(driver: DefaultDriver) {
         let ud = PendingException::PENDING | 6 << PendingException::VECTOR_SHIFT;
         assert_eq!(fake.register(id, 0, RegisterName::PENDING_EVENT0.0), ud);
     }
+}
+
+#[async_test]
+async fn opts_only_hv1_children_into_the_advertised_page(driver: DefaultDriver) {
+    for (hv1, paths, owns_page) in [
+        (true, FastPaths::default(), false),
+        (false, FastPaths::HYPERCALL_PAGE, false),
+        (true, FastPaths::HYPERCALL_PAGE, true),
+    ] {
+        let (fake, id, partition, _binder) = one_vp_with_paths(&driver, hv1, paths).await;
+        let ranges = fake.msr_policy(id);
+        let holds = |msr| ranges.iter().any(|r| (r.first..=r.last).contains(&msr));
+        assert_eq!(holds(hvdef::HV_X64_MSR_GUEST_OS_ID), owns_page);
+        assert_eq!(holds(HYPERCALL), owns_page);
+        assert!(holds(0x277)); // IA32_PAT, in the default policy.
+        assert!(fake.hypercall_policy(id).is_empty());
+        if !owns_page {
+            let mut state = partition.access_state(Vtl::Vtl0);
+            assert!(matches!(state.hypercall(), Err(crate::Error::NotSupported)));
+            assert!(matches!(
+                state.set_hypercall(&HypercallMsrs::default()),
+                Err(crate::Error::NotSupported)
+            ));
+        }
+    }
+}
+
+// hv forwards this call after checking its own enabled page. No WRMSR reached the emulator.
+#[async_test]
+async fn dispatches_a_call_forwarded_by_the_page_owner(driver: DefaultDriver) {
+    let (fake, id, _partition, mut binder) =
+        one_vp_with_paths(&driver, true, FastPaths::HYPERCALL_PAGE).await;
+    let mut processor = binder.access();
+    processor
+        .vp
+        .set_registers(&[RegisterName::HYPERCALL], &[HYPERCALL_PAGE.into()])
+        .unwrap();
+    assert_eq!(
+        processor
+            .apic
+            .hv
+            .as_ref()
+            .unwrap()
+            .msr_read(HYPERCALL)
+            .unwrap(),
+        0
+    );
+    let registers = &mut processor.vp.run_page().registers;
+    registers.rip = 0x1000;
+    registers.dirty |= RegisterPage::DIRTY_INSTRUCTION_POINTER;
+    registers.gp[RCX] = UNKNOWN_CALL;
+    processor.vp.run_page().control.message = vmcall(0);
+    processor.handle_exit(&Pic::default()).await.unwrap();
+    assert_eq!(fake.register(id, 0, RegisterName::PENDING_EVENT0.0), 0);
+    let registers = &processor.vp.run_page().registers;
+    assert_eq!(
+        (registers.rip, registers.gp[RAX]),
+        (0x1003, INVALID_HYPERCALL_CODE)
+    );
+}
+
+#[async_test]
+async fn transfers_hvs_page_msrs_between_stopped_bound_vps(driver: DefaultDriver) {
+    let (_, _, source, mut src) = one_vp_with_paths(&driver, true, FastPaths::HYPERCALL_PAGE).await;
+    let mut bound = src.bind().unwrap();
+    let msrs = HypercallMsrs {
+        guest_os_id: 0x8100_0000_0000_0042,
+        hypercall: 0x1_0002, // Locked, disabled: no backing frame is needed.
+    };
+    let mut source_state = source.access_state(Vtl::Vtl0);
+    {
+        let active = bound.access_state(Vtl::Vtl0);
+        active
+            .vp
+            .set_registers(
+                &[RegisterName::GUEST_OS_ID, RegisterName::HYPERCALL],
+                &[msrs.guest_os_id.into(), msrs.hypercall.into()],
+            )
+            .unwrap();
+        assert!(matches!(
+            source_state.hypercall(),
+            Err(crate::Error::BspBusy)
+        ));
+    }
+    let saved = source_state.hypercall().unwrap();
+    assert_eq!(saved, msrs);
+
+    let (fake, id, target, mut dst) =
+        one_vp_with_paths(&driver, true, FastPaths::HYPERCALL_PAGE).await;
+    let _bound = dst.bind().unwrap();
+    let mut target_state = target.access_state(Vtl::Vtl0);
+    target_state.set_hypercall(&saved).unwrap();
+    assert_eq!(
+        fake.register(id, 0, RegisterName::GUEST_OS_ID.0),
+        msrs.guest_os_id.into()
+    );
+    assert_eq!(
+        fake.register(id, 0, RegisterName::HYPERCALL.0),
+        msrs.hypercall.into()
+    );
 }

@@ -10,7 +10,7 @@
 mod tests;
 
 use crate::Error;
-use crate::vp::HvProcessor;
+use crate::vp::VpAccess;
 use hvdef::HvRegisterValue;
 use hvdef::HvX64RegisterName;
 use libhv::hv_abi::register::RegisterName;
@@ -18,31 +18,29 @@ use libhv::hv_abi::vp::StateType;
 use virt::state::HvRegisterState;
 use virt::x86::vp;
 
-impl HvProcessor<'_> {
-    /// State element `T`, from hv's registers.
-    fn get_register_state<T, const N: usize>(&self) -> Result<T, Error>
-    where
-        T: HvRegisterState<HvX64RegisterName, N>,
-    {
-        let mut state = T::default();
-        let names = state.names().map(|name| RegisterName(name.0));
-        let mut values = [0; N];
-        self.vp.get_registers(&names, &mut values)?;
-        state.set_values(values.into_iter().map(HvRegisterValue::from));
-        Ok(state)
-    }
+/// State element `T`, from hv's registers.
+pub(crate) fn get_register_state<T, const N: usize>(vp: &libhv::Vp) -> Result<T, Error>
+where
+    T: HvRegisterState<HvX64RegisterName, N>,
+{
+    let mut state = T::default();
+    let names = state.names().map(|name| RegisterName(name.0));
+    let mut values = [0; N];
+    vp.get_registers(&names, &mut values)?;
+    state.set_values(values.into_iter().map(HvRegisterValue::from));
+    Ok(state)
+}
 
-    /// Writes state element `state` to hv's registers.
-    fn set_register_state<T, const N: usize>(&self, state: &T) -> Result<(), Error>
-    where
-        T: HvRegisterState<HvX64RegisterName, N>,
-    {
-        let names = state.names().map(|name| RegisterName(name.0));
-        let mut values = [HvRegisterValue::from(0u128); N];
-        state.get_values(values.iter_mut());
-        let values = values.map(|value| value.as_u128());
-        Ok(self.vp.set_registers(&names, &values)?)
-    }
+/// Writes state element `state` to hv's registers.
+pub(crate) fn set_register_state<T, const N: usize>(vp: &libhv::Vp, state: &T) -> Result<(), Error>
+where
+    T: HvRegisterState<HvX64RegisterName, N>,
+{
+    let names = state.names().map(|name| RegisterName(name.0));
+    let mut values = [HvRegisterValue::from(0u128); N];
+    state.get_values(values.iter_mut());
+    let values = values.map(|value| value.as_u128());
+    Ok(vp.set_registers(&names, &values)?)
 }
 
 /// Accessors for state that hv keeps in registers.
@@ -50,11 +48,11 @@ macro_rules! register_state {
     ($($get:ident, $set:ident, $ty:ty;)*) => {
         $(
             fn $get(&mut self) -> Result<$ty, Error> {
-                self.get_register_state()
+                get_register_state(&self.vp)
             }
 
             fn $set(&mut self, value: &$ty) -> Result<(), Error> {
-                self.set_register_state(value)
+                set_register_state(&self.vp, value)
             }
         )*
     };
@@ -75,7 +73,7 @@ macro_rules! unsupported_state {
     };
 }
 
-impl vp::AccessVpState for &mut HvProcessor<'_> {
+impl vp::AccessVpState for VpAccess<'_> {
     type Error = Error;
 
     fn caps(&self) -> &virt::PartitionCapabilities {
@@ -101,13 +99,13 @@ impl vp::AccessVpState for &mut HvProcessor<'_> {
     }
 
     fn tsc(&mut self) -> Result<vp::Tsc, Error> {
-        self.get_register_state()
+        get_register_state(&self.vp)
     }
 
     // A `Tsc` write sets the partition's TSC offset, which its VPs share, and which the HV#1
     // interface's reference time follows.
     fn set_tsc(&mut self, value: &vp::Tsc) -> Result<(), Error> {
-        self.set_register_state(value)?;
+        set_register_state(&self.vp, value)?;
         Ok(self.partition.reload_tsc_offset()?)
     }
 
@@ -117,14 +115,14 @@ impl vp::AccessVpState for &mut HvProcessor<'_> {
         if !self.partition.stage_b {
             return Err(Error::NotSupported);
         }
-        self.get_register_state()
+        get_register_state(&self.vp)
     }
 
     fn set_tsc_deadline(&mut self, value: &vp::TscDeadline) -> Result<(), Error> {
         if !self.partition.stage_b {
             return Err(Error::NotSupported);
         }
-        self.set_register_state(value)
+        set_register_state(&self.vp, value)
     }
 
     // The HV#1 interface comes later; hv offers no nested virtualization.
