@@ -13,7 +13,7 @@ use crate::tests::build_from;
 use crate::tests::build_with;
 use crate::tests::fake_hv;
 use crate::tests::test_hv;
-use crate::vp::HvProcessor;
+use crate::vp::VpAccess;
 use hvdef::HvFeatures;
 use hvdef::HvSynicStimerConfig;
 use hvdef::Vtl;
@@ -25,9 +25,7 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
-use virt::BindProcessor;
 use virt::HvConfig;
-use virt::Processor;
 use virt::VpIndex;
 use virt::synic::Synic;
 use virt::x86::MsrError;
@@ -116,7 +114,7 @@ async fn offers_the_interface_with_hv1(driver: DefaultDriver) {
 
 /// Enables VP 0's APIC and interrupts, and its SynIC with the message page at page 20h and the
 /// event flags page at page 21h, and SINT `sint` with `vector`, as the guest does.
-fn enable_synic(processor: &mut HvProcessor<'_>, sint: u32, vector: u64) {
+fn enable_synic(processor: &mut VpAccess<'_>, sint: u32, vector: u64) {
     let dev = Pic::default();
     processor.apic_write(&dev, 0xfee0_00f0, &0x1ff_u32.to_le_bytes());
     processor.vp.run_page().registers.rflags = 0x202;
@@ -132,7 +130,7 @@ fn enable_synic(processor: &mut HvProcessor<'_>, sint: u32, vector: u64) {
 
 /// Scans VP 0, as the run loop does before a dispatch, and returns the interruption that the scan
 /// leaves for hv to inject.
-fn scan(processor: &mut HvProcessor<'_>) -> PendingInterruption {
+fn scan(processor: &mut VpAccess<'_>) -> PendingInterruption {
     let mut cx = Context::from_waker(Waker::noop());
     let ready = processor.scan(&Pic::default(), &mut cx, true);
     assert!(matches!(ready, Poll::Ready(Ok(()))));
@@ -150,7 +148,7 @@ fn interrupt(vector: u8) -> PendingInterruption {
 #[async_test]
 async fn posts_messages_to_the_message_page(driver: DefaultDriver) {
     let (_fake, _id, partition, mut binder) = one_vp(&driver, true).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     enable_synic(&mut processor, 2, 0x40);
 
     Synic::post_message(
@@ -204,7 +202,7 @@ async fn drops_messages_to_a_full_queue(driver: DefaultDriver) {
 #[async_test]
 async fn signals_events_to_the_event_flags_page(driver: DefaultDriver) {
     let (_fake, _id, partition, mut binder) = one_vp(&driver, true).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     enable_synic(&mut processor, 3, 0x41);
 
     let inner = partition.inner.clone();
@@ -228,7 +226,7 @@ async fn signals_events_to_the_event_flags_page(driver: DefaultDriver) {
 #[async_test]
 async fn answers_the_interfaces_msrs(driver: DefaultDriver) {
     let (_fake, _id, partition, mut binder) = one_vp(&driver, true).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let dev = Pic::default();
 
     let guest_os_id = 0x8100_0000_0000_0001;
@@ -261,7 +259,7 @@ async fn answers_the_interfaces_msrs(driver: DefaultDriver) {
     ));
 
     let (_fake, _id, _partition, mut binder) = one_vp(&driver, false).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     for msr in [GUEST_OS_ID, APIC_FREQUENCY] {
         assert!(matches!(
             processor.read_msr(&dev, msr),
@@ -297,7 +295,7 @@ async fn writes_vmmcall_in_an_amd_childs_hypercall_page(driver: DefaultDriver) {
     let amd = [*b"Auth", *b"enti", *b"cAMD"].map(u32::from_le_bytes);
     assert_eq!([ebx, edx, ecx], amd);
 
-    let mut processor = binders[0].bind().unwrap();
+    let mut processor = binders[0].access();
     let dev = Pic::default();
     processor
         .write_msr(&dev, GUEST_OS_ID, 0x8100_0000_0000_0001)
@@ -319,7 +317,7 @@ async fn writes_vmmcall_in_an_amd_childs_hypercall_page(driver: DefaultDriver) {
 #[async_test]
 async fn publishes_the_reference_tsc_page(driver: DefaultDriver) {
     let (_fake, _id, partition, mut binder) = one_vp(&driver, true).await;
-    let mut processor = binder.bind().unwrap();
+    let mut processor = binder.access();
     let dev = Pic::default();
 
     processor.write_msr(&dev, REFERENCE_TSC, 0x30_001).unwrap();
@@ -335,8 +333,7 @@ async fn publishes_the_reference_tsc_page(driver: DefaultDriver) {
     assert!(matches!(counter, Ok(time) if time == reference(ROOT_TSC)));
 
     let tsc = ROOT_TSC << 1;
-    let mut access = processor.access_state(Vtl::Vtl0);
-    access.set_tsc(&vp::Tsc { value: tsc }).unwrap();
+    processor.set_tsc(&vp::Tsc { value: tsc }).unwrap();
     let counter = processor.read_msr(&dev, TIME_REF_COUNT);
     assert!(matches!(counter, Ok(time) if time == reference(tsc)));
 }
@@ -344,11 +341,11 @@ async fn publishes_the_reference_tsc_page(driver: DefaultDriver) {
 /// Scans VP 0, as [`scan`] does, `ms` milliseconds after the root's TSC: it sets the VP's TSC to
 /// that, at the fake's 1 GHz, which moves the reference time by as much. hv then rewrites the
 /// register page, so interrupts are turned on in it again, as a guest with them on exits.
-fn scan_at(processor: &mut HvProcessor<'_>, ms: u64) -> PendingInterruption {
+fn scan_at(processor: &mut VpAccess<'_>, ms: u64) -> PendingInterruption {
     let tsc = vp::Tsc {
         value: ROOT_TSC + ms * 1_000_000,
     };
-    processor.access_state(Vtl::Vtl0).set_tsc(&tsc).unwrap();
+    processor.set_tsc(&tsc).unwrap();
     processor.vp.run_page().registers.rflags = 0x202;
     scan(processor)
 }
@@ -382,7 +379,7 @@ async fn fires_periodic_timers_no_faster_than_the_floor(driver: DefaultDriver) {
         };
         let (_partition, mut binders) =
             build_from(hv, &vmtime, &topology, &[], Some(hv_config)).unwrap();
-        let mut processor = binders[0].bind().unwrap();
+        let mut processor = binders[0].access();
         let dev = Pic::default();
         processor.apic_write(&dev, 0xfee0_00f0, &0x1ff_u32.to_le_bytes());
         let config = HvSynicStimerConfig::new()

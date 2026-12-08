@@ -35,10 +35,13 @@ pub use vp::HvProcessorBinder;
 use guestmem::GuestMemory;
 use hvdef::Vtl;
 use inspect::Inspect;
+use libhv::hv_abi::discovery::FastPaths;
 use libhv::hv_abi::discovery::Features;
 use libhv::hv_abi::partition::CreatePartitionInput;
 use libhv::hv_abi::partition::Property;
 use libhv::hv_abi::register::RegisterName;
+use parking_lot::Mutex;
+use parking_lot::MutexGuard;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,6 +89,9 @@ pub enum Error {
     /// The backend doesn't support the operation.
     #[error("operation not supported by the hv backend")]
     NotSupported,
+    /// Partition-wide register access needs the BSP's run page to be idle.
+    #[error("the BSP is busy")]
+    BspBusy,
     /// The APIC state names an APIC base that the APIC can't take.
     #[error("invalid APIC base")]
     InvalidApicBase(#[source] virt_support_apic::InvalidApicBase),
@@ -303,6 +309,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             .hyperv_enlightenments(hv1)
             .build();
         let mut vps = Vec::new();
+        let mut hypercall_page_vp = None;
         for vp_info in topology.vps_arch() {
             let index = vp_info.base.vp_index.index();
             let vp = self.partition.create_vp(index)?;
@@ -315,11 +322,20 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             let vmtime = self.config.vmtime.access(format!("vp-{index}"));
             let vp_hv = hv.as_ref().map(|hv| hv.add_vp(vp_info.base.vp_index));
             let apic = apic::ApicState::new(&apics, &vp_info, vmtime, &caps, vp_hv, self.stage_b)?;
+            let vp = Arc::new(Mutex::new(vp));
+            if vp_info.base.vp_index == VpIndex::BSP
+                && hv1
+                && self.info.fast_paths.0 & FastPaths::HYPERCALL_PAGE.0 != 0
+            {
+                hypercall::set_page_policy(&self.partition)?;
+                hypercall_page_vp = Some(vp.clone());
+            }
             vps.push((vp, apic));
         }
         self.partition.finalize()?;
 
         let inner = Arc::new(HvPartitionInner {
+            hypercall_page_vp,
             partition: self.partition,
             stage_b: self.stage_b,
             apic_ids: topology.vps_arch().map(|vp| vp.apic_id).collect(),
@@ -357,6 +373,10 @@ pub struct HvPartition {
 
 #[derive(Inspect)]
 struct HvPartitionInner {
+    /// The BSP, for the partition-wide page registers, only if hv owns both MSRs. Dropped before
+    /// the partition.
+    #[inspect(skip)]
+    hypercall_page_vp: Option<Arc<Mutex<libhv::Vp>>>,
     #[inspect(rename = "hv_partition_id", with = "|partition| partition.id().0")]
     partition: libhv::Partition,
     /// hv keeps the VPs' APICs (stage B), which take the VMM's interrupts.
@@ -435,6 +455,17 @@ impl virt::PartitionAccessState for HvPartition {
     }
 }
 
+impl HvPartition {
+    fn hypercall_page_vp(&self) -> Result<MutexGuard<'_, libhv::Vp>, Error> {
+        self.inner
+            .hypercall_page_vp
+            .as_ref()
+            .ok_or(Error::NotSupported)?
+            .try_lock()
+            .ok_or(Error::BspBusy)
+    }
+}
+
 impl virt::x86::vm::AccessVmState for &HvPartition {
     type Error = Error;
 
@@ -446,14 +477,12 @@ impl virt::x86::vm::AccessVmState for &HvPartition {
         Ok(())
     }
 
-    // The HV#1 interface's hypercall MSRs and reference time aren't saved or restored yet; OpenVMM
-    // reads the guest OS ID as zero without them.
     fn hypercall(&mut self) -> Result<virt::x86::vm::HypercallMsrs, Error> {
-        Err(Error::NotSupported)
+        state::get_register_state(&*self.hypercall_page_vp()?)
     }
 
-    fn set_hypercall(&mut self, _value: &virt::x86::vm::HypercallMsrs) -> Result<(), Error> {
-        Err(Error::NotSupported)
+    fn set_hypercall(&mut self, value: &virt::x86::vm::HypercallMsrs) -> Result<(), Error> {
+        state::set_register_state(&*self.hypercall_page_vp()?, value)
     }
 
     fn reftime(&mut self) -> Result<virt::x86::vm::ReferenceTime, Error> {

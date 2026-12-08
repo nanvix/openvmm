@@ -7,7 +7,7 @@
 use crate::Error;
 use crate::emulate::Intercept;
 use crate::msr::MsrFault;
-use crate::vp::HvProcessor;
+use crate::vp::VpAccess;
 use hvdef::Vtl;
 use libhv::Exit;
 use libhv::hv_abi::message::AccessType;
@@ -38,7 +38,7 @@ const GP: u8 = 13;
 /// The invalid-opcode exception's vector.
 const UD: u8 = 6;
 
-impl HvProcessor<'_> {
+impl VpAccess<'_> {
     /// Handles the exit that ended the last dispatch.
     pub(crate) async fn handle_exit(&mut self, dev: &impl CpuIo) -> Result<(), VpHaltReason> {
         // A copy, so that the handlers may change the run page.
@@ -168,7 +168,7 @@ impl HvProcessor<'_> {
     ) -> Result<(), VpHaltReason> {
         let state = exit.header.execution_state.0;
         let kernel = state & ExecutionState::CR0_PE != 0 && state & ExecutionState::CPL == 0;
-        if kernel && self.hypercall_page_enabled() {
+        if kernel && self.forwarded_page_enabled() {
             self.hypercall(&exit.header);
         } else {
             (self.inject_exception(UD, None)).map_err(|e| dev.fatal_error(e.into()))?;

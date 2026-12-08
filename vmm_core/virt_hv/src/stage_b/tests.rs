@@ -58,10 +58,9 @@ async fn saves_and_restores_hvs_apic_and_activity(driver: DefaultDriver) {
         apic.apic_base.into()
     );
     assert_eq!(fake.register(id, 0, RegisterName::CR8.0), 5);
-    let state = processor.vp.apic_state().unwrap();
+    let state = access.vp.apic_state().unwrap();
     assert_eq!((state.apic_esr, state.apic_error_status), (0x40, 0));
     assert_eq!(state.apic_irr[0], 1 << 2);
-    let mut access = processor.access_state(Vtl::Vtl0);
     assert_eq!(access.apic().unwrap(), apic);
     assert_eq!(access.activity().unwrap(), activity);
     assert_eq!(

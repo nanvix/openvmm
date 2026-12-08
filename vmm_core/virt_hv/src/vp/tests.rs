@@ -318,13 +318,16 @@ async fn a_kick_cancels_the_next_dispatch(driver: DefaultDriver) {
     let (fake, id, _partition, mut binder) = one_vp(&driver).await;
     let triple_fault = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
     fake.on_run(id, 0, move |run| *run.message = triple_fault);
-    let processor = binder.bind().unwrap();
+    let processor = binder.access();
     kick_self();
     assert_eq!(
-        kick::dispatch(processor.vp).unwrap(),
+        kick::dispatch(&processor.vp).unwrap(),
         DispatchOutcome::Cancelled
     );
-    assert_eq!(kick::dispatch(processor.vp).unwrap(), DispatchOutcome::Exit);
+    assert_eq!(
+        kick::dispatch(&processor.vp).unwrap(),
+        DispatchOutcome::Exit
+    );
 }
 
 // Test: Kick the VP's thread while the VP runs, and then dispatch the VP again.
@@ -339,10 +342,16 @@ async fn a_kick_during_a_dispatch_spares_the_next(driver: DefaultDriver) {
         *run.message = triple_fault;
     });
     fake.on_run(id, 0, move |run| *run.message = triple_fault);
-    let processor = binder.bind().unwrap();
-    assert_eq!(kick::dispatch(processor.vp).unwrap(), DispatchOutcome::Exit);
+    let processor = binder.access();
+    assert_eq!(
+        kick::dispatch(&processor.vp).unwrap(),
+        DispatchOutcome::Exit
+    );
     assert_eq!(processor.vp.immediate_exit().load(Ordering::Relaxed), 1);
-    assert_eq!(kick::dispatch(processor.vp).unwrap(), DispatchOutcome::Exit);
+    assert_eq!(
+        kick::dispatch(&processor.vp).unwrap(),
+        DispatchOutcome::Exit
+    );
 }
 
 // Test: Block the kick signal on the VP's thread, as the thread may inherit a mask that does, and
@@ -374,7 +383,7 @@ async fn request_yield_kicks_the_vps_thread(driver: DefaultDriver) {
         reason,
         VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
     ));
-    let processor = binder.bind().unwrap();
+    let processor = binder.access();
     assert_eq!(processor.vp.immediate_exit().load(Ordering::Relaxed), 1);
 }
 

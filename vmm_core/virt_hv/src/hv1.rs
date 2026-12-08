@@ -1,9 +1,9 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-//! The HV#1 interface, which the VMM emulates with `hv1_emulator` for a partition that has it
-//! (OpenVMM's `--hv`): its CPUID leaves, its synthetic MSRs, its reference time, and its
-//! synthetic interrupt controller (SynIC), with its message and event flag pages and its timers.
+//! The HV#1 interface for a partition that has it (OpenVMM's `--hv`): its CPUID leaves,
+//! synthetic MSRs, reference time, and synthetic interrupt controller (SynIC). The VMM uses
+//! `hv1_emulator`, except for the hypercall page and its two MSRs when hv offers fast path 0.
 //!
 //! The interface offers what the VMM emulates so far: the hypercall page, with `HvPostMessage`
 //! and `HvSignalEvent`, the VP index, the reference counter and the reference TSC page, the TSC's

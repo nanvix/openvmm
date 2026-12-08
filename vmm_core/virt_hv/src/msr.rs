@@ -24,7 +24,7 @@
 mod tests;
 
 use crate::hv1;
-use crate::vp::HvProcessor;
+use crate::vp::VpAccess;
 use hvdef::HV_X64_MSR_APIC_FREQUENCY;
 use libhv::hv_abi::hypercall::Status;
 use libhv::hv_abi::register::RegisterName;
@@ -150,7 +150,7 @@ fn mtrr_register(msr: u32) -> Option<RegisterName> {
     Some(register)
 }
 
-impl HvProcessor<'_> {
+impl VpAccess<'_> {
     /// Reads MSR `msr` for the VP.
     pub(crate) fn read_msr(&mut self, dev: &impl CpuIo, msr: u32) -> Result<u64, MsrFault> {
         if let Some(register) = mtrr_register(msr) {

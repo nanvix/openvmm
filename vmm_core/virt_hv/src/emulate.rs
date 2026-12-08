@@ -13,7 +13,7 @@
 //! view of the mappings, since a device may map or unmap memory, which waits for the view.
 
 use crate::memory::MappingsView;
-use crate::vp::HvProcessor;
+use crate::vp::VpAccess;
 use guestmem::GuestMemory;
 use hvdef::HV_PAGE_SIZE;
 use libhv::hv_abi::message::AccessType;
@@ -67,7 +67,7 @@ impl Intercept<'_> {
     }
 }
 
-impl HvProcessor<'_> {
+impl VpAccess<'_> {
     /// Runs the instruction that `intercept` exited at in the emulator, which completes it in the
     /// run page, or makes hv inject the fault that it raises.
     pub(crate) async fn emulate(
@@ -97,7 +97,7 @@ impl HvProcessor<'_> {
 /// The emulator's view of a VP, over its run page.
 struct Emulation<'a, 'b, D> {
     vp_index: VpIndex,
-    processor: &'a mut HvProcessor<'b>,
+    processor: &'a mut VpAccess<'b>,
     dev: &'a D,
     intercept: Intercept<'a>,
     /// The mappings that the emulator's checks of addresses saw, held from the first check until

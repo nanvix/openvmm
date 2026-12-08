@@ -13,7 +13,7 @@
 mod tests;
 
 use crate::Error;
-use crate::vp::HvProcessor;
+use crate::vp::VpAccess;
 use hvdef::HvX64InterruptControllerState;
 use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::vp::InterruptControllerState;
@@ -56,7 +56,7 @@ macro_rules! convert {
     }};
 }
 
-impl HvProcessor<'_> {
+impl VpAccess<'_> {
     /// hv's APIC registers for the VP, with the pending NMI in IRR bit 2.
     fn hv_apic_registers(&self) -> Result<ApicRegisters, Error> {
         let state = self.vp.apic_state()?;
