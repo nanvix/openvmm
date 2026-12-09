@@ -3,7 +3,7 @@
 
 //! A structure corresponding to a TAP interface.
 
-// UNSAFETY: Interacting with a union in bindgen-generated code and calling an ioctl.
+// UNSAFETY: File-descriptor operations, bindgen-generated unions, and ioctls.
 #![expect(unsafe_code)]
 
 mod async_write;
@@ -24,7 +24,9 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io;
 use std::io::Write;
+use std::os::fd::FromRawFd;
 use std::os::fd::OwnedFd;
+use std::os::fd::RawFd;
 use std::os::raw::c_short;
 use std::os::unix::prelude::AsRawFd;
 use std::pin::Pin;
@@ -56,6 +58,80 @@ pub enum Error {
     NoVnetHdr,
     #[error("TAP interface has unexpected vnet header size {actual}, expected {expected}")]
     WrongVnetHdrSize { expected: usize, actual: usize },
+    #[error("inherited TAP descriptor must be greater than 2: {0}")]
+    InvalidInheritedFd(RawFd),
+    #[error("failed to read inherited TAP descriptor flags")]
+    GetInheritedFdFlags(#[source] io::Error),
+    #[error("inherited TAP descriptor already has FD_CLOEXEC set")]
+    InheritedFdAlreadyCloseOnExec,
+    #[error("failed to duplicate inherited TAP descriptor")]
+    DuplicateInheritedFd(#[source] io::Error),
+    #[error("inherited microVM TAP has unsupported interface flags {0:#x}")]
+    InvalidMicrovmTapFlags(u16),
+    #[error("failed to set inherited TAP descriptor flags")]
+    SetInheritedFdFlags(#[source] io::Error),
+}
+
+fn validate_microvm_tap_flags(flags: u16) -> Result<(), Error> {
+    let required = gen_if_tun::IFF_TAP | gen_if_tun::IFF_NO_PI | gen_if_tun::IFF_VNET_HDR;
+    if u32::from(flags) & required != required
+        || u32::from(flags) & gen_if_tun::IFF_MULTI_QUEUE != 0
+    {
+        return Err(Error::InvalidMicrovmTapFlags(flags));
+    }
+    Ok(())
+}
+
+/// Duplicates an inherited TAP descriptor for microVM startup.
+///
+/// `raw_fd` must be inherited at process start, owned by no other code, and
+/// neither closed nor replaced concurrently. The original is never owned or
+/// closed here; retain it with `FD_CLOEXEC` until process exit. Only the returned
+/// duplicate is owned, because this function creates it.
+///
+/// Descriptors already marked `FD_CLOEXEC` are refused, including a second claim.
+/// A non-CLOEXEC single-queue vnet TAP owned by other code is indistinguishable
+/// from an inherited descriptor. This startup-only contract does not establish
+/// general I/O safety for arbitrary safe callers supplying a `RawFd`.
+///
+/// Later in-process users must clone the retained [`OwnedFd`], not call again.
+pub fn duplicate_inherited_microvm_tap_fd(raw_fd: RawFd) -> Result<OwnedFd, Error> {
+    if raw_fd <= libc::STDERR_FILENO {
+        return Err(Error::InvalidInheritedFd(raw_fd));
+    }
+
+    // SAFETY: F_GETFD only inspects the startup descriptor; no ownership is taken.
+    let original_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+    if original_flags < 0 {
+        return Err(Error::GetInheritedFdFlags(io::Error::last_os_error()));
+    }
+    if original_flags & libc::FD_CLOEXEC != 0 {
+        return Err(Error::InheritedFdAlreadyCloseOnExec);
+    }
+
+    // SAFETY: F_DUPFD_CLOEXEC creates a distinct descriptor without owning raw_fd.
+    let duplicate = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if duplicate < 0 {
+        return Err(Error::DuplicateInheritedFd(io::Error::last_os_error()));
+    }
+    // SAFETY: fcntl just created this descriptor, whose sole owner is this helper.
+    let duplicate = unsafe { OwnedFd::from_raw_fd(duplicate) };
+
+    let mut ifreq: gen_if::ifreq = Default::default();
+    // SAFETY: the duplicate is open and TUNGETIFF receives a full ifreq buffer.
+    unsafe {
+        tun_get_iff(duplicate.as_raw_fd(), &mut ifreq)
+            .map_err(|_e| Error::GetTapAttributes(io::Error::last_os_error()))?;
+    }
+    // SAFETY: TUNGETIFF populated the interface flags in this union field.
+    let flags = unsafe { ifreq.ifr_ifru.ifru_flags } as u16;
+    validate_microvm_tap_flags(flags)?;
+
+    // SAFETY: the startup contract retains raw_fd; only its descriptor flags change.
+    if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, original_flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(Error::SetInheritedFdFlags(io::Error::last_os_error()));
+    }
+    Ok(duplicate)
 }
 
 /// Opens a TAP interface by name and returns the fd.

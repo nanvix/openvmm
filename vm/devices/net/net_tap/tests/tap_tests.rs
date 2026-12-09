@@ -24,6 +24,8 @@ mod tap_tests {
 
     use libtest_mimic::Arguments;
     use libtest_mimic::Trial;
+    use linux_net_bindings::gen_if;
+    use linux_net_bindings::gen_if_tun;
     use net_backend::Endpoint;
     use net_backend::QueueConfig;
     use net_backend::RxId;
@@ -36,8 +38,11 @@ mod tap_tests {
     use net_tap::tap;
     use pal_async::DefaultDriver;
     use std::future::poll_fn;
+    use std::io::Read;
+    use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::fd::FromRawFd;
+    use std::os::fd::RawFd;
 
     /// Enter an isolated user + network namespace. This gives us CAP_NET_ADMIN
     /// without requiring root privileges on the host. Must be called while the
@@ -250,6 +255,75 @@ mod tap_tests {
         TapEndpoint::new(tap)
     }
 
+    fn open_tun_with_flags(flags: u32) -> std::os::fd::OwnedFd {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/net/tun")
+            .unwrap();
+        let mut ifreq: gen_if::ifreq = Default::default();
+        ifreq.ifr_ifru.ifru_flags = flags as libc::c_short;
+        // SAFETY: a newly opened tun fd and a full writable ifreq buffer are supplied.
+        unsafe {
+            linux_net_bindings::tun_set_iff(file.as_raw_fd(), std::ptr::from_mut(&mut ifreq))
+        }
+        .unwrap();
+        file.into()
+    }
+
+    fn fd_flags(fd: RawFd) -> libc::c_int {
+        // SAFETY: F_GETFD only queries flags, including EBADF for deliberately closed fds.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) }
+    }
+
+    fn simulate_inheritance(fd: &impl AsRawFd) {
+        let flags = fd_flags(fd.as_raw_fd());
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        // SAFETY: the test owns this fd and preserves all other descriptor flags.
+        let ret = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
+        assert_eq!(ret, 0, "F_SETFD: {}", std::io::Error::last_os_error());
+    }
+
+    fn tap_state(fd: RawFd) -> (libc::c_int, [libc::c_char; libc::IF_NAMESIZE], u16) {
+        let mut ifreq: gen_if::ifreq = Default::default();
+        // SAFETY: the test retains the TAP fd and supplies a full ifreq buffer.
+        unsafe { linux_net_bindings::tun_get_iff(fd, &mut ifreq) }.unwrap();
+        // SAFETY: TUNGETIFF populated the interface name and flags fields.
+        let (name, flags) = unsafe { (ifreq.ifr_ifrn.ifrn_name, ifreq.ifr_ifru.ifru_flags as u16) };
+        (fd_flags(fd), name, flags)
+    }
+
+    fn tx_checksum_enabled(name: &str) -> bool {
+        #[repr(C)]
+        struct EthtoolValue {
+            command: u32,
+            value: u32,
+        }
+        let mut value = EthtoolValue {
+            command: 0x16, // ETHTOOL_GTXCSUM
+            value: 0,
+        };
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let mut ifreq = new_ifreq(name);
+        ifreq.ifr_ifru.ifru_data = std::ptr::from_mut(&mut value).cast();
+        // SAFETY: the ioctl receives a valid socket, ifreq and writable ethtool_value.
+        let ret = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCETHTOOL as _, &mut ifreq) };
+        assert_eq!(ret, 0, "SIOCETHTOOL: {}", std::io::Error::last_os_error());
+        value.value != 0
+    }
+
+    fn tx_offload_bits(endpoint: &TapEndpoint) -> [bool; 5] {
+        let support = endpoint.tx_offload_support();
+        [
+            support.ipv4_header,
+            support.tcp,
+            support.udp,
+            support.tso,
+            support.uso,
+        ]
+    }
+
     // ---------------------------------------------------------------------------
     // Test implementations
     // ---------------------------------------------------------------------------
@@ -258,6 +332,125 @@ mod tap_tests {
     fn test_tap_create() -> Result<(), libtest_mimic::Failed> {
         new_endpoint("tap0").map_err(|e| format!("TapEndpoint::new failed: {e}"))?;
         Ok(())
+    }
+
+    fn test_inherited_tap_rejects_invalid_descriptors() -> Result<(), libtest_mimic::Failed> {
+        for raw_fd in [-1, 0, 1, 2] {
+            let before = fd_flags(raw_fd);
+            assert!(matches!(
+                tap::duplicate_inherited_microvm_tap_fd(raw_fd),
+                Err(tap::Error::InvalidInheritedFd(actual)) if actual == raw_fd
+            ));
+            assert_eq!(fd_flags(raw_fd), before);
+        }
+        let closed = {
+            let file = std::fs::File::open("/dev/null").unwrap();
+            file.as_raw_fd()
+        };
+        assert!(closed > 2);
+        assert!(matches!(
+            tap::duplicate_inherited_microvm_tap_fd(closed),
+            Err(tap::Error::GetInheritedFdFlags(error))
+                if error.raw_os_error() == Some(libc::EBADF)
+        ));
+        Ok(())
+    }
+
+    fn test_inherited_tap_rejects_cloexec() -> Result<(), libtest_mimic::Failed> {
+        let original = tap::open_tap("tap_cloexec").unwrap();
+        let before = tap_state(original.as_raw_fd());
+        assert_ne!(before.0 & libc::FD_CLOEXEC, 0);
+        assert!(matches!(
+            tap::duplicate_inherited_microvm_tap_fd(original.as_raw_fd()),
+            Err(tap::Error::InheritedFdAlreadyCloseOnExec)
+        ));
+        assert_eq!(tap_state(original.as_raw_fd()), before);
+        Ok(())
+    }
+
+    fn test_inherited_tap_rejects_non_tap() -> Result<(), libtest_mimic::Failed> {
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        simulate_inheritance(&reader);
+        let before = fd_flags(reader.as_raw_fd());
+        assert!(matches!(
+            tap::duplicate_inherited_microvm_tap_fd(reader.as_raw_fd()),
+            Err(tap::Error::GetTapAttributes(error))
+                if error.raw_os_error() == Some(libc::ENOTTY)
+        ));
+        assert_eq!(fd_flags(reader.as_raw_fd()), before);
+        writer.write_all(b"still open").unwrap();
+        let mut readback = [0; 10];
+        reader.read_exact(&mut readback).unwrap();
+        assert_eq!(&readback, b"still open");
+        Ok(())
+    }
+
+    fn test_inherited_tap_rejects_flags() -> Result<(), libtest_mimic::Failed> {
+        let valid = gen_if_tun::IFF_TAP | gen_if_tun::IFF_NO_PI | gen_if_tun::IFF_VNET_HDR;
+        for flags in [
+            gen_if_tun::IFF_TUN | gen_if_tun::IFF_NO_PI | gen_if_tun::IFF_VNET_HDR,
+            valid & !gen_if_tun::IFF_NO_PI,
+            valid & !gen_if_tun::IFF_VNET_HDR,
+            valid | gen_if_tun::IFF_MULTI_QUEUE,
+        ] {
+            let original = open_tun_with_flags(flags);
+            simulate_inheritance(&original);
+            let before = tap_state(original.as_raw_fd());
+            assert!(matches!(
+                tap::duplicate_inherited_microvm_tap_fd(original.as_raw_fd()),
+                Err(tap::Error::InvalidMicrovmTapFlags(actual)) if actual == before.2
+            ));
+            assert_eq!(tap_state(original.as_raw_fd()), before);
+            if flags & gen_if_tun::IFF_MULTI_QUEUE != 0 {
+                tap::Tap::new(original.try_clone().unwrap()).unwrap();
+            }
+        }
+        Ok(())
+    }
+
+    fn test_inherited_tap_duplicates_without_ownership() -> Result<(), libtest_mimic::Failed> {
+        let valid = gen_if_tun::IFF_TAP | gen_if_tun::IFF_NO_PI | gen_if_tun::IFF_VNET_HDR;
+        let originals = [open_tun_with_flags(valid), open_tun_with_flags(valid)];
+        for original in &originals {
+            simulate_inheritance(original);
+            let mut expected = tap_state(original.as_raw_fd());
+            assert_eq!(expected.0 & libc::FD_CLOEXEC, 0);
+            let duplicate = tap::duplicate_inherited_microvm_tap_fd(original.as_raw_fd()).unwrap();
+            assert_ne!(duplicate.as_raw_fd(), original.as_raw_fd());
+            expected.0 |= libc::FD_CLOEXEC;
+            assert_eq!(tap_state(duplicate.as_raw_fd()), expected);
+            assert_eq!(tap_state(original.as_raw_fd()), expected);
+            assert!(matches!(
+                tap::duplicate_inherited_microvm_tap_fd(original.as_raw_fd()),
+                Err(tap::Error::InheritedFdAlreadyCloseOnExec)
+            ));
+            assert_eq!(tap_state(original.as_raw_fd()), expected);
+            drop(duplicate);
+            assert_eq!(tap_state(original.as_raw_fd()), expected);
+            tap::Tap::new(original.try_clone().unwrap()).unwrap();
+        }
+        Ok(())
+    }
+
+    async fn test_tap_offload_contract_n08(driver: DefaultDriver) {
+        let tap = tap::Tap::new(tap::open_tap("tap_n08").unwrap()).unwrap();
+        tap.set_offloads(gen_if_tun::TUN_F_CSUM | gen_if_tun::TUN_F_TSO4 | gen_if_tun::TUN_F_TSO6)
+            .unwrap();
+        assert!(tx_checksum_enabled("tap_n08"));
+        let mut endpoint = TapEndpoint::new(tap).unwrap();
+        assert!(!tx_checksum_enabled("tap_n08"));
+        assert_eq!(tx_offload_bits(&endpoint), [true; 5]);
+        let config = vec![QueueConfig {
+            driver: Box::new(driver),
+            enabled_rx_offloads: Default::default(),
+        }];
+        let mut queues = Vec::new();
+        endpoint
+            .get_queues(config, None, &mut queues)
+            .await
+            .unwrap();
+        assert!(!tx_checksum_enabled("tap_n08"));
+        assert_eq!(tx_offload_bits(&endpoint), [true; 5]);
     }
 
     /// Validates that `get_queues` returns exactly one queue.
@@ -856,6 +1049,27 @@ mod tap_tests {
         let ignored = !ns_available;
         let tests = [
             Trial::test("tap_create", test_tap_create),
+            Trial::test(
+                "inherited_tap_rejects_invalid_descriptors",
+                test_inherited_tap_rejects_invalid_descriptors,
+            ),
+            Trial::test(
+                "inherited_tap_rejects_cloexec",
+                test_inherited_tap_rejects_cloexec,
+            ),
+            Trial::test(
+                "inherited_tap_rejects_non_tap",
+                test_inherited_tap_rejects_non_tap,
+            ),
+            Trial::test(
+                "inherited_tap_rejects_flags",
+                test_inherited_tap_rejects_flags,
+            ),
+            Trial::test(
+                "inherited_tap_duplicates_without_ownership",
+                test_inherited_tap_duplicates_without_ownership,
+            ),
+            async_trial("tap_offload_contract_n08", test_tap_offload_contract_n08),
             async_trial("tap_get_queues", test_tap_get_queues),
             async_trial("tap_tx_sends_frame", test_tap_tx_sends_frame),
             async_trial("tap_rx_receives_packet", test_tap_rx_receives_packet),
