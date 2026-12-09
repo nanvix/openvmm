@@ -905,18 +905,29 @@ fn child_operations_require_directory_parents() {
             assert_eq!(parent.lookup_child(name).err().unwrap(), lx::Error::ENOTDIR);
             assert_eq!(
                 parent
-                    .create(name, lx::O_WRONLY, 0o666, 0, 0)
+                    .create(
+                        name,
+                        lx::O_WRONLY,
+                        lxutil::LxCreateOptions::new(0o666, 0, 0)
+                    )
                     .err()
                     .unwrap(),
                 lx::Error::ENOTDIR
             );
             assert_eq!(
-                parent.mkdir(name, 0o777, 0, 0).err().unwrap(),
+                parent
+                    .mkdir(name, lxutil::LxCreateOptions::new(0o777, 0, 0))
+                    .err()
+                    .unwrap(),
                 lx::Error::ENOTDIR
             );
             assert_eq!(
                 parent
-                    .mknod(name, lx::S_IFREG | 0o666, 0, 0, 0)
+                    .mknod(
+                        name,
+                        lxutil::LxCreateOptions::new(lx::S_IFREG | 0o666, 0, 0),
+                        0
+                    )
                     .err()
                     .unwrap(),
                 lx::Error::ENOTDIR
@@ -1016,9 +1027,13 @@ fn final_symlinks_are_not_opened_or_created() {
                 lx::O_WRONLY | lx::O_TRUNC,
             ] {
                 assert_eq!(
-                    root.create(name.as_ref(), flags, 0o666, 0, 0)
-                        .err()
-                        .unwrap(),
+                    root.create(
+                        name.as_ref(),
+                        flags,
+                        lxutil::LxCreateOptions::new(0o666, 0, 0)
+                    )
+                    .err()
+                    .unwrap(),
                     lx::Error::ELOOP
                 );
             }
@@ -1028,8 +1043,12 @@ fn final_symlinks_are_not_opened_or_created() {
         let (file, _) = root.lookup_child("target".as_ref()).unwrap();
         let file = std::sync::Arc::new(file);
         file.open(lx::O_RDONLY).unwrap();
-        root.create("new".as_ref(), lx::O_WRONLY, 0o666, 0, 0)
-            .unwrap();
+        root.create(
+            "new".as_ref(),
+            lx::O_WRONLY,
+            lxutil::LxCreateOptions::new(0o666, 0, 0),
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read(tmp.path().join("target")).unwrap(),
             b"unchanged"
@@ -1245,9 +1264,13 @@ fn replaced_regular_file_does_not_wait_for_fifo_peer() {
     drop(inode.clone().open(lx::O_RDONLY).unwrap());
     assert_eq!(inode.open(lx::O_WRONLY).err().unwrap(), lx::Error::ENXIO);
     assert_eq!(
-        root.create("file".as_ref(), lx::O_WRONLY, 0o600, 0, 0)
-            .err()
-            .unwrap(),
+        root.create(
+            "file".as_ref(),
+            lx::O_WRONLY,
+            lxutil::LxCreateOptions::new(0o600, 0, 0)
+        )
+        .err()
+        .unwrap(),
         lx::Error::ENXIO
     );
 }
@@ -1282,7 +1305,11 @@ fn stale_directory_paths_do_not_follow_native_links() {
         std::os::unix::fs::symlink(outside.path(), tmp.path().join("parent")).unwrap();
         assert_eq!(
             parent
-                .create("file".as_ref(), lx::O_WRONLY | lx::O_TRUNC, 0o666, 0, 0)
+                .create(
+                    "file".as_ref(),
+                    lx::O_WRONLY | lx::O_TRUNC,
+                    lxutil::LxCreateOptions::new(0o666, 0, 0)
+                )
                 .err()
                 .unwrap(),
             lx::Error::ELOOP

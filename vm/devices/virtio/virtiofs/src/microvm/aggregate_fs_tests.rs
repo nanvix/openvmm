@@ -113,6 +113,117 @@ fn aggregate(children: &[Child<'_>]) -> VirtioFs {
     VirtioFs::new_microvm_aggregate(&roots, profile(children)).unwrap()
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn passthrough_aggregate_preserves_readonly_and_writable_child_policy() {
+    use super::profile::MicroVmOwnerMode;
+    let roots = Roots::new();
+    let children = [
+        Child::new("work", &roots.work, false),
+        Child::new("tools", &roots.tools, true),
+    ];
+    let p = profile(&children)
+        .with_owner_mode(MicroVmOwnerMode::Passthrough)
+        .unwrap();
+    let fs =
+        VirtioFs::new_microvm_aggregate(&[roots.work.as_path(), roots.tools.as_path()], p.clone())
+            .unwrap();
+    let work = lookup(&fs, "work").unwrap();
+    let tools = lookup(&fs, "tools").unwrap();
+    let result = lxutil::with_creation_identity(lxutil::FsIdentity::current(), || {
+        create(&fs, work, "created")
+    })
+    .unwrap()
+    .unwrap();
+    release(&fs, result.0, result.1);
+    assert_eq!(
+        error(
+            lxutil::with_creation_identity(lxutil::FsIdentity::current(), || create(
+                &fs, tools, "denied"
+            ))
+            .unwrap()
+        ),
+        lx::Error::EROFS
+    );
+    assert!(!roots.tools.join("denied").exists());
+    let state = fs.save_microvm_state(&p, SessionState::default()).unwrap();
+    let destination =
+        VirtioFs::new_microvm_aggregate(&[roots.work.as_path(), roots.tools.as_path()], p.clone())
+            .unwrap();
+    let session = Session::new(destination.clone());
+    destination
+        .restore_microvm_state(&p, state, &session)
+        .unwrap();
+    let work = lookup(&destination, "work").unwrap();
+    assert!(
+        destination
+            .lookup(&request(work), "created".as_ref())
+            .is_ok()
+    );
+    assert_eq!(
+        destination.microvm_profile().unwrap().owner_mode(),
+        MicroVmOwnerMode::Passthrough
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires root and a private ext4/XFS/tmpfs/overlayfs fixture"]
+fn passthrough_privileged_aggregate_accepts_mixed_owners_and_keeps_ro_children() {
+    use super::owner_tests::linux::privileged_root;
+    use super::profile::MicroVmOwnerMode;
+    let directory = TempDir::new_in(privileged_root()).unwrap();
+    let work = directory.path().join("work");
+    let tools = directory.path().join("tools");
+    for (path, uid, gid) in [(&work, 4242, 4343), (&tools, 5252, 5353)] {
+        std::fs::create_dir(path).unwrap();
+        std::os::unix::fs::chown(path, Some(uid), Some(gid)).unwrap();
+    }
+    let children = [
+        Child::new("work", &work, false),
+        Child::new("tools", &tools, true),
+    ];
+    let p = profile(&children)
+        .with_owner_mode(MicroVmOwnerMode::Passthrough)
+        .unwrap();
+    let paths = [work.as_path(), tools.as_path()];
+    let fs = VirtioFs::new_microvm_aggregate(&paths, p.clone()).unwrap();
+    assert!(
+        VirtioFs::new_microvm_aggregate(
+            &paths,
+            profile(&children)
+                .with_owner_mode(MicroVmOwnerMode::Caller)
+                .unwrap()
+        )
+        .is_err()
+    );
+    let work_node = lookup(&fs, "work").unwrap();
+    let tools_node = lookup(&fs, "tools").unwrap();
+    let caller = lxutil::FsIdentity {
+        uid: 4242,
+        gid: 4343,
+    };
+    let (node, handle) = lxutil::with_creation_identity(caller, || create(&fs, work_node, "file"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(work.join("file")).unwrap()),
+        caller.uid
+    );
+    assert_eq!(
+        error(
+            lxutil::with_creation_identity(caller, || create(&fs, tools_node, "denied")).unwrap()
+        ),
+        lx::Error::EROFS
+    );
+    assert!(!tools.join("denied").exists());
+    release(&fs, node, handle);
+    let state = fs.save_microvm_state(&p, SessionState::default()).unwrap();
+    validate_microvm_state(&state, &p).unwrap();
+    drop(fs);
+    directory.close().unwrap();
+}
+
 /// Two host directories, `work` and `tools`, each holding the file `file`.
 struct Roots {
     _directory: TempDir,

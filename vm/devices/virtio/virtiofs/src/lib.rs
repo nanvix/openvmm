@@ -82,8 +82,8 @@ struct VirtioFsInner {
     directory_snapshot_budget: RwLock<Arc<DirectorySnapshotBudget>>,
     mode: VirtioFsMode,
     microvm_profile: Option<MicroVmVirtioFsProfile>,
-    /// Set when the microVM profile performs requests as their callers.
-    caller_identity: Option<microvm::owner::CallerIdentity>,
+    /// The fixed profile's per-request credential dispatch.
+    owner_dispatch: Option<microvm::owner::OwnerDispatch>,
     negotiation: RwLock<FuseNegotiation>,
 }
 
@@ -142,6 +142,12 @@ pub struct VirtioFs {
 impl Fuse for VirtioFs {
     fn init(&self, info: &mut SessionInfo) {
         microvm::fs::configure_session(self, info);
+
+        if self.is_passthrough() {
+            info.want &= !FUSE_HANDLE_KILLPRIV;
+            // Session refuses an unoffered flag and rolls back initialization.
+            info.want |= FUSE_HANDLE_KILLPRIV_V2;
+        }
 
         // Indicate we support both readdir and readdirplus.
         if info.capable() & FUSE_DO_READDIRPLUS != 0 {
@@ -240,7 +246,9 @@ impl Fuse for VirtioFs {
             if arg.valid & !(FATTR_FH | FATTR_LOCKOWNER) != 0 {
                 self.check_writable(file.inode())?;
             }
-            file.set_attr(arg, request.uid())?;
+            self.with_killpriv(arg.valid & FATTR_KILL_SUIDGID != 0, || {
+                file.set_attr(arg, request.uid())
+            })?;
             file.get_attr()?
         } else {
             let inode = self.get_inode(node_id)?;
@@ -248,7 +256,9 @@ impl Fuse for VirtioFs {
             if arg.valid & !(FATTR_FH | FATTR_LOCKOWNER) != 0 {
                 self.check_writable(&inode)?;
             }
-            inode.set_attr(arg, request.uid())?
+            self.with_killpriv(arg.valid & FATTR_KILL_SUIDGID != 0, || {
+                inode.set_attr(arg, request.uid())
+            })?
         };
 
         Ok(fuse_attr_out::new(self.attribute_timeout(), attr))
@@ -284,6 +294,12 @@ impl Fuse for VirtioFs {
         Ok(fuse_open_out::new(fh, self.open_flags()))
     }
 
+    fn open_with_arg(&self, request: &Request, arg: &fuse_open_in) -> lx::Result<fuse_open_out> {
+        self.with_killpriv(arg.open_flags & FUSE_OPEN_KILL_SUIDGID != 0, || {
+            self.open(request, arg.flags)
+        })
+    }
+
     fn create(
         &self,
         request: &Request,
@@ -291,6 +307,11 @@ impl Fuse for VirtioFs {
         arg: &fuse_create_in,
     ) -> lx::Result<CreateOut> {
         let options = util::create_flags(arg.flags)?;
+        let options = if self.is_passthrough() {
+            options | lx::O_EXCL
+        } else {
+            options
+        };
         if self.is_synthetic_root(request.node_id()) {
             return Err(lx::Error::EROFS);
         }
@@ -302,8 +323,11 @@ impl Fuse for VirtioFs {
         self.preflight_file_insert()?;
         let inode_reservation = self.reserve_inode()?;
         let file_reservation = self.reserve_file()?;
-        let (new_inode, attr, file) =
-            inode.create(name, options, arg.mode, request.uid(), request.gid())?;
+        let (new_inode, attr, file) = inode.create(
+            name,
+            options,
+            self.creation_options(arg.mode, request.uid(), request.gid()),
+        )?;
 
         // Insert the newly created inode; this can return an existing inode if it found a match
         // on the inode number (if this is a non-exclusive create), so make sure to associate the
@@ -339,7 +363,10 @@ impl Fuse for VirtioFs {
         self.check_writable_entry(&inode, &path)?;
         self.preflight_new_inode_path(&path)?;
         let reservation = self.reserve_inode()?;
-        let (new_inode, attr) = inode.mkdir(name, arg.mode, request.uid(), request.gid())?;
+        let (new_inode, attr) = inode.mkdir(
+            name,
+            self.creation_options(arg.mode, request.uid(), request.gid()),
+        )?;
         let (_, node_id) = reservation.insert(new_inode)?;
         Ok(fuse_entry_out::new(
             node_id,
@@ -365,8 +392,11 @@ impl Fuse for VirtioFs {
         microvm::fs::validate_mknod_type(self, arg.mode)?;
         self.preflight_new_inode_path(&path)?;
         let reservation = self.reserve_inode()?;
-        let (new_inode, attr) =
-            inode.mknod(name, arg.mode, request.uid(), request.gid(), arg.rdev)?;
+        let (new_inode, attr) = inode.mknod(
+            name,
+            self.creation_options(arg.mode, request.uid(), request.gid()),
+            arg.rdev,
+        )?;
 
         let (_, node_id) = reservation.insert(new_inode)?;
         Ok(fuse_entry_out::new(
@@ -472,7 +502,9 @@ impl Fuse for VirtioFs {
             return Err(lx::Error::EBADF);
         }
         self.check_writable(file.inode())?;
-        file.write(data, arg.offset, request.uid())
+        self.with_killpriv(arg.write_flags & FUSE_WRITE_KILL_PRIV != 0, || {
+            file.write(data, arg.offset, request.uid())
+        })
     }
 
     fn release(&self, _request: &Request, arg: &fuse_release_in) -> lx::Result<()> {
@@ -608,6 +640,7 @@ impl Fuse for VirtioFs {
     }
 
     fn get_xattr(&self, request: &Request, name: &lx::LxStr, size: u32) -> lx::Result<Vec<u8>> {
+        self.check_xattr_name(name)?;
         if self.is_synthetic_root(request.node_id()) {
             return Err(lx::Error::ENODATA);
         }
@@ -619,6 +652,7 @@ impl Fuse for VirtioFs {
     }
 
     fn get_xattr_size(&self, request: &Request, name: &lx::LxStr) -> lx::Result<u32> {
+        self.check_xattr_name(name)?;
         if self.is_synthetic_root(request.node_id()) {
             return Err(lx::Error::ENODATA);
         }
@@ -635,6 +669,7 @@ impl Fuse for VirtioFs {
         value: &[u8],
         flags: u32,
     ) -> lx::Result<()> {
+        self.check_xattr_name(name)?;
         if self.is_synthetic_root(request.node_id()) {
             return Err(lx::Error::EROFS);
         }
@@ -651,6 +686,16 @@ impl Fuse for VirtioFs {
             return Ok(Vec::new());
         }
         let inode = self.get_inode(request.node_id())?;
+        if self.is_passthrough() {
+            if size as usize > MAX_GUEST_BUFFER_SIZE {
+                return Err(lx::Error::E2BIG);
+            }
+            let list = self.filtered_xattrs(&inode)?;
+            if list.len() > size as usize {
+                return Err(lx::Error::ERANGE);
+            }
+            return Ok(list);
+        }
         let mut list = guest_buffer(size)?;
         let size = inode.list_xattr(Some(&mut list))?;
         list.truncate(size);
@@ -662,12 +707,20 @@ impl Fuse for VirtioFs {
             return Ok(0);
         }
         let inode = self.get_inode(request.node_id())?;
+        if self.is_passthrough() {
+            return self
+                .filtered_xattrs(&inode)?
+                .len()
+                .try_into()
+                .map_err(|_| lx::Error::E2BIG);
+        }
         let size = inode.list_xattr(None)?;
         let size = size.try_into().map_err(|_| lx::Error::E2BIG)?;
         Ok(size)
     }
 
     fn remove_xattr(&self, request: &Request, name: &lx::LxStr) -> lx::Result<()> {
+        self.check_xattr_name(name)?;
         if self.is_synthetic_root(request.node_id()) {
             return Err(lx::Error::EROFS);
         }
@@ -685,6 +738,62 @@ impl Fuse for VirtioFs {
 }
 
 impl VirtioFs {
+    fn is_passthrough(&self) -> bool {
+        cfg_select! {
+            target_os = "linux" => {
+                matches!(self.inner.owner_dispatch, Some(microvm::owner::OwnerDispatch::Passthrough))
+            }
+            _ => { false }
+        }
+    }
+
+    fn creation_options(&self, mode: u32, uid: u32, gid: u32) -> lxutil::LxCreateOptions {
+        #[cfg(target_os = "linux")]
+        if self.is_passthrough() {
+            return lxutil::LxCreateOptions::new_preserving_mode(mode, uid, gid);
+        }
+        lxutil::LxCreateOptions::new(mode, uid, gid)
+    }
+
+    fn with_killpriv<T>(
+        &self,
+        kill: bool,
+        operation: impl FnOnce() -> lx::Result<T>,
+    ) -> lx::Result<T> {
+        #[cfg(target_os = "linux")]
+        if self.is_passthrough() && kill {
+            return lxutil::with_dropped_fsetid(operation)?;
+        }
+        let _ = kill;
+        operation()
+    }
+
+    fn check_xattr_name(&self, name: &lx::LxStr) -> lx::Result<()> {
+        if self.is_passthrough() && name.as_bytes().starts_with(b"trusted.") {
+            return Err(lx::Error::EPERM);
+        }
+        Ok(())
+    }
+
+    fn filtered_xattrs(&self, inode: &VirtioFsInode) -> lx::Result<Vec<u8>> {
+        let size = inode
+            .list_xattr(None)?
+            .try_into()
+            .map_err(|_| lx::Error::E2BIG)?;
+        let mut list = guest_buffer(size)?;
+        let actual = inode.list_xattr(Some(&mut list))?;
+        if actual > list.len() {
+            return Err(lx::Error::ERANGE);
+        }
+        list.truncate(actual);
+        Ok(list
+            .split_inclusive(|&byte| byte == 0)
+            .filter(|name| !name.starts_with(b"trusted."))
+            .flatten()
+            .copied()
+            .collect())
+    }
+
     /// Check if the inode's volume is readonly and return EROFS if so.
     fn check_writable(&self, inode: &VirtioFsInode) -> lx::Result<()> {
         if inode.readonly() {
@@ -792,7 +901,7 @@ impl VirtioFs {
                 directory_snapshot_budget: Default::default(),
                 mode: VirtioFsMode::Direct,
                 microvm_profile: None,
-                caller_identity: None,
+                owner_dispatch: None,
                 negotiation: RwLock::new(FuseNegotiation::default()),
             }),
         })
@@ -813,7 +922,7 @@ impl VirtioFs {
                 directory_snapshot_budget: Default::default(),
                 mode: VirtioFsMode::Aggregate(AggregateState::new()),
                 microvm_profile: None,
-                caller_identity: None,
+                owner_dispatch: None,
                 negotiation: RwLock::new(FuseNegotiation::default()),
             }),
         }

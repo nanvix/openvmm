@@ -3,7 +3,7 @@
 
 use crate::VirtioFs;
 use crate::microvm::MAX_FUSE_REQUEST_BYTES;
-use crate::microvm::owner::CallerIdentity;
+use crate::microvm::owner::OwnerDispatch;
 use crate::profile::MicroVmVirtioFsProfile;
 use crate::virtio_util::VirtioPayloadReader;
 use crate::virtio_util::VirtioPayloadWriter;
@@ -99,9 +99,9 @@ pub struct VirtioFsDevice {
     pub(crate) microvm_profile: Option<MicroVmVirtioFsProfile>,
     #[inspect(skip)]
     pub(crate) stateful_fs: Option<VirtioFs>,
-    /// Set when requests run as their guest callers.
+    /// The fixed profile's per-request credential dispatch.
     #[inspect(skip)]
-    pub(crate) caller_identity: Option<CallerIdentity>,
+    pub(crate) owner_dispatch: Option<OwnerDispatch>,
     #[inspect(skip)]
     pub(crate) admission: Arc<RequestAdmission>,
     #[inspect(skip)]
@@ -233,7 +233,7 @@ impl VirtioFsDevice {
             microvm_attachment_id: None,
             microvm_profile: None,
             stateful_fs: None,
-            caller_identity: None,
+            owner_dispatch: None,
             admission: Arc::new(RequestAdmission::new()),
             save_error: None,
         }
@@ -295,7 +295,7 @@ impl VirtioDevice for VirtioFsDevice {
             shared_memory_size: self.shmem_size,
             notify_corruption: self.notify_corruption.clone(),
             admission: Arc::clone(&self.admission),
-            caller_identity: self.caller_identity,
+            owner_dispatch: self.owner_dispatch,
         });
 
         let queue_event = PolledWait::new(&self.driver, resources.event)
@@ -329,7 +329,7 @@ impl VirtioDevice for VirtioFsDevice {
                     shared_memory_size: 0,
                     notify_corruption: self.notify_corruption.clone(),
                     admission: Arc::clone(&self.admission),
-                    caller_identity: self.caller_identity,
+                    owner_dispatch: self.owner_dispatch,
                 })
             });
         }
@@ -395,7 +395,7 @@ pub(crate) struct VirtioFsWorker {
     shared_memory_size: u64,
     notify_corruption: Arc<dyn Fn() + Sync + Send>,
     admission: Arc<RequestAdmission>,
-    caller_identity: Option<CallerIdentity>,
+    owner_dispatch: Option<OwnerDispatch>,
 }
 
 pub(crate) struct VirtioFsQueue {
@@ -492,7 +492,7 @@ fn process_virtiofs_request(
             size: worker.shared_memory_size,
         });
     crate::microvm::owner::dispatch(
-        worker.caller_identity.as_ref(),
+        worker.owner_dispatch.as_ref(),
         &worker.fs,
         request,
         &mut sender,
