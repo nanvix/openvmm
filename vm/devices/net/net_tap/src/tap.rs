@@ -89,6 +89,13 @@ fn validate_microvm_tap_flags(flags: u16) -> Result<(), Error> {
 /// closed here; retain it with `FD_CLOEXEC` until process exit. Only the returned
 /// duplicate is owned, because this function creates it.
 ///
+/// The caller must create the TAP with `IFF_NO_PI` and verify its type,
+/// packet-information, vnet-header, and single-queue settings in its creation
+/// namespace before handoff. Linux aliases `IFF_NOFILTER` and `IFF_NO_PI` in
+/// `TUNGETIFF`: an unfiltered PI-enabled TAP reports the same bit as `IFF_NO_PI`.
+/// This helper refuses a missing `IFF_NO_PI` only when the kernel exposes it;
+/// otherwise that setting is creator-attested, not independently proven here.
+///
 /// Descriptors already marked `FD_CLOEXEC` are refused, including a second claim.
 /// A non-CLOEXEC single-queue vnet TAP owned by other code is indistinguishable
 /// from an inherited descriptor. This startup-only contract does not establish

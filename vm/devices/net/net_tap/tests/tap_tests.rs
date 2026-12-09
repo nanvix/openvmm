@@ -294,6 +294,27 @@ mod tap_tests {
         (fd_flags(fd), name, flags)
     }
 
+    fn attach_no_pi_observation_filter(fd: RawFd) {
+        let mut filter = libc::sock_filter {
+            code: (libc::BPF_RET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k: u32::MAX,
+        };
+        let program = libc::sock_fprog {
+            len: 1,
+            filter: std::ptr::from_mut(&mut filter),
+        };
+        // SAFETY: this test-owned TAP receives a valid program; the kernel copies it.
+        let ret = unsafe { libc::ioctl(fd, libc::TUNATTACHFILTER as _, &program) };
+        assert_eq!(
+            ret,
+            0,
+            "TUNATTACHFILTER: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
     fn tx_checksum_enabled(name: &str) -> bool {
         #[repr(C)]
         struct EthtoolValue {
@@ -394,6 +415,10 @@ mod tap_tests {
             valid | gen_if_tun::IFF_MULTI_QUEUE,
         ] {
             let original = open_tun_with_flags(flags);
+            if flags & gen_if_tun::IFF_NO_PI == 0 {
+                // A fixture filter makes missing NO_PI observable instead of NOFILTER.
+                attach_no_pi_observation_filter(original.as_raw_fd());
+            }
             simulate_inheritance(&original);
             let before = tap_state(original.as_raw_fd());
             assert!(matches!(
@@ -405,6 +430,21 @@ mod tap_tests {
                 tap::Tap::new(original.try_clone().unwrap()).unwrap();
             }
         }
+        Ok(())
+    }
+
+    fn test_inherited_tap_unfiltered_pi_is_creator_attested() -> Result<(), libtest_mimic::Failed> {
+        let original = open_tun_with_flags(gen_if_tun::IFF_TAP | gen_if_tun::IFF_VNET_HDR);
+        simulate_inheritance(&original);
+        let mut expected = tap_state(original.as_raw_fd());
+        // Linux reports NOFILTER as the same bit as NO_PI on this PI-enabled TAP.
+        assert_ne!(u32::from(expected.2) & gen_if_tun::IFF_NO_PI, 0);
+        let duplicate = tap::duplicate_inherited_microvm_tap_fd(original.as_raw_fd()).unwrap();
+        expected.0 |= libc::FD_CLOEXEC;
+        assert_eq!(tap_state(duplicate.as_raw_fd()), expected);
+        assert_eq!(tap_state(original.as_raw_fd()), expected);
+        drop(duplicate);
+        assert_eq!(tap_state(original.as_raw_fd()), expected);
         Ok(())
     }
 
@@ -1064,6 +1104,10 @@ mod tap_tests {
             Trial::test(
                 "inherited_tap_rejects_flags",
                 test_inherited_tap_rejects_flags,
+            ),
+            Trial::test(
+                "inherited_tap_unfiltered_pi_is_creator_attested",
+                test_inherited_tap_unfiltered_pi_is_creator_attested,
             ),
             Trial::test(
                 "inherited_tap_duplicates_without_ownership",
