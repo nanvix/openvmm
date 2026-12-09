@@ -171,6 +171,106 @@ impl Drop for SwitchedCredentials {
     }
 }
 
+const CAP_DAC_OVERRIDE: u32 = 1 << 1;
+const CAP_FSETID: u32 = 1 << 4;
+const CREATION_CAPABILITIES: u32 = CAP_DAC_OVERRIDE | CAP_FSETID;
+// CAP_CHOWN | CAP_FOWNER | CAP_SETGID | CAP_SETUID, in addition to the creation capabilities.
+const PASSTHROUGH_CAPABILITIES: u32 =
+    CREATION_CAPABILITIES | (1 << 0) | (1 << 3) | (1 << 6) | (1 << 7);
+
+/// Checks the calling thread's permitted filesystem passthrough capabilities.
+///
+/// This does not change credentials, and does not require `CAP_SETFCAP`.
+pub fn ensure_passthrough_capabilities() -> lx::Result<()> {
+    if capabilities()?[0].permitted & PASSTHROUGH_CAPABILITIES != PASSTHROUGH_CAPABILITIES {
+        return Err(lx::Error::EPERM);
+    }
+    Ok(())
+}
+
+/// Runs a creation operation as `identity`, retaining only previously effective
+/// `CAP_DAC_OVERRIDE` and `CAP_FSETID`. Supplementary groups are unchanged.
+///
+/// Returns `EPERM` without running the operation if the identity cannot be assumed.
+/// Panics if the original credentials cannot be restored, including during unwinding.
+pub fn with_creation_identity<T>(
+    identity: FsIdentity,
+    operation: impl FnOnce() -> T,
+) -> lx::Result<T> {
+    let credentials = CreationCredentials::switch(identity).map_err(|_| lx::Error::EPERM)?;
+    let result = operation();
+    drop(credentials);
+    Ok(result)
+}
+
+struct CreationCredentials {
+    original: FsIdentity,
+    capabilities: Capabilities,
+}
+
+impl CreationCredentials {
+    fn switch(identity: FsIdentity) -> lx::Result<Self> {
+        if identity.uid == INVALID_ID || identity.gid == INVALID_ID {
+            return Err(lx::Error::EPERM);
+        }
+        let credentials = Self {
+            original: FsIdentity::current(),
+            capabilities: capabilities()?,
+        };
+        set_fsgid(identity.gid);
+        set_fsuid(identity.uid);
+        if FsIdentity::current() != identity {
+            return Err(lx::Error::EPERM);
+        }
+        // Non-root-to-non-root switches do not clear filesystem capabilities.
+        let mut creation = credentials.capabilities.map(|data| CapabilityData {
+            effective: 0,
+            ..data
+        });
+        creation[0].effective = credentials.capabilities[0].effective & CREATION_CAPABILITIES;
+        set_capabilities(&creation)?;
+        Ok(credentials)
+    }
+}
+
+impl Drop for CreationCredentials {
+    fn drop(&mut self) {
+        set_capabilities(&self.capabilities)
+            .expect("failed to restore the thread's effective capabilities");
+        set_fsgid(self.original.gid);
+        set_fsuid(self.original.uid);
+        assert_eq!(
+            FsIdentity::current(),
+            self.original,
+            "failed to restore the thread's filesystem identity"
+        );
+        set_capabilities(&self.capabilities)
+            .expect("failed to restore the thread's effective capabilities");
+    }
+}
+
+/// Runs an operation without effective `CAP_FSETID`, restoring capabilities afterwards.
+///
+/// Panics if the original capabilities cannot be restored, including during unwinding.
+pub fn with_dropped_fsetid<T>(operation: impl FnOnce() -> T) -> lx::Result<T> {
+    struct RestoreCapabilities(Capabilities);
+
+    impl Drop for RestoreCapabilities {
+        fn drop(&mut self) {
+            set_capabilities(&self.0)
+                .expect("failed to restore the thread's effective capabilities");
+        }
+    }
+
+    let restore = RestoreCapabilities(capabilities()?);
+    let mut dropped = restore.0;
+    dropped[0].effective &= !CAP_FSETID;
+    set_capabilities(&dropped)?;
+    let result = operation();
+    drop(restore);
+    Ok(result)
+}
+
 /// Sets the calling thread's filesystem UID and returns the previous one.
 fn set_fsuid(uid: lx::uid_t) -> lx::uid_t {
     // SAFETY: setfsuid takes an integer and changes only the calling thread's credentials.

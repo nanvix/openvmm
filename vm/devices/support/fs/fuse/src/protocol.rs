@@ -265,6 +265,11 @@ pub const FUSE_GETATTR_FH: u32 = (1 << 0);
 pub const FUSE_LK_FLOCK: u32 = (1 << 0);
 
 /**
+ * OPEN flags
+ */
+pub const FUSE_OPEN_KILL_SUIDGID: u32 = 1 << 0;
+
+/**
  * WRITE flags
  *
  * FUSE_WRITE_CACHE: delayed write from page cache, file handle is guessed
@@ -506,7 +511,7 @@ pub struct fuse_setattr_in {
 pub struct fuse_open_in {
     /// Linux `O_*` flags from [`lx`], using the platform's Linux ABI.
     pub flags: u32,
-    pub unused: u32,
+    pub open_flags: u32,
 }
 
 #[repr(C)]
@@ -516,7 +521,7 @@ pub struct fuse_create_in {
     pub flags: u32,
     pub mode: u32,
     pub umask: u32,
-    pub padding: u32,
+    pub open_flags: u32,
 }
 
 #[repr(C)]

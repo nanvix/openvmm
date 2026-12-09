@@ -272,6 +272,89 @@ pub fn stat_at(fd: &std::fs::File, path: &Path) -> lx::Result<lx::StatEx> {
     }
 }
 
+fn parent_has_default_acl(directory: &std::fs::File) -> bool {
+    let result = (|| {
+        let path = path_to_cstr(&get_proc_fd_path(directory).join("."))?;
+        // SAFETY: A null buffer with size zero queries the attribute's size.
+        check_lx_errno(unsafe {
+            libc::lgetxattr(
+                path.as_ptr(),
+                c"system.posix_acl_default".as_ptr(),
+                ptr::null_mut(),
+                0,
+            )
+        })
+    })();
+    match result {
+        Ok(_) => true,
+        Err(lx::Error::ENODATA | lx::Error::ENOTSUP) => false,
+        Err(error) => {
+            tracelimit::warn_ratelimited!(?error, "failed to probe parent default ACL");
+            true
+        }
+    }
+}
+
+pub fn restore_created_mode(
+    parent: &Parent<'_>,
+    file: &std::fs::File,
+    requested: lx::mode_t,
+    stat: lx::StatEx,
+) -> lx::StatEx {
+    let mode = (u32::from(stat.mode) & 0o7000) | (requested & 0o777);
+    if mode == (u32::from(stat.mode) & 0o7777) || parent_has_default_acl(parent.directory()) {
+        return stat;
+    }
+    let result = (|| {
+        let path = path_to_cstr(&get_proc_fd_path(file))?;
+        // SAFETY: The procfs link refers to the held, non-symlink object, not its mutable name.
+        check_lx_errno(unsafe { libc::chmod(path.as_ptr(), mode) })?;
+        stat_at(file, Path::new(""))
+    })();
+    match result {
+        Ok(updated) => updated,
+        Err(error) => {
+            tracelimit::warn_ratelimited!(?error, "failed to restore created file mode");
+            stat
+        }
+    }
+}
+
+pub fn restore_created_mode_at(
+    parent: &Parent<'_>,
+    requested: lx::mode_t,
+    stat: lx::StatEx,
+) -> lx::StatEx {
+    let pinned = openat(parent.directory(), parent.name, libc::O_PATH, None).and_then(|file| {
+        let observed = stat_at(&file, Path::new(""))?;
+        if lx::s_islnk(u32::from(observed.mode)) {
+            return Err(lx::Error::ELOOP);
+        }
+        let identity = |stat: &lx::StatEx| {
+            (
+                stat.dev_major,
+                stat.dev_minor,
+                stat.inode_id,
+                u32::from(stat.mode) & lx::S_IFMT,
+            )
+        };
+        if identity(&stat) != identity(&observed) {
+            return Err(lx::Error::from_lx(libc::ESTALE));
+        }
+        Ok(file)
+    });
+    match pinned {
+        Ok(file) => restore_created_mode(parent, &file, requested, stat),
+        Err(error) => {
+            tracelimit::warn_ratelimited!(
+                ?error,
+                "failed to pin created file for mode restoration"
+            );
+            stat
+        }
+    }
+}
+
 fn chmod_at(fd: &std::fs::File, path: &Path, mode: lx::mode_t) -> lx::Result<()> {
     let cpath = path_to_cstr(path)?;
     // SAFETY: Calling the no-follow chmod syscall with a valid pathname.

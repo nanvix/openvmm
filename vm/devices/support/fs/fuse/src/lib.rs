@@ -172,6 +172,13 @@ pub trait Fuse {
         Err(lx::Error::ENOSYS)
     }
 
+    /// Opens a file with both Linux and FUSE open flags.
+    ///
+    /// The default preserves existing implementations of [`Self::open`].
+    fn open_with_arg(&self, request: &Request, arg: &fuse_open_in) -> lx::Result<fuse_open_out> {
+        self.open(request, arg.flags)
+    }
+
     /// Reads data from an open file.
     ///
     /// Returns at most `arg.size` bytes; more data fails the request with `EIO`.

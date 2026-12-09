@@ -8,6 +8,8 @@
 #[cfg(test)]
 mod confine_tests;
 pub(crate) mod credentials;
+#[cfg(test)]
+mod passthrough_tests;
 pub(crate) mod path;
 mod util;
 
@@ -85,7 +87,27 @@ impl LxVolume {
         flags: i32,
         options: Option<super::LxCreateOptions>,
     ) -> lx::Result<LxFile> {
-        let fd = util::openat(&self.root, path, flags, options)?;
+        let fd = if let Some(create) = options.filter(|options| {
+            options.preserve_umask_mode
+                && flags & (libc::O_CREAT | libc::O_EXCL) == (libc::O_CREAT | libc::O_EXCL)
+        }) {
+            let parent = util::Parent::new(&self.root, path)?;
+            let fd = util::openat(parent.directory(), parent.name, flags, options)?;
+            match util::stat_at(&fd, Path::new("")) {
+                Ok(stat) => {
+                    util::restore_created_mode(&parent, &fd, create.mode, stat);
+                }
+                Err(error) => {
+                    tracelimit::warn_ratelimited!(
+                        ?error,
+                        "failed to stat exclusively created file"
+                    );
+                }
+            }
+            fd
+        } else {
+            util::openat(&self.root, path, flags, options)?
+        };
 
         Ok(LxFile {
             fd,
@@ -116,7 +138,13 @@ impl LxVolume {
     pub fn mkdir_stat(&self, path: &Path, options: super::LxCreateOptions) -> lx::Result<lx::Stat> {
         let parent = util::Parent::new(&self.root, path)?;
         Self::mkdir_at(&parent, options)?;
-        util::stat_at(parent.directory(), parent.name).map(|x| x.into())
+        let stat = util::stat_at(parent.directory(), parent.name)?;
+        let stat = if options.preserve_umask_mode {
+            util::restore_created_mode_at(&parent, options.mode, stat)
+        } else {
+            stat
+        };
+        Ok(stat.into())
     }
 
     // The options are entirely ignored on Unix, because uid/gid are never used, and mode isn't
@@ -231,7 +259,13 @@ impl LxVolume {
     ) -> lx::Result<lx::Stat> {
         let parent = util::Parent::new(&self.root, path)?;
         Self::mknod_at(&parent, options, device_id)?;
-        util::stat_at(parent.directory(), parent.name).map(|x| x.into())
+        let stat = util::stat_at(parent.directory(), parent.name)?;
+        let stat = if options.preserve_umask_mode {
+            util::restore_created_mode_at(&parent, options.mode, stat)
+        } else {
+            stat
+        };
+        Ok(stat.into())
     }
 
     pub fn rename(&self, path: &Path, new_path: &Path, flags: u32) -> lx::Result<()> {
