@@ -639,13 +639,13 @@ fn proc_mapping_paths_match_raw_names_and_deleted_files_without_privilege() {
         let guest = manager.client().guest_memory().await.unwrap();
         let (mapping, _) = guest.full_mapping().unwrap();
         let mut source = FileGeneration::read(base.as_file()).unwrap();
-        let device = (libc::major(source.device), libc::minor(source.device));
-        source.device ^= 1;
         let check_path = |low, high| validate_mapping_path(base.as_file(), low, high);
         for deleted in [false, true] {
             if deleted {
                 std::fs::remove_file(base.path()).unwrap();
             }
+            let device = mount_superblock_device(base.as_file()).unwrap();
+            source.device = libc::makedev(device.0, device.1 ^ 1);
             let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
             validate_mapping(
                 &maps,

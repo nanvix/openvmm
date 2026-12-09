@@ -108,7 +108,7 @@ impl MemoryExportSource {
         // Unlike THP, HugeTLB migration entries need not carry the pagemap
         // present/swapped bits. Ordinary private files do not use that walker.
         anyhow::ensure!(
-            filesystem.f_type != libc::HUGETLBFS_MAGIC,
+            i128::from(filesystem.f_type) != i128::from(libc::HUGETLBFS_MAGIC),
             "worker-local export does not support HugeTLB backing"
         );
         anyhow::ensure!(
@@ -229,7 +229,7 @@ impl InPlaceMemorySource {
         // SAFETY: successful fstatfs initialized the structure.
         let filesystem = unsafe { filesystem.assume_init() };
         anyhow::ensure!(
-            filesystem.f_type != libc::HUGETLBFS_MAGIC,
+            i128::from(filesystem.f_type) != i128::from(libc::HUGETLBFS_MAGIC),
             "in-place RAM does not support HugeTLB"
         );
         let pagemap = File::open("/proc/self/pagemap").context("pagemap is unavailable")?;
@@ -591,31 +591,12 @@ fn validate_mapping_paths(descriptor: &Path, mapping: &Path) -> anyhow::Result<(
 }
 
 fn mount_superblock_device(file: &File) -> anyhow::Result<(u32, u32)> {
-    let mut metadata = std::mem::MaybeUninit::<libc::statx>::uninit();
-    // SAFETY: AT_EMPTY_PATH selects the live descriptor; metadata is writable
-    // and is inspected only after statx succeeds.
-    let result = unsafe {
-        libc::statx(
-            file.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH,
-            libc::STATX_MNT_ID,
-            metadata.as_mut_ptr(),
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error()).context("failed to inspect RAM base mount");
-    }
-    // SAFETY: statx initialized metadata on success.
-    let metadata = unsafe { metadata.assume_init() };
-    anyhow::ensure!(
-        metadata.stx_mask & libc::STATX_MNT_ID != 0,
-        "RAM base mount identity is unavailable"
-    );
+    let mount_id =
+        pal::unix::fs::file_mount_id(file).context("failed to inspect RAM base mount")?;
     mount_device_from_info(
         &std::fs::read_to_string("/proc/self/mountinfo")
             .context("RAM mount information is unavailable")?,
-        metadata.stx_mnt_id,
+        mount_id,
     )
 }
 
