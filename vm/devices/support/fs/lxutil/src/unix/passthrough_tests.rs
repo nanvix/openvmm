@@ -105,6 +105,18 @@ fn creation_identity_rejects_invalid_ids_and_restores_on_error_and_unwind() {
             Err(lx::Error::EPERM)
         );
     }
+    if before[0][0] & (1 << 7) == 0 {
+        let forbidden = FsIdentity {
+            uid: original.uid ^ 1,
+            ..original
+        };
+        assert_eq!(
+            with_creation_identity(forbidden, || panic!("failed switch ran the operation")),
+            Err(lx::Error::EPERM)
+        );
+        assert_eq!(FsIdentity::current(), original);
+        assert_eq!(caps(), before);
+    }
     let result = with_creation_identity(original, || {
         let inside = caps();
         assert_eq!(inside[0][0], before[0][0] & CREATION_CAPS);
@@ -318,6 +330,16 @@ fn creation_identity_limits_nonroot_effective_caps_and_restores_them() {
             uid: 5252,
             gid: 5353,
         };
+        let mut no_setuid = all;
+        no_setuid[0][0] &= !(1 << 7);
+        set_caps(&no_setuid);
+        assert_eq!(
+            with_creation_identity(caller, || panic!("partial switch ran the operation")),
+            Err(lx::Error::EPERM)
+        );
+        assert_eq!(FsIdentity::current(), nonroot);
+        assert_eq!(caps(), no_setuid);
+        set_caps(&all);
         let groups = || {
             std::fs::read_to_string("/proc/thread-self/status")
                 .unwrap()
