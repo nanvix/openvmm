@@ -35,6 +35,12 @@ pub use path::PathExt;
 #[cfg(unix)]
 pub use unix::credentials::FsIdentity;
 #[cfg(unix)]
+pub use unix::credentials::ensure_passthrough_capabilities;
+#[cfg(unix)]
+pub use unix::credentials::with_creation_identity;
+#[cfg(unix)]
+pub use unix::credentials::with_dropped_fsetid;
+#[cfg(unix)]
 pub use unix::credentials::with_fs_identity;
 
 /// An error initializing a host filesystem volume.
@@ -1181,12 +1187,31 @@ pub struct LxCreateOptions {
     uid: lx::uid_t,
     #[cfg_attr(not(windows), expect(dead_code))]
     gid: lx::gid_t,
+    #[cfg(unix)]
+    preserve_umask_mode: bool,
 }
 
 impl LxCreateOptions {
     /// Creates a new `LxCreateOptions`.
     pub fn new(mode: lx::mode_t, uid: lx::uid_t, gid: lx::gid_t) -> Self {
-        Self { mode, uid, gid }
+        Self {
+            mode,
+            uid,
+            gid,
+            #[cfg(unix)]
+            preserve_umask_mode: false,
+        }
+    }
+
+    /// Preserves requested permission bits after an exclusive open, `mkdir_stat`, or `mknod_stat`.
+    ///
+    /// Default ACL inheritance takes precedence, and restoration failures are logged best effort.
+    #[cfg(unix)]
+    pub fn new_preserving_mode(mode: lx::mode_t, uid: lx::uid_t, gid: lx::gid_t) -> Self {
+        Self {
+            preserve_umask_mode: true,
+            ..Self::new(mode, uid, gid)
+        }
     }
 }
 

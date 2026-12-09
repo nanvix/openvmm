@@ -112,7 +112,7 @@ pub(super) fn create_with_flags(
         flags: flags as u32,
         mode: lx::S_IFREG | 0o644,
         umask: 0,
-        padding: 0,
+        open_flags: 0,
     };
     let created = fs.create(&request(parent), name(file_name), &arg)?;
     Ok((created.entry.nodeid, created.open.fh))

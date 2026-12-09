@@ -204,7 +204,7 @@ impl Session {
                 sender.send_arg(request.unique(), out)?;
             }
             FuseOperation::Open { arg } => {
-                let out = self.fs.open(&request, arg.flags)?;
+                let out = self.fs.open_with_arg(&request, arg)?;
                 self.send_release_if_interrupted(&request, sender, out.fh, arg.flags, out, false)?;
             }
             FuseOperation::Read { arg } => {
@@ -722,6 +722,7 @@ mod tests {
     mod init;
     mod ioctl;
     mod max_size;
+    mod open_flags;
     mod reply_len;
     mod saved_state;
     mod write_out;
