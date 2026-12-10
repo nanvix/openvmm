@@ -4,6 +4,7 @@
 //! The fixed virtio-fs contract used by the microVM profile.
 
 use super::policy::SubtreePolicy;
+use super::saved_state;
 #[cfg(windows)]
 use anyhow::Context as _;
 use std::path::Path;
@@ -106,6 +107,65 @@ pub enum MicroVmOwnerMode {
     /// cache timeouts and direct I/O.
     #[cfg(target_os = "linux")]
     Passthrough,
+}
+
+/// Fixed capacity preset for a microVM filesystem attachment.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MicroVmFsLimits {
+    /// Preserve the existing small-attachment bounds.
+    #[default]
+    Default,
+    /// Provisional larger bounds, pending workload measurements.
+    Workload,
+}
+
+/// Resource ceilings selected by a filesystem capacity preset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MicroVmFsBounds {
+    pub max_inodes: usize,
+    pub max_handles: usize,
+    pub max_path_bytes: usize,
+    pub max_aliases_per_inode: usize,
+    pub max_aliases: usize,
+    pub max_alias_bytes: usize,
+    pub max_directory_entries_per_handle: usize,
+    pub max_directory_entry_name_bytes: usize,
+    pub max_directory_snapshot_bytes: usize,
+    pub max_directory_entries: usize,
+    pub max_directory_bytes: usize,
+}
+
+impl MicroVmFsLimits {
+    /// Returns this preset's fixed bounds, not independently tunable limits.
+    pub const fn bounds(self) -> MicroVmFsBounds {
+        let mut bounds = MicroVmFsBounds {
+            max_inodes: saved_state::MAX_INODES,
+            max_handles: saved_state::MAX_HANDLES,
+            max_path_bytes: saved_state::MAX_PATH_BYTES,
+            max_aliases_per_inode: saved_state::MAX_ALIASES_PER_INODE,
+            max_aliases: saved_state::MAX_ALIASES,
+            max_alias_bytes: saved_state::MAX_ALIAS_BYTES,
+            max_directory_entries_per_handle: saved_state::MAX_DIRECTORY_ENTRIES_PER_HANDLE,
+            max_directory_entry_name_bytes: saved_state::MAX_DIRECTORY_ENTRY_NAME_BYTES,
+            max_directory_snapshot_bytes: saved_state::MAX_DIRECTORY_SNAPSHOT_BYTES,
+            max_directory_entries: saved_state::MAX_DIRECTORY_ENTRIES,
+            max_directory_bytes: saved_state::MAX_DIRECTORY_BYTES,
+        };
+        if matches!(self, Self::Workload) {
+            bounds.max_inodes = saved_state::WORKLOAD_MAX_INODES;
+            bounds.max_handles = saved_state::WORKLOAD_MAX_HANDLES;
+            bounds.max_aliases_per_inode = saved_state::WORKLOAD_MAX_ALIASES_PER_INODE;
+            bounds.max_aliases = saved_state::WORKLOAD_MAX_ALIASES;
+            bounds.max_alias_bytes = saved_state::WORKLOAD_MAX_ALIAS_BYTES;
+            bounds.max_directory_entries_per_handle =
+                saved_state::WORKLOAD_MAX_DIRECTORY_ENTRIES_PER_HANDLE;
+            bounds.max_directory_snapshot_bytes =
+                saved_state::WORKLOAD_MAX_DIRECTORY_SNAPSHOT_BYTES;
+            bounds.max_directory_entries = saved_state::WORKLOAD_MAX_DIRECTORY_ENTRIES;
+            bounds.max_directory_bytes = saved_state::WORKLOAD_MAX_DIRECTORY_BYTES;
+        }
+        bounds
+    }
 }
 
 /// Errors in the fixed microVM virtio-fs attachment contract.
@@ -445,6 +505,7 @@ pub struct MicroVmVirtioFsProfile {
     access_mode: MicroVmAccessMode,
     policy: SubtreePolicy,
     owner_mode: MicroVmOwnerMode,
+    limits: MicroVmFsLimits,
     children: Vec<MicroVmAggregateChild>,
 }
 
@@ -494,6 +555,7 @@ impl MicroVmVirtioFsProfile {
             access_mode: access_mode(read_only),
             policy,
             owner_mode: MicroVmOwnerMode::Vmm,
+            limits: MicroVmFsLimits::Default,
             children: Vec::new(),
         })
     }
@@ -525,8 +587,20 @@ impl MicroVmVirtioFsProfile {
             access_mode: access_mode(children.iter().all(MicroVmAggregateChild::is_readonly)),
             policy: SubtreePolicy::default(),
             owner_mode: MicroVmOwnerMode::Vmm,
+            limits: MicroVmFsLimits::Default,
             children,
         })
+    }
+
+    /// Selects a fixed filesystem capacity preset.
+    pub fn with_limits(mut self, limits: MicroVmFsLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Returns the selected filesystem capacity preset.
+    pub const fn limits(&self) -> MicroVmFsLimits {
+        self.limits
     }
 
     /// Selects the host identity that performs the guest's filesystem

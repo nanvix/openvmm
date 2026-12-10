@@ -10,13 +10,6 @@ use super::owner::OwnerDispatch;
 use super::policy::SubtreePolicy;
 use super::profile::MicroVmOwnerMode;
 use super::profile::MicroVmVirtioFsProfile;
-use super::saved_state::MAX_ALIAS_BYTES;
-use super::saved_state::MAX_ALIASES;
-use super::saved_state::MAX_ALIASES_PER_INODE;
-use super::saved_state::MAX_DIRECTORY_BYTES;
-use super::saved_state::MAX_DIRECTORY_ENTRIES;
-use super::saved_state::MAX_HANDLES;
-use super::saved_state::MAX_INODES;
 use super::saved_state::SCHEMA_VERSION;
 use super::saved_state::SavedHandle;
 use super::saved_state::SavedInode;
@@ -26,6 +19,7 @@ use super::state::fuse_negotiation_from_session;
 use super::state::reopen_flags;
 use super::state::saved_aggregate_children;
 use super::state::saved_identity;
+use super::state::saved_limits_mode;
 use super::state::saved_negotiation;
 use super::state::saved_owner_mode;
 use super::state::saved_policy_paths;
@@ -157,8 +151,8 @@ pub(crate) fn insert_inode(
     inodes: &mut InodeMap,
     inode: VirtioFsInode,
 ) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
-    if fs.is_microvm() {
-        inodes.insert_microvm(inode)
+    if let Some(profile) = fs.microvm_profile() {
+        inodes.insert_microvm(inode, &profile.limits().bounds())
     } else {
         inodes.insert(inode)
     }
@@ -167,14 +161,15 @@ pub(crate) fn insert_inode(
 /// Returns the most file handles that `fs` may hold: the microVM profile
 /// bounds them, so that their saved state stays bounded.
 pub(crate) fn max_handles(fs: &VirtioFs) -> Option<usize> {
-    fs.is_microvm().then_some(MAX_HANDLES)
+    fs.microvm_profile()
+        .map(|profile| profile.limits().bounds().max_handles)
 }
 
 pub(crate) fn validate_file_insert(
     fs: &VirtioFs,
     files: &HandleMap<Arc<VirtioFsFile>>,
 ) -> lx::Result<()> {
-    if fs.is_microvm() && (files.values.len() >= MAX_HANDLES || !files.can_insert()) {
+    if max_handles(fs).is_some_and(|max| files.values.len() >= max || !files.can_insert()) {
         return Err(lx::Error::ENOSPC);
     }
     Ok(())
@@ -348,7 +343,9 @@ impl VirtioFs {
             inner: Arc::new(VirtioFsInner {
                 inodes: RwLock::new(inodes),
                 files: RwLock::new(HandleMap::new()),
-                directory_snapshot_budget: Default::default(),
+                directory_snapshot_budget: RwLock::new(Arc::new(DirectorySnapshotBudget::new(
+                    &profile.limits().bounds(),
+                ))),
                 mode: VirtioFsMode::Direct,
                 microvm_profile: Some(profile),
                 owner_dispatch,
@@ -422,7 +419,9 @@ impl VirtioFs {
             inner: Arc::new(VirtioFsInner {
                 inodes: RwLock::new(InodeMap::new(true)),
                 files: RwLock::new(HandleMap::new()),
-                directory_snapshot_budget: Default::default(),
+                directory_snapshot_budget: RwLock::new(Arc::new(DirectorySnapshotBudget::new(
+                    &profile.limits().bounds(),
+                ))),
                 mode: VirtioFsMode::Aggregate(AggregateState::with_children(children)),
                 microvm_profile: Some(profile),
                 owner_dispatch,
@@ -445,16 +444,22 @@ impl VirtioFs {
     }
 
     pub(crate) fn preflight_inode_insert(&self, inode: &VirtioFsInode) -> lx::Result<()> {
-        if self.is_microvm() {
-            self.inner.inodes.read().preflight_microvm_insert(inode)
+        if let Some(profile) = self.microvm_profile() {
+            self.inner
+                .inodes
+                .read()
+                .preflight_microvm_insert(inode, &profile.limits().bounds())
         } else {
             Ok(())
         }
     }
 
     pub(crate) fn preflight_new_inode_path(&self, path: &Path) -> lx::Result<()> {
-        if self.is_microvm() {
-            self.inner.inodes.read().preflight_microvm_new_inode(path)
+        if let Some(profile) = self.microvm_profile() {
+            self.inner
+                .inodes
+                .read()
+                .preflight_microvm_new_inode(path, &profile.limits().bounds())
         } else {
             Ok(())
         }
@@ -489,11 +494,12 @@ impl VirtioFs {
     }
 
     pub(crate) fn preflight_alias_add(&self, inode: &VirtioFsInode, path: &Path) -> lx::Result<()> {
-        if self.is_microvm() {
-            self.inner
-                .inodes
-                .read()
-                .preflight_microvm_alias_add(inode, path)
+        if let Some(profile) = self.microvm_profile() {
+            self.inner.inodes.read().preflight_microvm_alias_add(
+                inode,
+                path,
+                &profile.limits().bounds(),
+            )
         } else {
             Ok(())
         }
@@ -506,11 +512,14 @@ impl VirtioFs {
         new: &Path,
         exchange: bool,
     ) -> lx::Result<()> {
-        if self.is_microvm() {
-            self.inner
-                .inodes
-                .read()
-                .preflight_microvm_rename(volume_id, old, new, exchange)
+        if let Some(profile) = self.microvm_profile() {
+            self.inner.inodes.read().preflight_microvm_rename(
+                volume_id,
+                old,
+                new,
+                exchange,
+                &profile.limits().bounds(),
+            )
         } else {
             Ok(())
         }
@@ -526,6 +535,7 @@ impl VirtioFs {
         profile: &MicroVmVirtioFsProfile,
         session_state: SessionState,
     ) -> anyhow::Result<SavedState> {
+        let bounds = profile.limits().bounds();
         anyhow::ensure!(
             self.microvm_profile() == Some(profile),
             "virtio-fs attachment does not match the microVM profile"
@@ -537,7 +547,7 @@ impl VirtioFs {
 
         let (inodes, node_ids, next_node_id) = {
             let inodes = self.inner.inodes.read();
-            anyhow::ensure!(inodes.inodes_by_node_id.values.len() <= MAX_INODES);
+            anyhow::ensure!(inodes.inodes_by_node_id.values.len() <= bounds.max_inodes);
             let mut saved = Vec::with_capacity(inodes.inodes_by_node_id.values.len());
             let mut node_ids = HashMap::with_capacity(inodes.inodes_by_node_id.values.len());
             let mut alias_count = 0usize;
@@ -549,13 +559,16 @@ impl VirtioFs {
             for (&node_id, inode) in &inodes.inodes_by_node_id.values {
                 let aliases = inode.aliases();
                 anyhow::ensure!(
-                    !aliases.is_empty() && aliases.len() <= MAX_ALIASES_PER_INODE,
+                    !aliases.is_empty() && aliases.len() <= bounds.max_aliases_per_inode,
                     "inode has no bounded reopenable aliases"
                 );
                 alias_count = alias_count
                     .checked_add(aliases.len())
                     .context("saved alias count overflow")?;
-                anyhow::ensure!(alias_count <= MAX_ALIASES, "saved alias table is too large");
+                anyhow::ensure!(
+                    alias_count <= bounds.max_aliases,
+                    "saved alias table is too large"
+                );
                 let volume = inode.volume();
                 // A restore binds the node only to its own object, which the
                 // node's guest inode number numbers, so every name must still
@@ -587,7 +600,7 @@ impl VirtioFs {
                         .checked_add(alias.len())
                         .context("saved alias bytes overflow")?;
                     anyhow::ensure!(
-                        alias_bytes <= MAX_ALIAS_BYTES,
+                        alias_bytes <= bounds.max_alias_bytes,
                         "saved aliases exceed the aggregate byte bound"
                     );
                     relative_aliases.push(alias);
@@ -605,7 +618,7 @@ impl VirtioFs {
                 });
                 anyhow::ensure!(
                     node_ids
-                        .insert(Arc::as_ptr(inode) as usize, node_id)
+                        .insert(Arc::as_ptr(&inode.inode) as usize, node_id)
                         .is_none(),
                     "duplicate inode identity in inode table"
                 );
@@ -615,7 +628,7 @@ impl VirtioFs {
 
         let handles = {
             let files = self.inner.files.read();
-            anyhow::ensure!(files.values.len() <= MAX_HANDLES);
+            anyhow::ensure!(files.values.len() <= bounds.max_handles);
             let mut saved = Vec::with_capacity(files.values.len());
             let mut directory_entry_count = 0usize;
             let mut directory_bytes = 0usize;
@@ -642,14 +655,14 @@ impl VirtioFs {
                     directory_snapshot_built || snapshot_entries.is_empty(),
                     "uninitialized directory snapshot retained entries"
                 );
-                VirtioFsFile::validate_directory_entries(&snapshot_entries)
+                VirtioFsFile::validate_directory_entries(&snapshot_entries, &bounds)
                     .map_err(anyhow::Error::from)
                     .context("directory enumeration state is invalid")?;
                 directory_entry_count = directory_entry_count
                     .checked_add(snapshot_entries.len())
                     .context("saved directory entry count overflow")?;
                 anyhow::ensure!(
-                    directory_entry_count <= MAX_DIRECTORY_ENTRIES,
+                    directory_entry_count <= bounds.max_directory_entries,
                     "saved directory entries exceed the aggregate bound"
                 );
                 for entry in &snapshot_entries {
@@ -658,7 +671,7 @@ impl VirtioFs {
                         .context("saved directory bytes overflow")?;
                 }
                 anyhow::ensure!(
-                    directory_bytes <= MAX_DIRECTORY_BYTES,
+                    directory_bytes <= bounds.max_directory_bytes,
                     "saved directory entries exceed the aggregate byte bound"
                 );
                 saved.push(SavedHandle {
@@ -712,6 +725,7 @@ impl VirtioFs {
             maximum_request_size: MAX_FUSE_REQUEST_BYTES as u32,
             dormant: false,
             owner_mode: saved_owner_mode(profile.owner_mode()),
+            limits_mode: saved_limits_mode(profile.limits()),
             denied_paths,
             allowed_paths,
             writable_paths,
@@ -725,6 +739,7 @@ impl VirtioFs {
         state: SavedState,
         session: &Session,
     ) -> anyhow::Result<()> {
+        let bounds = profile.limits().bounds();
         anyhow::ensure!(
             self.microvm_profile() == Some(profile),
             "virtio-fs attachment does not match the microVM profile"
@@ -830,21 +845,14 @@ impl VirtioFs {
                 !restored_inodes.inodes_by_key.contains_key(&key),
                 "saved inode aliases are ambiguous"
             );
-            let inode = Arc::new(inode);
-            restored_inodes
-                .inodes_by_node_id
-                .values
-                .insert(saved.node_id, Arc::clone(&inode));
-            restored_inodes
-                .inodes_by_key
-                .insert(key, (inode, saved.node_id));
+            restored_inodes.insert_restored(saved.node_id, inode)?;
         }
         restored_inodes.inodes_by_node_id.next_handle = state.next_node_id;
 
         // The restored handles replace the current ones, so their directory
         // snapshots take a budget of their own, which replaces the current
         // handles' budget with them.
-        let directory_snapshot_budget = Arc::new(DirectorySnapshotBudget::default());
+        let directory_snapshot_budget = Arc::new(DirectorySnapshotBudget::new(&bounds));
         // As the node table does, the handle table keeps a new table's first
         // handle, so that a reset or FUSE_DESTROY numbers handles from 1 again.
         let mut restored_files = HandleMap::new();
@@ -881,6 +889,7 @@ impl VirtioFs {
                 &directory_snapshot_budget,
                 saved.directory_snapshot_built,
                 saved.directory_entries.clone(),
+                &bounds,
             )
             .map_err(anyhow::Error::from)
             .context("saved directory snapshot is invalid")?;

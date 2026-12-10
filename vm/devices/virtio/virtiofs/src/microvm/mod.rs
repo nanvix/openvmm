@@ -28,6 +28,8 @@ pub(crate) mod saved_state;
 pub(crate) mod state;
 #[cfg(test)]
 mod symlink_tests;
+#[cfg(test)]
+mod workload_limits_tests;
 
 const MAX_FUSE_REQUEST_HEADER_BYTES: usize = 4096;
 

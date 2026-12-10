@@ -28,6 +28,8 @@ use aggregate::SYNTHETIC_ROOT_FH;
 use file::VirtioFsFile;
 use fuse::protocol::*;
 use fuse::*;
+use inode::AliasDelta;
+use inode::AliasUsage;
 use inode::DedupKey;
 use inode::VirtioFsInode;
 use inode::VirtioFsVolume;
@@ -462,7 +464,7 @@ impl Fuse for VirtioFs {
         }
         self.preflight_alias_add(target_inode, &alias)?;
         let attr = inode.link(name, target_inode)?;
-        target_inode.add_alias(alias);
+        target_reference.add_alias(alias)?;
         // The kernel will send a forget for the reply's reference later.
         target_reference.keep();
 
@@ -606,10 +608,10 @@ impl Fuse for VirtioFs {
         }
         let mut inodes = self.inner.inodes.write();
         if exchange {
-            inodes.exchange_alias_prefixes(inode.volume_id(), &old_path, &new_path);
+            inodes.exchange_alias_prefixes(inode.volume_id(), &old_path, &new_path)?;
         } else {
-            inodes.remove_alias_prefix(inode.volume_id(), &new_path);
-            inodes.rename_alias_prefix(inode.volume_id(), &old_path, &new_path);
+            inodes.remove_alias_prefix(inode.volume_id(), &new_path)?;
+            inodes.rename_alias_prefix(inode.volume_id(), &old_path, &new_path)?;
         }
         Ok(())
     }
@@ -976,7 +978,7 @@ impl VirtioFs {
         self.inner
             .inodes
             .write()
-            .remove_alias_prefix(inode.volume_id(), &path);
+            .remove_alias_prefix(inode.volume_id(), &path)?;
         Ok(())
     }
 
@@ -1020,7 +1022,9 @@ impl VirtioFs {
             inodes: &self.inner.inodes,
             reservation,
             committed: false,
-            microvm: self.is_microvm(),
+            bounds: self
+                .microvm_profile()
+                .map(|profile| profile.limits().bounds()),
         })
     }
 
@@ -1121,14 +1125,14 @@ struct InodeReservation<'a> {
     reservation: HandleReservation,
     committed: bool,
     /// Whether the microVM profile's inode and alias limits apply.
-    microvm: bool,
+    bounds: Option<profile::MicroVmFsBounds>,
 }
 
 impl InodeReservation<'_> {
     fn insert(mut self, inode: VirtioFsInode) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
         let mut inodes = self.inodes.write();
-        if self.microvm {
-            inodes.preflight_microvm_reserved_insert(&inode)?;
+        if let Some(bounds) = &self.bounds {
+            inodes.preflight_microvm_reserved_insert(&inode, bounds)?;
         }
         let result = inodes.insert_reserved(&self.reservation, inode)?;
         self.committed = true;
@@ -1160,6 +1164,22 @@ impl LookupReference<'_> {
     /// Returns the node's inode.
     fn inode(&self) -> &Arc<VirtioFsInode> {
         &self.inode
+    }
+
+    /// Records a host link only while this reference still identifies its node.
+    fn add_alias(&self, path: PathBuf) -> lx::Result<()> {
+        let mut inodes = self.inodes.write();
+        if !inodes
+            .get(self.node_id)
+            .is_some_and(|inode| Arc::ptr_eq(&inode, &self.inode))
+        {
+            tracelimit::warn_ratelimited!(
+                node_id = self.node_id,
+                "LINK target changed during request"
+            );
+            return Err(lx::Error::EINVAL);
+        }
+        inodes.add_alias(self.node_id, path)
     }
 
     /// Keeps the reference for the reply, which hands it to the guest.
@@ -1357,6 +1377,19 @@ impl<T> HandleMap<T> {
     }
 }
 
+#[derive(Clone)]
+struct TrackedInode {
+    inode: Arc<VirtioFsInode>,
+    usage: AliasUsage,
+}
+
+impl std::ops::Deref for TrackedInode {
+    type Target = VirtioFsInode;
+    fn deref(&self) -> &Self::Target {
+        &self.inode
+    }
+}
+
 /// Assigns node IDs to inodes, and indexes the inodes that insertions may reuse by [`DedupKey`].
 ///
 /// We cannot use the real inode number as the FUSE node ID:
@@ -1365,7 +1398,9 @@ impl<T> HandleMap<T> {
 /// - When we want to support multiple volumes in a single file system, node IDs still need to be
 ///   globally unique, whereas inode numbers are per-volume.
 struct InodeMap {
-    inodes_by_node_id: HandleMap<Arc<VirtioFsInode>>,
+    inodes_by_node_id: HandleMap<TrackedInode>,
+    total_alias_count: usize,
+    total_alias_bytes: usize,
     /// Maps a [`DedupKey`] to the registered inode and its FUSE node id, so
     /// repeated lookups of one host file share a single node id.
     inodes_by_key: HashMap<DedupKey, (Arc<VirtioFsInode>, u64)>,
@@ -1384,6 +1419,8 @@ impl InodeMap {
                 HandleMap::new()
             },
             inodes_by_key: HashMap::new(),
+            total_alias_count: 0,
+            total_alias_bytes: 0,
             aggregate,
         }
     }
@@ -1391,7 +1428,7 @@ impl InodeMap {
     /// Get an inode with the specified FUSE node ID.
     pub fn get(&self, node_id: u64) -> Option<Arc<VirtioFsInode>> {
         let inode = self.inodes_by_node_id.get(node_id)?;
-        Some(Arc::clone(inode))
+        Some(Arc::clone(&inode.inode))
     }
 
     /// Reserve a node ID before creating a host object.
@@ -1406,24 +1443,28 @@ impl InodeMap {
 
     /// Insert an inode into the map, returning its node ID.
     pub fn insert(&mut self, inode: VirtioFsInode) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
-        // Reuse an existing node id for the same host file; see `DedupKey`
-        // for how each volume type is keyed.
+        let usage = inode.alias_usage()?;
+        let path = inode.clone_path();
+        let totals = self.alias_usage();
         match Self::dedup_entry(&mut self.inodes_by_key, &inode) {
             Entry::Occupied(entry) => {
-                // Inode found; increment its count and return the existing FUSE node ID.
-                let new_path = inode.clone_path();
-                let (existing, node_id) = entry.get();
-                existing.lookup(new_path);
-                Ok((Arc::clone(existing), *node_id))
+                let (existing, node_id) = entry.get().clone();
+                self.modify_aliases(node_id, |inode, validate| inode.lookup(path, validate))?;
+                Ok((existing, node_id))
             }
             Entry::Vacant(entry) => {
-                // Inode not found, so insert it into both maps.
+                let total = AliasDelta::addition(usage).apply(totals)?;
                 let inode = Arc::new(inode);
+                let tracked = TrackedInode {
+                    inode: Arc::clone(&inode),
+                    usage,
+                };
                 let node_id = self
                     .inodes_by_node_id
-                    .insert(Arc::clone(&inode))
+                    .insert(tracked)
                     .ok_or(lx::Error::ENOSPC)?;
                 entry.insert((Arc::clone(&inode), node_id));
+                self.set_alias_usage(total);
                 Ok((inode, node_id))
             }
         }
@@ -1438,24 +1479,122 @@ impl InodeMap {
         if !self.inodes_by_node_id.is_current(reservation) {
             return Err(lx::Error::ENOSPC);
         }
-
+        let usage = inode.alias_usage()?;
+        let path = inode.clone_path();
+        let totals = self.alias_usage();
         match Self::dedup_entry(&mut self.inodes_by_key, &inode) {
             Entry::Occupied(entry) => {
+                let (existing, node_id) = entry.get().clone();
+                self.modify_aliases(node_id, |inode, validate| inode.lookup(path, validate))?;
                 self.inodes_by_node_id.release_reservation(reservation);
-                let new_path = inode.clone_path();
-                let (existing, existing_node_id) = entry.get();
-                existing.lookup(new_path);
-                Ok((Arc::clone(existing), *existing_node_id))
+                Ok((existing, node_id))
             }
             Entry::Vacant(entry) => {
+                let total = AliasDelta::addition(usage).apply(totals)?;
                 let inode = Arc::new(inode);
                 self.inodes_by_node_id
-                    .insert_reserved(reservation, Arc::clone(&inode))
+                    .insert_reserved(
+                        reservation,
+                        TrackedInode {
+                            inode: Arc::clone(&inode),
+                            usage,
+                        },
+                    )
                     .map_err(|_| lx::Error::ENOSPC)?;
                 entry.insert((Arc::clone(&inode), reservation.handle));
+                self.set_alias_usage(total);
                 Ok((inode, reservation.handle))
             }
         }
+    }
+
+    fn alias_usage(&self) -> AliasUsage {
+        AliasUsage {
+            count: self.total_alias_count,
+            bytes: self.total_alias_bytes,
+        }
+    }
+
+    fn set_alias_usage(&mut self, usage: AliasUsage) {
+        self.total_alias_count = usage.count;
+        self.total_alias_bytes = usage.bytes;
+    }
+
+    fn edit_aliases(
+        entry: &mut TrackedInode,
+        count: &mut usize,
+        bytes: &mut usize,
+        change: impl FnOnce(
+            &VirtioFsInode,
+            &mut dyn FnMut(AliasDelta) -> lx::Result<()>,
+        ) -> lx::Result<AliasDelta>,
+    ) -> lx::Result<()> {
+        let mut node = entry.usage;
+        let mut total = AliasUsage {
+            count: *count,
+            bytes: *bytes,
+        };
+        change(&entry.inode, &mut |delta| {
+            let next_node = delta.apply(node)?;
+            let next_total = delta.apply(total)?;
+            node = next_node;
+            total = next_total;
+            Ok(())
+        })?;
+        entry.usage = node;
+        *count = total.count;
+        *bytes = total.bytes;
+        Ok(())
+    }
+
+    fn modify_aliases(
+        &mut self,
+        node_id: u64,
+        change: impl FnOnce(
+            &VirtioFsInode,
+            &mut dyn FnMut(AliasDelta) -> lx::Result<()>,
+        ) -> lx::Result<AliasDelta>,
+    ) -> lx::Result<()> {
+        let entry = self
+            .inodes_by_node_id
+            .values
+            .get_mut(&node_id)
+            .ok_or_else(|| {
+                tracelimit::error_ratelimited!(node_id, "alias update for untracked inode");
+                lx::Error::EIO
+            })?;
+        Self::edit_aliases(
+            entry,
+            &mut self.total_alias_count,
+            &mut self.total_alias_bytes,
+            change,
+        )
+    }
+
+    fn add_alias(&mut self, node_id: u64, path: PathBuf) -> lx::Result<()> {
+        self.modify_aliases(node_id, |inode, validate| inode.add_alias(path, validate))
+    }
+
+    fn insert_restored(&mut self, node_id: u64, inode: VirtioFsInode) -> lx::Result<()> {
+        let usage = inode.alias_usage()?;
+        let total = AliasDelta::addition(usage).apply(self.alias_usage())?;
+        let key = inode.dedup_key();
+        if self.inodes_by_node_id.values.contains_key(&node_id)
+            || self.inodes_by_key.contains_key(&key)
+        {
+            return Err(lx::Error::EINVAL);
+        }
+        let inode = Arc::new(inode);
+        self.inodes_by_node_id.values.insert(
+            node_id,
+            TrackedInode {
+                inode: Arc::clone(&inode),
+                usage,
+            },
+        );
+        self.inodes_by_key.insert(key, (inode, node_id));
+        self.set_alias_usage(total);
+        Ok(())
     }
 
     /// Returns the dedup entry for `inode`, shared by every insertion path.
@@ -1517,6 +1656,14 @@ impl InodeMap {
         let Some(inode) = self.inodes_by_node_id.remove(node_id) else {
             return;
         };
+        self.total_alias_count = self
+            .total_alias_count
+            .checked_sub(inode.usage.count)
+            .expect("tracked alias count");
+        self.total_alias_bytes = self
+            .total_alias_bytes
+            .checked_sub(inode.usage.bytes)
+            .expect("tracked alias bytes");
         // Only drop the by-key entry if it still points at THIS node: on
         // path-keyed volumes the path may have been repointed to a newer inode
         // (via delete+recreate or a type-replacing insert), which must not be
@@ -1530,42 +1677,69 @@ impl InodeMap {
 
     /// Removes aliases at or below an unlinked path and refreshes path-keyed
     /// deduplication for any surviving inodes.
-    pub fn remove_alias_prefix(&mut self, volume_id: u32, path: &Path) {
-        for inode in self.inodes_by_node_id.values.values() {
-            if inode.volume_id() == volume_id {
-                inode.remove_alias_prefix(path);
-            }
-        }
-        self.rebuild_dedup_keys();
+    pub fn remove_alias_prefix(&mut self, volume_id: u32, path: &Path) -> lx::Result<()> {
+        self.rewrite_aliases(volume_id, |inode, validate| {
+            inode.remove_alias_prefix(path, validate)
+        })
     }
 
-    /// Rewrites aliases at or below a renamed path and refreshes path-keyed
-    /// deduplication for any surviving inodes.
-    pub fn rename_alias_prefix(&mut self, volume_id: u32, old: &Path, new: &Path) {
-        for inode in self.inodes_by_node_id.values.values() {
-            if inode.volume_id() == volume_id {
-                inode.rename_alias_prefix(old, new);
-            }
+    /// Rewrites aliases of the operated volume, rebuilding only path-based keys.
+    fn rewrite_aliases(
+        &mut self,
+        volume_id: u32,
+        change: impl Fn(
+            &VirtioFsInode,
+            &mut dyn FnMut(AliasDelta) -> lx::Result<()>,
+        ) -> lx::Result<AliasDelta>,
+    ) -> lx::Result<()> {
+        let mut path_keys = false;
+        let result = self
+            .inodes_by_node_id
+            .values
+            .values_mut()
+            .filter(|inode| inode.volume_id() == volume_id)
+            .try_for_each(|inode| {
+                path_keys |= !inode.volume.supports_stable_file_id();
+                Self::edit_aliases(
+                    inode,
+                    &mut self.total_alias_count,
+                    &mut self.total_alias_bytes,
+                    &change,
+                )
+            });
+        if path_keys {
+            self.rebuild_dedup_keys();
         }
-        self.rebuild_dedup_keys();
+        result
     }
 
-    /// Swaps the aliases at or below two exchanged paths and refreshes
-    /// path-keyed deduplication.
-    pub fn exchange_alias_prefixes(&mut self, volume_id: u32, first: &Path, second: &Path) {
-        for inode in self.inodes_by_node_id.values.values() {
-            if inode.volume_id() == volume_id {
-                inode.exchange_alias_prefixes(first, second);
-            }
-        }
-        self.rebuild_dedup_keys();
+    pub fn rename_alias_prefix(
+        &mut self,
+        volume_id: u32,
+        old: &Path,
+        new: &Path,
+    ) -> lx::Result<()> {
+        self.rewrite_aliases(volume_id, |inode, validate| {
+            inode.rename_alias_prefix(old, new, validate)
+        })
+    }
+
+    pub fn exchange_alias_prefixes(
+        &mut self,
+        volume_id: u32,
+        first: &Path,
+        second: &Path,
+    ) -> lx::Result<()> {
+        self.rewrite_aliases(volume_id, |inode, validate| {
+            inode.exchange_alias_prefixes(first, second, validate)
+        })
     }
 
     fn rebuild_dedup_keys(&mut self) {
         self.inodes_by_key.clear();
         for (&node_id, inode) in &self.inodes_by_node_id.values {
             let key = inode.dedup_key();
-            if matches!(key, DedupKey::Path(..)) && inode.aliases().is_empty() {
+            if matches!(key, DedupKey::Path(..)) && inode.alias_count() == 0 {
                 continue;
             }
             // Node ids only grow, so the newest inode for a key keeps it, as
@@ -1573,11 +1747,11 @@ impl InodeMap {
             match self.inodes_by_key.entry(key) {
                 Entry::Occupied(mut entry) => {
                     if entry.get().1 < node_id {
-                        entry.insert((Arc::clone(inode), node_id));
+                        entry.insert((Arc::clone(&inode.inode), node_id));
                     }
                 }
                 Entry::Vacant(entry) => {
-                    entry.insert((Arc::clone(inode), node_id));
+                    entry.insert((Arc::clone(&inode.inode), node_id));
                 }
             }
         }
@@ -1585,6 +1759,7 @@ impl InodeMap {
 
     /// Clears the map, preserving the root inode.
     pub fn clear(&mut self) {
+        self.set_alias_usage(AliasUsage::default());
         if self.aggregate {
             // Node 1 is synthetic and not stored here; drop everything and resume
             // allocating node IDs after the reserved root id.
@@ -1601,7 +1776,7 @@ impl InodeMap {
         self.inodes_by_node_id.clear();
 
         // Re-insert the root inode.
-        let inserted = self.inodes_by_node_id.insert(Arc::clone(&root_inode));
+        let inserted = self.inodes_by_node_id.insert(root_inode.clone());
         assert_eq!(
             inserted,
             Some(FUSE_ROOT_ID),
@@ -1611,7 +1786,9 @@ impl InodeMap {
         // Rebuild the dedup map with just the root.
         self.inodes_by_key.clear();
         let key = root_inode.dedup_key();
-        self.inodes_by_key.insert(key, (root_inode, FUSE_ROOT_ID));
+        self.set_alias_usage(root_inode.usage);
+        self.inodes_by_key
+            .insert(key, (root_inode.inode, FUSE_ROOT_ID));
     }
 }
 
@@ -2324,19 +2501,21 @@ mod tests {
             // the path that the test holds.
             assert!(target.volume.supports_stable_file_id());
 
-            // A LINK records the new name after its host link, under the
-            // target's alias lock and then its path lock, so while the test
-            // holds the path, the LINK stops there, before it replies.
-            let path = target.path.read();
+            // Stop LINK after taking its reply reference but before the host
+            // link, whose object_path reads aliases. Pausing its later alias
+            // update would now also hold the inode map and block FORGET.
+            let aliases = target.aliases.write();
             std::thread::scope(|scope| {
                 let link =
                     scope.spawn(|| fs.link(&request(FUSE_ROOT_ID), "link".as_ref(), node_id));
-                while !target.aliases.is_locked_exclusive() && !link.is_finished() {
+                while target.lookup_count() == 1 && !link.is_finished() {
                     std::thread::yield_now();
                 }
                 fs.forget(node_id, 1);
-                drop(path);
+                let retained = fs.inner.inodes.read().get(node_id).is_some();
+                drop(aliases);
                 assert_eq!(link.join().unwrap().unwrap().nodeid, node_id);
+                assert!(retained);
             });
 
             fs.get_attr(&request(node_id), 0, 0).unwrap();
@@ -2395,6 +2574,35 @@ mod tests {
             fs.get_attr(&request(node_id), 0, 0).unwrap_err(),
             lx::Error::EINVAL
         );
+    }
+
+    #[test]
+    fn a_link_reference_never_aliases_a_recycled_node() {
+        for replacement in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (fs, node_id) = fs_with_a_looked_up_file(root.path(), false);
+            let reference = fs.reference_inode(node_id).unwrap();
+            std::fs::hard_link(root.path().join("file"), root.path().join("link")).unwrap();
+            fs.destroy();
+            if replacement {
+                std::fs::write(root.path().join("other"), b"other").unwrap();
+                assert_eq!(
+                    fs.lookup(&request(FUSE_ROOT_ID), "other".as_ref())
+                        .unwrap()
+                        .nodeid,
+                    node_id
+                );
+            }
+            let before = fs.inner.inodes.read().microvm_alias_usage();
+            assert_eq!(reference.add_alias("link".into()), Err(lx::Error::EINVAL));
+            drop(reference);
+            assert_eq!(fs.inner.inodes.read().microvm_alias_usage(), before);
+            if replacement {
+                let inode = fs.get_inode(node_id).unwrap();
+                assert_eq!(inode.aliases(), [std::path::PathBuf::from("other")]);
+                assert_eq!(inode.lookup_count(), 1);
+            }
+        }
     }
 
     #[test]

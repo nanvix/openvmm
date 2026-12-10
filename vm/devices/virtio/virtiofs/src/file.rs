@@ -5,6 +5,7 @@ use crate::inode::VirtioFsInode;
 use crate::microvm::file::DirectorySnapshotBudget;
 use crate::microvm::file::DirectorySnapshotCharge;
 use crate::microvm::saved_state::SavedDirectoryEntry;
+use crate::profile::MicroVmFsBounds;
 use crate::util;
 use fuse::DirEntryWriter;
 use fuse::protocol::fuse_attr;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(crate) struct DirectorySnapshot {
     pub(crate) built: bool,
-    pub(crate) entries: Vec<SavedDirectoryEntry>,
+    pub(crate) entries: Arc<[SavedDirectoryEntry]>,
     /// The share of the attachment's [`DirectorySnapshotBudget`] that
     /// `entries` takes, once built.
     pub(crate) _charge: Option<DirectorySnapshotCharge>,
@@ -56,7 +57,7 @@ impl VirtioFsFile {
     }
 
     pub(crate) fn directory_entries(&self) -> Vec<SavedDirectoryEntry> {
-        self.directory_snapshot.read().entries.clone()
+        self.directory_snapshot.read().entries.to_vec()
     }
 
     pub(crate) fn directory_snapshot_built(&self) -> bool {
@@ -74,8 +75,9 @@ impl VirtioFsFile {
         budget: &Arc<DirectorySnapshotBudget>,
         built: bool,
         entries: Vec<SavedDirectoryEntry>,
+        bounds: &MicroVmFsBounds,
     ) -> lx::Result<()> {
-        Self::validate_directory_entries(&entries)?;
+        Self::validate_directory_entries(&entries, bounds)?;
         if !built && !entries.is_empty() {
             return Err(lx::Error::EINVAL);
         }
@@ -90,7 +92,7 @@ impl VirtioFsFile {
         };
         *self.directory_snapshot.write() = DirectorySnapshot {
             built,
-            entries,
+            entries: entries.into(),
             _charge: charge,
         };
         Ok(())
@@ -140,8 +142,8 @@ impl VirtioFsFile {
         size: u32,
         plus: bool,
     ) -> lx::Result<Vec<u8>> {
-        if fs.is_microvm() {
-            return self.read_dir_microvm(fs, offset, size, plus);
+        if let Some(profile) = fs.microvm_profile() {
+            return self.read_dir_microvm(fs, offset, size, plus, &profile.limits().bounds());
         }
         self.read_dir_with(offset, size, plus, |name| {
             fs.lookup_helper(&self.inode, name)
