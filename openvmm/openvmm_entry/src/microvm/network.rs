@@ -6,6 +6,8 @@
 use crate::Options;
 use crate::cli_args;
 use crate::cli_args::EndpointConfigCli;
+#[cfg(target_os = "linux")]
+use anyhow::Context;
 use net_backend_resources::consomme::static_ipv4::StaticIpv4Config;
 use net_backend_resources::consomme::static_ipv6::StaticIpv6Config;
 use vm_resource::IntoResource;
@@ -14,8 +16,66 @@ use vm_resource::kind::NetEndpointHandleKind;
 
 const MICROVM_NETWORK_STABLE_ID: &str = "net:microvm0";
 
+#[derive(Debug)]
+pub(super) enum EffectiveMicrovmNetwork {
+    Portable(Box<EffectivePortableNetwork>),
+    #[cfg(target_os = "linux")]
+    Tap {
+        config: openvmm_defs::microvm::MicrovmTapNetworkConfig,
+        fd: Option<std::os::fd::OwnedFd>,
+        attachment: openvmm_helpers::snapshot::microvm::SnapshotAttachment,
+    },
+}
+
+impl EffectiveMicrovmNetwork {
+    pub(super) fn portable(&self) -> Option<&EffectivePortableNetwork> {
+        match self {
+            Self::Portable(network) => Some(network),
+            #[cfg(target_os = "linux")]
+            Self::Tap { .. } => None,
+        }
+    }
+
+    pub(super) fn tap_config(&self) -> Option<&openvmm_defs::microvm::MicrovmTapNetworkConfig> {
+        match self {
+            Self::Portable(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Tap { config, .. } => Some(config),
+        }
+    }
+
+    pub(super) fn attachment(&self) -> &openvmm_helpers::snapshot::microvm::SnapshotAttachment {
+        match self {
+            Self::Portable(network) => &network.attachment,
+            #[cfg(target_os = "linux")]
+            Self::Tap { attachment, .. } => attachment,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn from_owned_tap(
+        config: openvmm_defs::microvm::MicrovmTapNetworkConfig,
+        fd: std::os::fd::OwnedFd,
+    ) -> Self {
+        Self::Tap {
+            config,
+            fd: Some(fd),
+            attachment: openvmm_helpers::snapshot::microvm::SnapshotAttachment {
+                stable_id: MICROVM_NETWORK_STABLE_ID.to_owned(),
+                kind: "virtio-net".to_owned(),
+                required: true,
+                reconnect_policy: "require-inherited-attachment".to_owned(),
+                identity_kind: "tap-fd".to_owned(),
+                identity: b"linux-tap-vnet-hdr-1q".to_vec(),
+                length: 0,
+                reconnect_timeout_ms: 0,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
-pub(super) struct EffectiveMicrovmNetwork {
+pub(super) struct EffectivePortableNetwork {
     pub(super) config: openvmm_defs::microvm::MicrovmNetworkConfig,
     /// The policy that the device installs before any vCPU runs.
     pub(super) policy: net_backend_resources::egress::EgressPolicy,
@@ -49,6 +109,52 @@ pub(super) fn effective_microvm_network(
     opt: &Options,
     restore: Option<&openvmm_helpers::snapshot::microvm::SnapshotMachineContract>,
 ) -> anyhow::Result<Option<EffectiveMicrovmNetwork>> {
+    #[cfg(target_os = "linux")]
+    if opt.microvm.network_profile == Some(cli_args::microvm::MicrovmNetworkProfileCli::Tap) {
+        anyhow::ensure!(
+            restore.is_none(),
+            "microVM TAP networking supports cold boot only; restore is unsupported"
+        );
+        opt.validate_microvm_options()?;
+        let config = openvmm_defs::microvm::MicrovmTapNetworkConfig {
+            guest_mac: opt
+                .microvm
+                .net_mac
+                .context("TAP networking requires --net-mac")?,
+        };
+        let fd = net_tap::tap::duplicate_inherited_microvm_tap_fd(
+            opt.microvm
+                .net_tap_fd
+                .context("TAP networking requires --net-tap-fd")?,
+        )
+        .context("failed to duplicate inherited microVM TAP descriptor")?;
+        return Ok(Some(EffectiveMicrovmNetwork::from_owned_tap(config, fd)));
+    }
+    Ok(effective_microvm_portable_network(opt, restore)?
+        .map(|network| EffectiveMicrovmNetwork::Portable(Box::new(network))))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn microvm_tap_network_device(
+    network: &openvmm_defs::microvm::MicrovmTapNetworkConfig,
+    fd: std::os::fd::OwnedFd,
+) -> virtio_resources::net::VirtioNetHandle {
+    virtio_resources::net::VirtioNetHandle {
+        max_queues: Some(1),
+        enable_rx_gso: false,
+        mac_address: network.guest_mac,
+        endpoint: net_backend_resources::tap::TapHandle { fd }.into_resource(),
+        egress_policy: None,
+        save_restore: false,
+        static_ipv4: None,
+        effective_features: Some(openvmm_defs::microvm::MICROVM_VIRTIO_NET_FEATURES),
+    }
+}
+
+pub(super) fn effective_microvm_portable_network(
+    opt: &Options,
+    restore: Option<&openvmm_helpers::snapshot::microvm::SnapshotMachineContract>,
+) -> anyhow::Result<Option<EffectivePortableNetwork>> {
     let requested = match opt.net.as_slice() {
         [] => None,
         [network] => match &network.endpoint {
@@ -61,7 +167,7 @@ pub(super) fn effective_microvm_network(
         return requested
             .map(|config| {
                 let policy = opt.microvm_egress_policy(&config)?;
-                Ok(EffectiveMicrovmNetwork {
+                Ok(EffectivePortableNetwork {
                     config,
                     contract_policy: policy.clone(),
                     policy,
@@ -132,7 +238,7 @@ pub(super) fn effective_microvm_network(
         Some(&attachment) == saved_attachment,
         "restore-time network endpoint does not match the snapshot attachment"
     );
-    Ok(Some(EffectiveMicrovmNetwork {
+    Ok(Some(EffectivePortableNetwork {
         config,
         policy,
         contract_policy,
@@ -229,6 +335,20 @@ pub(crate) mod tests {
     use clap::Parser as _;
     use openvmm_defs::microvm::build_microvm_command_line;
     use test_with_tracing::test;
+
+    // Keep Portable fixtures on the real selector and require its Portable variant.
+    fn effective_microvm_network(
+        opt: &Options,
+        restore: Option<&openvmm_helpers::snapshot::microvm::SnapshotMachineContract>,
+    ) -> anyhow::Result<Option<EffectivePortableNetwork>> {
+        Ok(
+            super::effective_microvm_network(opt, restore)?.map(|network| match network {
+                EffectiveMicrovmNetwork::Portable(network) => *network,
+                #[cfg(target_os = "linux")]
+                EffectiveMicrovmNetwork::Tap { .. } => panic!("Portable fixture selected TAP"),
+            }),
+        )
+    }
 
     pub(crate) fn network_contract() -> openvmm_helpers::snapshot::microvm::SnapshotMachineContract
     {

@@ -389,6 +389,8 @@ impl MicrovmIpv6Config {
 pub enum MicrovmNetworkProfile {
     /// User-mode Consomme NAT on every supported host backend.
     Portable,
+    /// Cold-only inherited TAP networking on Linux/KVM.
+    Tap,
 }
 
 impl MicrovmNetworkProfile {
@@ -396,7 +398,27 @@ impl MicrovmNetworkProfile {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Portable => "portable",
+            Self::Tap => "tap",
         }
+    }
+}
+
+/// Fixed guest identity for a cold-only inherited TAP NIC.
+#[derive(MeshPayload, Clone, Debug, PartialEq, Eq)]
+pub struct MicrovmTapNetworkConfig {
+    /// Nonzero unicast MAC address presented by the virtio-net device.
+    pub guest_mac: MacAddress,
+}
+
+impl MicrovmTapNetworkConfig {
+    /// Checks the guest identity before opening or transferring resources.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let mac = self.guest_mac.to_bytes();
+        anyhow::ensure!(
+            mac != [0; 6] && mac[0] & 1 == 0,
+            "microVM TAP requires a nonzero unicast guest MAC"
+        );
+        Ok(())
     }
 }
 
@@ -1349,6 +1371,63 @@ pub fn append_microvm_virtio_discovery(
     check_microvm_command_line(cmdline)
 }
 
+fn validate_microvm_tap_command_line(cmdline: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !cmdline.split_ascii_whitespace().any(|token| {
+            let name = token.split_once('=').map_or(token, |(name, _)| name);
+            name.trim_matches('"')
+                .replace('-', "_")
+                .starts_with("virtnet_")
+        }),
+        "microVM TAP networking forbids virtnet_* kernel parameters"
+    );
+    Ok(())
+}
+
+/// Appends fixed TAP and other device discovery without guest network tokens.
+pub fn append_microvm_tap_virtio_discovery(config: &mut Config) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        config.machine_profile == MachineProfile::Microvm && config.microvm.network.is_none(),
+        "TAP discovery requires an exclusive microVM TAP network identity"
+    );
+    config
+        .microvm
+        .tap_network
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("TAP discovery requires a TAP network identity"))?
+        .validate()?;
+    let has_console = config
+        .virtio_devices
+        .iter()
+        .any(|(_, device)| device.id() == "virtio-console");
+    let has_control_console = config
+        .virtio_devices
+        .iter()
+        .any(|(_, device)| device.id() == MICROVM_VIRTIO_CONTROL_CONSOLE_ID);
+    let LoadMode::Linux {
+        cmdline,
+        boot_mode: LinuxDirectBootMode::MpTable,
+        ..
+    } = &mut config.load_mode
+    else {
+        anyhow::bail!("microVM TAP discovery requires Linux MP-table load mode");
+    };
+    validate_microvm_tap_command_line(cmdline)?;
+    let discovery_start = cmdline.len();
+    append_microvm_virtio_discovery(
+        cmdline,
+        None,
+        &config.microvm.filesystems,
+        has_console,
+        has_control_console,
+        &config.microvm.sandbox_blocks,
+    )?;
+    cmdline.insert_str(discovery_start, &format!(
+        " virtio_mmio.device={MICROVM_VIRTIO_MMIO_LEN:#x}@{MICROVM_VIRTIO_NET_MMIO_BASE:#x}:{MICROVM_VIRTIO_NET_IRQ}"
+    ));
+    check_microvm_command_line(cmdline)
+}
+
 /// Validates the virtio-fs device inventory against the attached filesystem
 /// and returns the number of virtio-fs devices: the slot may be present
 /// without a filesystem.
@@ -1506,9 +1585,12 @@ fn validate_microvm_command_line(config: &Config) -> anyhow::Result<()> {
         .any(|(_, device)| device.id() == "virtio-net");
     let filesystem_count = validate_microvm_filesystem_devices(config)?;
     anyhow::ensure!(
-        has_network == config.microvm.network.is_some(),
+        has_network == (config.microvm.network.is_some() || config.microvm.tap_network.is_some()),
         "microVM virtio-net device and static network identity must be configured together"
     );
+    if config.microvm.tap_network.is_some() {
+        validate_microvm_tap_command_line(cmdline)?;
+    }
     validate_microvm_sandbox_blocks(
         &config.microvm.sandbox_blocks,
         ramfs_overlay_requested(cmdline)?,
@@ -1564,8 +1646,10 @@ fn validate_microvm_command_line(config: &Config) -> anyhow::Result<()> {
         };
         let expected = match prefix {
             "virtio_mmio.device=" => config.virtio_devices.len(),
-            "virtnet_ip=" | "virtnet_mask=" | "virtnet_gw=" => usize::from(has_network),
-            "virtnet_ip6=" | "virtnet_gw6=" => usize::from(has_network),
+            "virtnet_ip=" | "virtnet_mask=" | "virtnet_gw=" => {
+                usize::from(config.microvm.network.is_some())
+            }
+            "virtnet_ip6=" | "virtnet_gw6=" => usize::from(config.microvm.network.is_some()),
             "virtfs_dir=" | "virtfs_tag=" | "virtfs_mode=" => bootstrapped.len(),
             "virtfs_aggregate=" => bootstrapped
                 .iter()
@@ -1861,6 +1945,8 @@ pub struct MicrovmConfig {
     /// The NVX time ABI parameters. Every microVM uses the time ABI, so the
     /// microVM profile requires them.
     pub time_abi: Option<crate::time_abi::TimeAbiParameters>,
+    /// Fixed identity for the optional cold-only inherited TAP NIC.
+    pub tap_network: Option<MicrovmTapNetworkConfig>,
 }
 
 fn validate_machine_load_mode(
@@ -1966,6 +2052,10 @@ pub fn validate_machine_config(config: &Config, hypervisor_id: Option<&str>) -> 
             "static microVM network identity requires the microVM profile"
         );
         anyhow::ensure!(
+            config.microvm.tap_network.is_none(),
+            "TAP network identity requires the microVM profile"
+        );
+        anyhow::ensure!(
             config.microvm.filesystems.is_empty(),
             "microVM filesystem policy requires the microVM profile"
         );
@@ -1987,6 +2077,17 @@ pub fn validate_machine_config(config: &Config, hypervisor_id: Option<&str>) -> 
     };
 
     validate_microvm_virtio_reservations()?;
+    anyhow::ensure!(
+        config.microvm.network.is_none() || config.microvm.tap_network.is_none(),
+        "microVM Portable and TAP network identities are mutually exclusive"
+    );
+    if let Some(network) = &config.microvm.tap_network {
+        anyhow::ensure!(
+            cfg!(target_os = "linux") && hypervisor_id.is_none_or(|id| id == "kvm"),
+            "microVM TAP networking requires a Linux/KVM host"
+        );
+        network.validate()?;
+    }
     if let Some(network) = &config.microvm.network {
         validate_microvm_network_identity(network)?;
     }
@@ -2170,7 +2271,7 @@ pub fn validate_machine_config(config: &Config, hypervisor_id: Option<&str>) -> 
         "microVM sandbox block roles do not match the virtio-blk device inventory"
     );
     anyhow::ensure!(
-        has_network == config.microvm.network.is_some(),
+        has_network == (config.microvm.network.is_some() || config.microvm.tap_network.is_some()),
         "microVM virtio-net device and static network identity must be configured together"
     );
     validate_microvm_filesystem_devices(config)?;
@@ -2182,6 +2283,10 @@ pub fn validate_machine_config(config: &Config, hypervisor_id: Option<&str>) -> 
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "microvm_tap_tests.rs"]
+mod tap_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2754,7 +2859,7 @@ mod tests {
     /// accepts: [`microvm_config_with_network`]'s, with the fixed topology of
     /// one vCPU, the time ABI, the fixed chipset and RAM split, and two RAM
     /// blocks in a capacity of two blocks.
-    fn valid_microvm_config() -> Config {
+    pub(super) fn valid_microvm_config() -> Config {
         let mut config = microvm_config_with_network(&"10.0.0.2/24".parse().unwrap());
         config.processor_topology = crate::config::ProcessorTopologyConfig {
             proc_count: 1,
