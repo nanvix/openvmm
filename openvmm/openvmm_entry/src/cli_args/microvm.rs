@@ -84,6 +84,8 @@ pub enum MicrovmMountOwnerCli {
     /// Run each operation as its guest caller's UID and GID, with root
     /// squashed to the owner of the export root (Linux only).
     Caller,
+    /// Preserve unsquashed guest creation identity and modes (Linux only).
+    Passthrough,
 }
 
 impl From<MicrovmMountOwnerCli> for openvmm_defs::microvm::MicrovmFilesystemOwner {
@@ -91,6 +93,23 @@ impl From<MicrovmMountOwnerCli> for openvmm_defs::microvm::MicrovmFilesystemOwne
         match owner {
             MicrovmMountOwnerCli::Vmm => Self::Vmm,
             MicrovmMountOwnerCli::Caller => Self::Caller,
+            MicrovmMountOwnerCli::Passthrough => Self::Passthrough,
+        }
+    }
+}
+
+/// Fixed capacity preset for a microVM attachment.
+#[derive(Debug, Copy, Clone, ValueEnum, PartialEq, Eq)]
+pub enum MicrovmMountLimitsCli {
+    Default,
+    Workload,
+}
+
+impl From<MicrovmMountLimitsCli> for openvmm_defs::microvm::MicrovmFilesystemLimits {
+    fn from(limits: MicrovmMountLimitsCli) -> Self {
+        match limits {
+            MicrovmMountLimitsCli::Default => Self::Default,
+            MicrovmMountLimitsCli::Workload => Self::Workload,
         }
     }
 }
@@ -678,6 +697,13 @@ pub struct MicrovmCli {
     #[clap(long = "mount-owner", value_enum, value_name = "OWNER")]
     pub microvm_mount_owner: Option<MicrovmMountOwnerCli>,
 
+    /// fixed filesystem capacity preset; requires --mount or --mount-aggregate
+    ///
+    /// Default preserves the existing small bounds. Workload is provisional
+    /// pending workload measurements and does not increase the snapshot cap.
+    #[clap(long = "mount-limits", value_enum, value_name = "LIMITS")]
+    pub microvm_mount_limits: Option<MicrovmMountLimitsCli>,
+
     /// dedicated microVM control console backed by a local serial endpoint
     ///
     /// Accepts listen=\<path\> or none. The boot
@@ -949,7 +975,8 @@ impl Options {
                 && self.microvm.microvm_mount_deny.is_empty()
                 && self.microvm.microvm_mount_allow.is_empty()
                 && self.microvm.microvm_mount_write.is_empty()
-                && self.microvm.microvm_mount_owner.is_none(),
+                && self.microvm.microvm_mount_owner.is_none()
+                && self.microvm.microvm_mount_limits.is_none(),
             "{kind} microVM restore does not support host shares"
         );
         for (present, option) in [
@@ -1001,6 +1028,7 @@ impl Options {
                     && self.microvm.microvm_mount_allow.is_empty()
                     && self.microvm.microvm_mount_write.is_empty()
                     && self.microvm.microvm_mount_owner.is_none()
+                    && self.microvm.microvm_mount_limits.is_none()
                     && self.microvm.microvm_sandbox_block.is_empty()
                     && self.microvm.microvm_workload_identity.is_none()
                     && self.microvm.microvm_lifecycle.is_none()
@@ -1342,8 +1370,9 @@ impl Options {
                 || (self.microvm.microvm_mount_deny.is_empty()
                     && self.microvm.microvm_mount_allow.is_empty()
                     && self.microvm.microvm_mount_write.is_empty()
-                    && self.microvm.microvm_mount_owner.is_none()),
-            "--mount-deny, --mount-allow, --mount-write, and --mount-owner require --mount or --mount-aggregate"
+                    && self.microvm.microvm_mount_owner.is_none()
+                    && self.microvm.microvm_mount_limits.is_none()),
+            "--mount-deny, --mount-allow, --mount-write, --mount-owner, and --mount-limits require --mount or --mount-aggregate"
         );
         // An aggregate's children each have these bounds, which their policy
         // validation enforces.
@@ -1388,6 +1417,11 @@ impl Options {
             cfg!(target_os = "linux")
                 || self.microvm.microvm_mount_owner != Some(MicrovmMountOwnerCli::Caller),
             "--mount-owner caller requires a Linux host"
+        );
+        anyhow::ensure!(
+            cfg!(target_os = "linux")
+                || self.microvm.microvm_mount_owner != Some(MicrovmMountOwnerCli::Passthrough),
+            "--mount-owner passthrough requires a Linux host"
         );
         for (index, block) in self.microvm.microvm_sandbox_block.iter().enumerate() {
             anyhow::ensure!(
@@ -2428,6 +2462,8 @@ mod tests {
             &["--mount-allow", "missing"],
             &["--mount-write", "missing"],
             &["--mount-owner", "vmm"],
+            &["--mount-limits", "default"],
+            &["--mount-limits", "workload"],
         ] {
             let opt =
                 Options::try_parse_from(base.into_iter().chain(extra.iter().copied())).unwrap();

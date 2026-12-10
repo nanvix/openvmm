@@ -360,31 +360,45 @@ describes the source definitions.
   attribution rules as `--mount-deny`.
   See [virtio-fs](../../devices/virtio/virtio-fs.md#access-policy).
 
-  `--mount-owner <vmm|caller>` selects the host identity of the guest's
-  operations. `vmm`, the default, runs them all as OpenVMM. `caller` runs
+  `--mount-owner <vmm|caller|passthrough>` selects the host identity of
+  guest operations. `vmm`, the default, runs them all as OpenVMM. `caller` runs
   each one as its guest caller's UID and GID, without supplementary groups or
   capabilities, and squashes guest UID 0 and GID 0 to the owner of the export
   root, which must not be root. `caller` requires a Linux host. It also
   requires `CAP_SETUID` and `CAP_SETGID` unless every caller has OpenVMM's
   own UID and GID and OpenVMM has no other supplementary groups; an
-  operation that cannot run as its caller fails with `EPERM`. The mode applies
-  to every `--mount-child`, whose roots, directories or files, must then have
-  the same owner.
+  operation that cannot run as its caller fails with `EPERM`. The option
+  applies to every `--mount-child`; `caller` requires all child roots,
+  directories or files, to have the same owner.
+  `passthrough` is an opt-in Linux mode: non-creation operations run as
+  OpenVMM, while creation uses the unsquashed guest caller and preserves
+  requested modes subject to host ACLs and logged restoration failures.
+  Startup checks permitted filesystem capabilities. It requires
+  `FUSE_HANDLE_KILLPRIV_V2`, exposes xattrs except `trusted.*`, and does not
+  keep file capabilities across content changes.
   See [virtio-fs](../../devices/virtio/virtio-fs.md#host-identity-of-guest-operations).
+
+  `--mount-limits <default|workload>` requires `--mount` or
+  `--mount-aggregate`. Omission and `default` keep the existing small bounds;
+  `workload` selects a fixed, larger bounded preset, provisional pending
+  workload measurements. It does not increase the shared 256 MiB snapshot
+  cap or guarantee that simultaneously saturated tables fit it.
+  See [capacity presets](../../devices/virtio/virtio-fs.md#capacity-preset).
 
   Filesystem snapshots contain guest-visible FUSE and queue state, not host
   directory contents or native handles. An active snapshot requires the
   captured `--mount` again, with the exact canonical host path, guest target,
-  access mode, denied, allowed, and writable paths, and `--mount-owner` mode;
-  the live root and every saved object identity are also revalidated before
+  access mode, denied, allowed, and writable paths, `--mount-owner` mode, and
+  `--mount-limits` preset; the live root and every saved object identity are
+  also revalidated before
   vCPUs start. A snapshot of `--mount-aggregate` requires it again, with the
   same guest target and the same `--mount-child` options, in the same order,
   with the same canonical host paths, kinds, modes, and policy paths.
   A snapshot captured without a filesystem may remain dormant or bind one new
   `--mount` to the slot; a platform snapshot may instead bind a new
   `--mount-aggregate` with its `--mount-child`, `--mount-deny`,
-  `--mount-allow`, `--mount-write`, and `--mount-owner` options, which
-  OpenVMM validates as it would at a cold boot. Either keeps the slot's device
+  `--mount-allow`, `--mount-write`, `--mount-owner`, and `--mount-limits`
+  options, which OpenVMM validates as it would at a cold boot. Either keeps the slot's device
   and the captured command line, which has no `virtfs_*` token, so the resumed
   guest must learn the guest target from its host and explicitly run
   `mount -t virtiofs microvm <GUEST_TARGET>`, because its cold-boot mount hook

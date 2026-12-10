@@ -3274,6 +3274,7 @@ fn build_virtio_fs(
         writable_paths,
         owner,
         aggregate_children,
+        limits,
     } = config;
     anyhow::ensure!(
         guest_mount_target.is_empty()
@@ -3282,7 +3283,8 @@ fn build_virtio_fs(
             && allowed_paths.is_empty()
             && writable_paths.is_empty()
             && owner == vmservice::virtio_fs::Owner::Unspecified as i32
-            && aggregate_children.is_empty(),
+            && aggregate_children.is_empty()
+            && limits == vmservice::virtio_fs::Limits::Unspecified as i32,
         "standard-machine virtio-fs does not accept microVM mount fields"
     );
     let windows_options = windows_options

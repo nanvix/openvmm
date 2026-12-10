@@ -10,6 +10,27 @@
 
 use mesh::MeshPayload;
 
+/// Host identity used by a microVM filesystem attachment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, MeshPayload)]
+pub enum MicrovmFsOwner {
+    /// Run guest operations as the VMM.
+    Vmm,
+    /// Run guest operations as their root-squashed callers on Linux.
+    Caller,
+    /// Preserve unsquashed creation identity and modes on Linux.
+    Passthrough,
+}
+
+/// Fixed capacity preset of a microVM filesystem attachment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, MeshPayload)]
+pub enum MicrovmFsLimits {
+    /// Keep the existing small-attachment bounds.
+    #[default]
+    Default,
+    /// Provisional larger bounds, pending workload measurements.
+    Workload,
+}
+
 #[derive(MeshPayload)]
 pub enum VirtioFsProfile {
     Standard,
@@ -26,10 +47,10 @@ pub enum VirtioFsProfile {
         /// read-write share that the guest can modify; none makes the whole
         /// share writable.
         writable_paths: Vec<String>,
-        /// Perform each guest request as the host UID and GID of its caller,
-        /// with root squashed to the owner of the export root, instead of as
-        /// the VMM. Linux only.
-        caller_identity: bool,
+        /// Host identity of guest operations.
+        owner: MicrovmFsOwner,
+        /// Fixed capacity preset.
+        limits: MicrovmFsLimits,
     },
     /// An aggregate whose synthetic, read-only root lists one directory or
     /// regular file per child. The children of the `Aggregate` backend must
@@ -37,10 +58,10 @@ pub enum VirtioFsProfile {
     MicrovmAggregate {
         stable_id: String,
         children: Vec<MicrovmAggregateChild>,
-        /// Perform each guest request as its caller, like
-        /// [`VirtioFsProfile::Microvm`]'s `caller_identity`. Every child root
-        /// must then have the same owner.
-        caller_identity: bool,
+        /// Host identity of guest operations; Caller requires uniform child owners.
+        owner: MicrovmFsOwner,
+        /// Fixed capacity preset, shared by every child.
+        limits: MicrovmFsLimits,
     },
     MicrovmDormant {
         stable_id: String,

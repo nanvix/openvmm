@@ -1396,6 +1396,17 @@ message VirtioFs {
         // Run each operation as its guest caller's UID and GID, with root
         // squashed to the owner of the export root (Linux only).
         OWNER_CALLER = 2;
+        // Preserve unsquashed guest creation identity and modes (Linux only).
+        OWNER_PASSTHROUGH = 3;
+    }
+
+    // Fixed capacity preset of a microVM attachment.
+    enum Limits {
+        // The command line's default, LIMITS_DEFAULT.
+        LIMITS_UNSPECIFIED = 0;
+        LIMITS_DEFAULT = 1;
+        // Provisional larger bounds, pending workload measurements.
+        LIMITS_WORKLOAD = 2;
     }
 
     // One host directory or regular file of an aggregate microVM share, as
@@ -1440,6 +1451,8 @@ message VirtioFs {
     // entry). An aggregate leaves `root_path` empty and `read_write` false,
     // since its root is read-only.
     repeated AggregateChild aggregate_children = 11;
+    // microVM only: fixed capacity preset (--mount-limits).
+    Limits limits = 12;
 
     message WindowsOptions {
         // Name of an access token registered with the resource-passing

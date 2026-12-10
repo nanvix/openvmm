@@ -338,6 +338,43 @@ identity.
 `SectionFs`, alternate tags, PCI transport, DAX, and extra queues are not part
 of the microVM profile.
 
+`--mount-owner passthrough` is a separate, opt-in Linux mode. Non-creation
+operations run as OpenVMM; creation uses the guest caller's numeric UID and
+GID without root squashing. Guest access checks rely on virtio-fs
+`default_permissions`, zero entry and attribute timeouts, and direct I/O.
+Startup refuses this mode unless the permitted capability set contains
+`CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_FSETID`, `CAP_SETGID`,
+and `CAP_SETUID`. The check grants no capabilities; `CAP_SETFCAP` is not
+required.
+
+Creation retains only previously effective `CAP_DAC_OVERRIDE` and
+`CAP_FSETID`, not `CAP_FOWNER`. Host `CREATE` is exclusive, so an existing
+file fails with `EEXIST` without being opened or changed. After an exclusive
+creation, HostFs restores the requested mode against the same object to
+counter the host umask, except under a parent with a default ACL. If mode
+restoration is denied, it logs the failure and reports the actual attributes.
+The guest must negotiate `FUSE_HANDLE_KILLPRIV_V2`; writes and truncation
+honor its set-ID/capability stripping contract. File capabilities are not
+kept across content changes (`keep_setfcap` is disabled). Extended attributes
+are exposed except `trusted.*`, which is denied and omitted from listings.
+
+### Capacity preset
+
+`--mount-limits <default|workload>` requires `--mount` or
+`--mount-aggregate` and applies to the whole attachment. Omission and
+`default` preserve the existing small bounds. `workload` selects fixed,
+larger bounded tables: 262,144 inodes, 65,536 handles, and 524,288 aliases
+within 64 MiB of alias-path payload. Directory snapshots allow 131,072
+entries and 8 MiB per handle, with 262,144 entries and 32 MiB in aggregate.
+Admission still fails when a selected bound is exhausted.
+
+Workload values are provisional pending Linux x86-64 KVM workload
+measurements, not measured RSS or sizing guarantees. The shared 256 MiB VM
+snapshot cap is unchanged and remains fail-closed; the preset does not
+guarantee that every table can be saturated simultaneously and saved.
+An active same-path restore must select the captured owner and capacity
+preset. Neither option makes host contents portable or rolls them back.
+
 ## Inode numbers
 
 The guest sees a share, or an aggregate, as one filesystem with one device
@@ -388,9 +425,9 @@ root identity, access mode, and denied, allowed, and writable paths, and the
 attachment's identity is the SHA-256 of the children's names and root
 identities. Restoring it requires `--mount-aggregate` with the same guest
 target and the same `--mount-child` options in the same order: the same names,
-canonical host paths, and modes, with the same policy paths and
-`--mount-owner` mode. OpenVMM revalidates each child's root and saved objects
-as it does a single directory's. The aggregate's root lists the children in
+canonical host paths, and modes, with the same policy paths,
+`--mount-owner` mode, and `--mount-limits` preset. OpenVMM revalidates each
+child's root and saved objects as it does a single directory's. The aggregate's root lists the children in
 the same order, so its directory handles and cookies stay valid.
 
 The device state of an attachment records its complete access policy, and a
@@ -403,8 +440,8 @@ Unless OpenVMM may bypass file permissions, as root may, capture therefore
 fails while the guest holds a name inside a directory that OpenVMM cannot
 search. Restore fails when OpenVMM cannot reopen a saved handle with its saved
 access, such as a handle open for writing on a file that a guest caller owns.
-The device state records the `--mount-owner` mode, and a restore must supply
-the same one.
+The device state records the `--mount-owner` mode and `--mount-limits`
+preset, and a restore must supply the same ones.
 
 A snapshot captured without `--mount` or `--mount-aggregate` records the slot
 as dormant. It may restore without an attachment, or bind one new `--mount`
