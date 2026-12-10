@@ -66,9 +66,9 @@ pub(crate) struct SavedState {
     pub maximum_request_size: u32,
     #[mesh(17)]
     pub dormant: bool,
-    /// Whether requests run as their guest callers rather than as the VMM.
+    /// Host ownership mode: 0 = VMM, 1 = Caller, 2 = Passthrough.
     #[mesh(18)]
-    pub caller_identity: bool,
+    pub owner_mode: u32,
     /// The canonical share-relative paths that a single-directory attachment
     /// hides. An aggregate's children record their own.
     #[mesh(19)]

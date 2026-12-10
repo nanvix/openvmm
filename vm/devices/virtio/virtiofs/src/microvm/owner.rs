@@ -11,12 +11,20 @@
 //! `EPERM`; it never falls back to the VMM's own identity.
 
 use fuse::protocol::FUSE_BATCH_FORGET;
+#[cfg(target_os = "linux")]
+use fuse::protocol::FUSE_CREATE;
 use fuse::protocol::FUSE_DESTROY;
 use fuse::protocol::FUSE_FORGET;
 use fuse::protocol::FUSE_INIT;
 use fuse::protocol::FUSE_INTERRUPT;
+#[cfg(target_os = "linux")]
+use fuse::protocol::FUSE_MKDIR;
+#[cfg(target_os = "linux")]
+use fuse::protocol::FUSE_MKNOD;
 use fuse::protocol::FUSE_RELEASE;
 use fuse::protocol::FUSE_RELEASEDIR;
+#[cfg(target_os = "linux")]
+use fuse::protocol::FUSE_SYMLINK;
 
 /// Maps guest callers to the host identities that perform their requests.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,6 +58,19 @@ impl CallerIdentity {
     }
 }
 
+/// Selects per-request filesystem credentials for a fixed microVM profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OwnerDispatch {
+    Caller(CallerIdentity),
+    #[cfg(target_os = "linux")]
+    Passthrough,
+}
+
+#[cfg(target_os = "linux")]
+fn is_creation_opcode(opcode: u32) -> bool {
+    matches!(opcode, FUSE_CREATE | FUSE_MKDIR | FUSE_MKNOD | FUSE_SYMLINK)
+}
+
 /// Returns whether handling a request with `opcode` may access the host
 /// filesystem.
 ///
@@ -71,32 +92,55 @@ fn accesses_host_files(opcode: u32) -> bool {
 }
 
 /// Dispatches `request` to `session`, performing it as the host identity of
-/// its caller when `caller_identity` is set.
+/// its caller when the selected ownership mode requires it.
 pub(crate) fn dispatch(
-    caller_identity: Option<&CallerIdentity>,
+    owner_dispatch: Option<&OwnerDispatch>,
     session: &fuse::Session,
     request: fuse::Request,
     sender: &mut impl fuse::ReplySender,
     mapper: Option<&dyn fuse::Mapper>,
 ) {
-    dispatch_with(caller_identity, session, request, sender, mapper, run_as);
+    let run_as_request = |uid, gid, operation: &mut dyn FnMut()| {
+        #[cfg(target_os = "linux")]
+        if matches!(owner_dispatch, Some(OwnerDispatch::Passthrough)) {
+            return lxutil::with_creation_identity(lxutil::FsIdentity { uid, gid }, operation);
+        }
+        run_as(uid, gid, operation)
+    };
+    dispatch_with(
+        owner_dispatch,
+        session,
+        request,
+        sender,
+        mapper,
+        run_as_request,
+    );
 }
 
 /// Dispatches `request` like [`dispatch`], but performs a request that runs
 /// as its caller through `run_as`, which receives the caller's host UID and
 /// GID and either performs the operation as that identity or fails.
 pub(crate) fn dispatch_with(
-    caller_identity: Option<&CallerIdentity>,
+    owner_dispatch: Option<&OwnerDispatch>,
     session: &fuse::Session,
     request: fuse::Request,
     sender: &mut impl fuse::ReplySender,
     mapper: Option<&dyn fuse::Mapper>,
     run_as: impl FnOnce(lx::uid_t, lx::gid_t, &mut dyn FnMut()) -> lx::Result<()>,
 ) {
-    match caller_identity {
-        Some(caller_identity) if accesses_host_files(request.opcode()) => {
+    let identity = match owner_dispatch {
+        Some(OwnerDispatch::Caller(caller)) if accesses_host_files(request.opcode()) => {
+            Some(caller.host_identity(request.uid(), request.gid()))
+        }
+        #[cfg(target_os = "linux")]
+        Some(OwnerDispatch::Passthrough) if is_creation_opcode(request.opcode()) => {
+            Some((request.uid(), request.gid()))
+        }
+        _ => None,
+    };
+    match identity {
+        Some((uid, gid)) => {
             let unique = request.unique();
-            let (uid, gid) = caller_identity.host_identity(request.uid(), request.gid());
             let mut request = Some(request);
             let result = run_as(uid, gid, &mut || {
                 if let Some(request) = request.take() {

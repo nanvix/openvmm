@@ -77,6 +77,54 @@ fn profile(root_path: &Path) -> MicroVmVirtioFsProfile {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn passthrough_restore_binds_owner_mode_and_reproducible_killpriv_v2() {
+    use super::owner_tests::linux::initialized_session;
+    use super::profile::MicroVmOwnerMode;
+    use fuse::protocol::FUSE_HANDLE_KILLPRIV;
+    use fuse::protocol::FUSE_HANDLE_KILLPRIV_V2;
+    let directory = tempdir().unwrap();
+    let p = profile(directory.path())
+        .with_owner_mode(MicroVmOwnerMode::Passthrough)
+        .unwrap();
+    let source = VirtioFs::new_microvm(directory.path(), p.clone()).unwrap();
+    let (session, error) =
+        initialized_session(&source, FUSE_HANDLE_KILLPRIV | FUSE_HANDLE_KILLPRIV_V2);
+    assert_eq!(error, 0);
+    let negotiated = session.save_state();
+    assert_eq!(negotiated.info.want & FUSE_HANDLE_KILLPRIV, 0);
+    assert_ne!(negotiated.info.want & FUSE_HANDLE_KILLPRIV_V2, 0);
+    for mode in [0, 1, 3, u32::MAX] {
+        let mut state = source.save_microvm_state(&p, negotiated).unwrap();
+        state.owner_mode = mode;
+        assert!(validate_microvm_state(&state, &p).is_err());
+    }
+    let mut legacy = source.save_microvm_state(&p, negotiated).unwrap();
+    legacy.negotiation.want |= FUSE_HANDLE_KILLPRIV;
+    assert!(validate_microvm_state(&legacy, &p).is_err());
+    let mut unoffered = source.save_microvm_state(&p, negotiated).unwrap();
+    unoffered.negotiation.capable &= !FUSE_HANDLE_KILLPRIV_V2;
+    unoffered.negotiation.want &= !FUSE_HANDLE_KILLPRIV_V2;
+    assert!(validate_microvm_state(&unoffered, &p).is_err());
+    let state = source.save_microvm_state(&p, negotiated).unwrap();
+    let destination = VirtioFs::new_microvm(directory.path(), p.clone()).unwrap();
+    let restored = Session::new(destination.clone());
+    destination
+        .restore_microvm_state(&p, state, &restored)
+        .unwrap();
+    assert_eq!(restored.save_state(), negotiated);
+    assert_eq!(
+        destination.microvm_profile().unwrap().owner_mode(),
+        MicroVmOwnerMode::Passthrough
+    );
+    drop(restored);
+    drop(destination);
+    drop(session);
+    drop(source);
+    directory.close().unwrap();
+}
+
+#[test]
 fn microvm_state_restores_against_the_same_attachment() {
     let temporary_directory = tempdir().unwrap();
     let profile = profile(temporary_directory.path());

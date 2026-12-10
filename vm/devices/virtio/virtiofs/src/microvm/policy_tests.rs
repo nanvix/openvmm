@@ -85,6 +85,87 @@ pub(super) fn lookup(fs: &VirtioFs, path: &str) -> lx::Result<u64> {
     Ok(node_id)
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn passthrough_existing_create_precedes_allocation_and_never_mutates() {
+    use super::profile::MicroVmOwnerMode;
+    for mode in [
+        MicroVmOwnerMode::Vmm,
+        MicroVmOwnerMode::Caller,
+        MicroVmOwnerMode::Passthrough,
+    ] {
+        let directory = tempdir().unwrap();
+        std::fs::write(directory.path().join("file"), b"unchanged").unwrap();
+        let p = MicroVmVirtioFsProfile::from_attachment(
+            MICROVM_ATTACHMENT_ID.to_owned(),
+            microvm_root_identity(directory.path()).unwrap(),
+            false,
+            Vec::new(),
+        )
+        .unwrap()
+        .with_owner_mode(mode)
+        .unwrap();
+        let source = VirtioFs::new_microvm(directory.path(), p.clone()).unwrap();
+        if mode != MicroVmOwnerMode::Passthrough {
+            let (node, handle) =
+                lxutil::with_creation_identity(lxutil::FsIdentity::current(), || {
+                    create_with_flags(&source, FUSE_ROOT_ID, "file", lx::O_RDWR | lx::O_TRUNC)
+                })
+                .unwrap()
+                .unwrap();
+            release(&source, node, handle);
+            assert!(
+                std::fs::read(directory.path().join("file"))
+                    .unwrap()
+                    .is_empty()
+            );
+            std::fs::write(directory.path().join("file"), b"unchanged").unwrap();
+        }
+        let mut state = source
+            .save_microvm_state(&p, SessionState::default())
+            .unwrap();
+        state.next_node_id = u64::MAX;
+        state.next_handle_id = u64::MAX;
+        let fs = VirtioFs::new_microvm(directory.path(), p.clone()).unwrap();
+        let session = Session::new(fs.clone());
+        fs.restore_microvm_state(&p, state, &session).unwrap();
+        let before = fs.save_microvm_state(&p, session.save_state()).unwrap();
+        let result = lxutil::with_creation_identity(lxutil::FsIdentity::current(), || {
+            create_with_flags(&fs, FUSE_ROOT_ID, "file", lx::O_RDWR | lx::O_TRUNC)
+        })
+        .unwrap();
+        let expected = if mode == MicroVmOwnerMode::Passthrough {
+            lx::Error::EEXIST
+        } else {
+            lx::Error::ENOSPC
+        };
+        assert_eq!(error(result), expected);
+        let after = fs.save_microvm_state(&p, session.save_state()).unwrap();
+        assert_eq!(
+            (
+                after.next_node_id,
+                after.next_handle_id,
+                after.inodes.len(),
+                after.handles.len()
+            ),
+            (
+                before.next_node_id,
+                before.next_handle_id,
+                before.inodes.len(),
+                before.handles.len()
+            )
+        );
+        assert_eq!(
+            std::fs::read(directory.path().join("file")).unwrap(),
+            b"unchanged"
+        );
+        drop(session);
+        drop(fs);
+        drop(source);
+        directory.close().unwrap();
+    }
+}
+
 pub(super) fn open(fs: &VirtioFs, node_id: u64, flags: i32) -> lx::Result<u64> {
     Ok(fs.open(&request(node_id), flags as u32)?.fh)
 }

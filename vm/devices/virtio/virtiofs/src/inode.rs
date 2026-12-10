@@ -464,9 +464,7 @@ impl VirtioFsInode {
         &self,
         name: &LxStr,
         open_options: i32,
-        mode: u32,
-        uid: u32,
-        gid: u32,
+        options: LxCreateOptions,
     ) -> lx::Result<(VirtioFsInode, fuse_attr, lxutil::LxFile)> {
         self.validate_confined()?;
         let path = self.child_path(name)?;
@@ -474,7 +472,6 @@ impl VirtioFsInode {
         if open_options & lx::O_EXCL == 0 {
             crate::microvm::inode::ensure_stored_names(&self.volume, &path, lx::Error::EACCES)?;
         }
-        let options = LxCreateOptions::new(mode, uid, gid);
         let open_options = open_options | lx::O_CREAT;
         let file = self.volume.open(&path, open_options, Some(options))?;
         let stat = file.fstat()?.into();
@@ -488,15 +485,11 @@ impl VirtioFsInode {
     pub fn mkdir(
         &self,
         name: &LxStr,
-        mode: u32,
-        uid: u32,
-        gid: u32,
+        options: LxCreateOptions,
     ) -> lx::Result<(VirtioFsInode, fuse_attr)> {
         self.validate_confined()?;
         let path = self.child_path(name)?;
-        let stat = self
-            .volume
-            .mkdir_stat(&path, LxCreateOptions::new(mode, uid, gid))?;
+        let stat = self.volume.mkdir_stat(&path, options)?;
 
         let inode = Self::with_attr(Arc::clone(&self.volume), path, &stat);
         let attr = inode.attr_from_stat(&stat);
@@ -507,18 +500,12 @@ impl VirtioFsInode {
     pub fn mknod(
         &self,
         name: &LxStr,
-        mode: u32,
-        uid: u32,
-        gid: u32,
+        options: LxCreateOptions,
         device_id: u32,
     ) -> lx::Result<(VirtioFsInode, fuse_attr)> {
         self.validate_confined()?;
         let path = self.child_path(name)?;
-        let stat = self.volume.mknod_stat(
-            &path,
-            LxCreateOptions::new(mode, uid, gid),
-            device_id as usize,
-        )?;
+        let stat = self.volume.mknod_stat(&path, options, device_id as usize)?;
 
         let inode = Self::with_attr(Arc::clone(&self.volume), path, &stat);
         let attr = inode.attr_from_stat(&stat);
@@ -1189,7 +1176,9 @@ mod tests {
             // guest then creates a directory at the same path.
             std::fs::remove_file(tmp.path().join("entry")).unwrap();
             let reservation = inodes.reserve().unwrap();
-            let (directory, attr) = root.mkdir("entry".as_ref(), 0o755, 0, 0).unwrap();
+            let (directory, attr) = root
+                .mkdir("entry".as_ref(), LxCreateOptions::new(0o755, 0, 0))
+                .unwrap();
             assert!(lx::s_isdir(attr.mode));
             let (current, current_id) = inodes.insert_reserved(&reservation, directory).unwrap();
             assert_eq!(current_id, reservation.handle);

@@ -6,6 +6,7 @@
 use super::MAX_FUSE_REQUEST_BYTES;
 use super::file::DirectorySnapshotBudget;
 use super::owner::CallerIdentity;
+use super::owner::OwnerDispatch;
 use super::policy::SubtreePolicy;
 use super::profile::MicroVmOwnerMode;
 use super::profile::MicroVmVirtioFsProfile;
@@ -26,6 +27,7 @@ use super::state::reopen_flags;
 use super::state::saved_aggregate_children;
 use super::state::saved_identity;
 use super::state::saved_negotiation;
+use super::state::saved_owner_mode;
 use super::state::saved_policy_paths;
 use super::state::session_state_from_saved;
 use super::state::validate_identity;
@@ -330,12 +332,13 @@ impl VirtioFs {
             false,
         )?;
         profile.validate_opened_root(root_path, &root_stat)?;
-        let caller_identity = match profile.owner_mode() {
+        let owner_dispatch = match profile.owner_mode() {
             MicroVmOwnerMode::Vmm => None,
-            MicroVmOwnerMode::Caller => Some(CallerIdentity::for_export_root_owner(
-                root_stat.uid,
-                root_stat.gid,
-            )?),
+            MicroVmOwnerMode::Caller => Some(OwnerDispatch::Caller(
+                CallerIdentity::for_export_root_owner(root_stat.uid, root_stat.gid)?,
+            )),
+            #[cfg(target_os = "linux")]
+            MicroVmOwnerMode::Passthrough => Some(OwnerDispatch::Passthrough),
         };
         let mut inodes = InodeMap::new(false);
         if inodes.insert(root_inode)?.1 != FUSE_ROOT_ID {
@@ -348,7 +351,7 @@ impl VirtioFs {
                 directory_snapshot_budget: Default::default(),
                 mode: VirtioFsMode::Direct,
                 microvm_profile: Some(profile),
-                caller_identity,
+                owner_dispatch,
                 negotiation: RwLock::new(FuseNegotiation::default()),
             }),
         })
@@ -400,17 +403,19 @@ impl VirtioFs {
             // every child root must have the same owner.
             let owner = (root_stat.uid, root_stat.gid);
             anyhow::ensure!(
-                profile.owner_mode() == MicroVmOwnerMode::Vmm
+                profile.owner_mode() != MicroVmOwnerMode::Caller
                     || root_owner.is_none_or(|root_owner| root_owner == owner),
                 "microVM aggregate caller ownership requires every child root to have the same owner"
             );
             root_owner = Some(owner);
             children.push((child.name().to_owned(), volume));
         }
-        let caller_identity = match (profile.owner_mode(), root_owner) {
-            (MicroVmOwnerMode::Caller, Some((uid, gid))) => {
-                Some(CallerIdentity::for_export_root_owner(uid, gid)?)
-            }
+        let owner_dispatch = match (profile.owner_mode(), root_owner) {
+            (MicroVmOwnerMode::Caller, Some((uid, gid))) => Some(OwnerDispatch::Caller(
+                CallerIdentity::for_export_root_owner(uid, gid)?,
+            )),
+            #[cfg(target_os = "linux")]
+            (MicroVmOwnerMode::Passthrough, _) => Some(OwnerDispatch::Passthrough),
             _ => None,
         };
         Ok(Self {
@@ -420,7 +425,7 @@ impl VirtioFs {
                 directory_snapshot_budget: Default::default(),
                 mode: VirtioFsMode::Aggregate(AggregateState::with_children(children)),
                 microvm_profile: Some(profile),
-                caller_identity,
+                owner_dispatch,
                 negotiation: RwLock::new(FuseNegotiation::default()),
             }),
         })
@@ -430,10 +435,9 @@ impl VirtioFs {
         self.inner.microvm_profile.as_ref()
     }
 
-    /// Returns the mapping of guest callers to host identities, if requests
-    /// run as their callers.
-    pub(crate) fn caller_identity(&self) -> Option<CallerIdentity> {
-        self.inner.caller_identity
+    /// Returns the fixed profile's per-request credential dispatch.
+    pub(crate) fn owner_dispatch(&self) -> Option<OwnerDispatch> {
+        self.inner.owner_dispatch
     }
 
     pub(crate) fn is_microvm(&self) -> bool {
@@ -473,6 +477,9 @@ impl VirtioFs {
         }
         match parent.lookup_child(name) {
             Ok((inode, _)) => {
+                if self.is_passthrough() {
+                    return Err(lx::Error::EEXIST);
+                }
                 self.check_create_existing(&inode, options)?;
                 self.preflight_inode_insert(&inode)
             }
@@ -704,7 +711,7 @@ impl VirtioFs {
             attachment_root_identity: profile.root_identity().to_vec(),
             maximum_request_size: MAX_FUSE_REQUEST_BYTES as u32,
             dormant: false,
-            caller_identity: profile.owner_mode() == MicroVmOwnerMode::Caller,
+            owner_mode: saved_owner_mode(profile.owner_mode()),
             denied_paths,
             allowed_paths,
             writable_paths,

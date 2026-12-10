@@ -66,7 +66,7 @@ impl VirtioFsDevice {
         );
         device.microvm_attachment_id = Some(attachment_id);
         device.microvm_profile = Some(profile);
-        device.caller_identity = fs.caller_identity();
+        device.owner_dispatch = fs.owner_dispatch();
         device.stateful_fs = Some(fs);
         Ok(device)
     }

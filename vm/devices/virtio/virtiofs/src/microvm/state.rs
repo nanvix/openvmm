@@ -59,6 +59,15 @@ fn saved_access_mode(access_mode: MicroVmAccessMode) -> u32 {
     }
 }
 
+pub(crate) fn saved_owner_mode(mode: MicroVmOwnerMode) -> u32 {
+    match mode {
+        MicroVmOwnerMode::Vmm => 0,
+        MicroVmOwnerMode::Caller => 1,
+        #[cfg(target_os = "linux")]
+        MicroVmOwnerMode::Passthrough => 2,
+    }
+}
+
 pub(crate) fn fuse_negotiation_from_session(state: SessionState) -> FuseNegotiation {
     FuseNegotiation {
         initialized: state.initialized,
@@ -222,7 +231,7 @@ pub(crate) fn save_dormant_microvm_state(
         attachment_root_identity: Vec::new(),
         maximum_request_size: MAX_FUSE_REQUEST_BYTES as u32,
         dormant: true,
-        caller_identity: false,
+        owner_mode: 0,
         denied_paths: Vec::new(),
         allowed_paths: Vec::new(),
         writable_paths: Vec::new(),
@@ -256,7 +265,7 @@ pub(crate) fn validate_dormant_microvm_state(
             && state.inodes.is_empty()
             && state.handles.is_empty()
             && state.attachment_root_identity.is_empty()
-            && !state.caller_identity
+            && state.owner_mode == 0
             && state.denied_paths.is_empty()
             && state.allowed_paths.is_empty()
             && state.writable_paths.is_empty()
@@ -342,7 +351,7 @@ pub(crate) fn validate_microvm_state(
         "saved access mode does not match the restore profile"
     );
     anyhow::ensure!(
-        state.caller_identity == (profile.owner_mode() == MicroVmOwnerMode::Caller),
+        state.owner_mode == saved_owner_mode(profile.owner_mode()),
         "saved ownership mode does not match the restore profile"
     );
     let saved_policy = (
@@ -398,6 +407,16 @@ pub(crate) fn validate_microvm_state(
     if session_state.initialized {
         let expected_want = (MICROVM_SESSION_DEFAULT_WANT & state.negotiation.capable)
             | (state.negotiation.capable & (FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO));
+        #[cfg(target_os = "linux")]
+        let expected_want = if profile.owner_mode() == MicroVmOwnerMode::Passthrough {
+            anyhow::ensure!(
+                state.negotiation.capable & FUSE_HANDLE_KILLPRIV_V2 != 0,
+                "saved Passthrough session did not offer KILLPRIV_V2"
+            );
+            (expected_want & !FUSE_HANDLE_KILLPRIV) | FUSE_HANDLE_KILLPRIV_V2
+        } else {
+            expected_want
+        };
         let expected_want2 = if expected_want & FUSE_INIT_EXT != 0 {
             state.negotiation.capable2 & FUSE_DIRECT_IO_ALLOW_MMAP_FLAG2
         } else {

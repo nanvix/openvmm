@@ -99,6 +99,13 @@ pub enum MicroVmOwnerMode {
     /// by the owner of the export root, which therefore must not be UID 0 or
     /// GID 0. Requires a Linux host.
     Caller,
+    /// Run non-creation operations as the VMM and creations as their unsquashed
+    /// guest caller, retaining only creation-specific capabilities.
+    ///
+    /// Guest access checks rely on default permissions and the profile's zero
+    /// cache timeouts and direct I/O.
+    #[cfg(target_os = "linux")]
+    Passthrough,
 }
 
 /// Errors in the fixed microVM virtio-fs attachment contract.
