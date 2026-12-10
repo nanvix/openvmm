@@ -10,16 +10,9 @@ use super::profile::MICROVM_FUSE_MAX_WRITE;
 use super::profile::MICROVM_FUSE_MIN_MINOR;
 use super::profile::MICROVM_REQUEST_QUEUES;
 use super::profile::MicroVmAccessMode;
+use super::profile::MicroVmFsLimits;
 use super::profile::MicroVmOwnerMode;
 use super::profile::MicroVmVirtioFsProfile;
-use super::saved_state::MAX_ALIAS_BYTES;
-use super::saved_state::MAX_ALIASES;
-use super::saved_state::MAX_ALIASES_PER_INODE;
-use super::saved_state::MAX_DIRECTORY_BYTES;
-use super::saved_state::MAX_DIRECTORY_ENTRIES;
-use super::saved_state::MAX_DIRECTORY_ENTRIES_PER_HANDLE;
-use super::saved_state::MAX_HANDLES;
-use super::saved_state::MAX_INODES;
 use super::saved_state::MAX_PATH_BYTES;
 use super::saved_state::SAVED_DIRECTORY_CHILD;
 use super::saved_state::SAVED_FILE_CHILD;
@@ -56,6 +49,13 @@ fn saved_access_mode(access_mode: MicroVmAccessMode) -> u32 {
     match access_mode {
         MicroVmAccessMode::ReadOnly => 1,
         MicroVmAccessMode::ReadWrite => 2,
+    }
+}
+
+pub(crate) fn saved_limits_mode(mode: MicroVmFsLimits) -> u32 {
+    match mode {
+        MicroVmFsLimits::Default => 0,
+        MicroVmFsLimits::Workload => 1,
     }
 }
 
@@ -232,6 +232,7 @@ pub(crate) fn save_dormant_microvm_state(
         maximum_request_size: MAX_FUSE_REQUEST_BYTES as u32,
         dormant: true,
         owner_mode: 0,
+        limits_mode: 0,
         denied_paths: Vec::new(),
         allowed_paths: Vec::new(),
         writable_paths: Vec::new(),
@@ -266,6 +267,7 @@ pub(crate) fn validate_dormant_microvm_state(
             && state.handles.is_empty()
             && state.attachment_root_identity.is_empty()
             && state.owner_mode == 0
+            && state.limits_mode == 0
             && state.denied_paths.is_empty()
             && state.allowed_paths.is_empty()
             && state.writable_paths.is_empty()
@@ -328,6 +330,11 @@ pub(crate) fn validate_microvm_state(
     state: &SavedState,
     profile: &MicroVmVirtioFsProfile,
 ) -> anyhow::Result<()> {
+    let bounds = profile.limits().bounds();
+    anyhow::ensure!(
+        state.limits_mode == saved_limits_mode(profile.limits()),
+        "saved filesystem limits mode does not match the restore profile"
+    );
     anyhow::ensure!(
         state.schema_version == SCHEMA_VERSION && !state.dormant,
         "unsupported virtio-fs state schema version {}",
@@ -391,11 +398,11 @@ pub(crate) fn validate_microvm_state(
         "saved device policy does not match the fixed microVM ABI"
     );
     anyhow::ensure!(
-        state.inodes.len() <= MAX_INODES,
+        state.inodes.len() <= bounds.max_inodes,
         "saved inode table is too large"
     );
     anyhow::ensure!(
-        state.handles.len() <= MAX_HANDLES,
+        state.handles.len() <= bounds.max_handles,
         "saved handle table is too large"
     );
     anyhow::ensure!(
@@ -463,13 +470,16 @@ pub(crate) fn validate_microvm_state(
         );
         anyhow::ensure!(
             !inode.relative_aliases.is_empty()
-                && inode.relative_aliases.len() <= MAX_ALIASES_PER_INODE,
+                && inode.relative_aliases.len() <= bounds.max_aliases_per_inode,
             "saved inode has no bounded aliases"
         );
         alias_count = alias_count
             .checked_add(inode.relative_aliases.len())
             .context("saved alias count overflow")?;
-        anyhow::ensure!(alias_count <= MAX_ALIASES, "saved alias table is too large");
+        anyhow::ensure!(
+            alias_count <= bounds.max_aliases,
+            "saved alias table is too large"
+        );
         // The root of a single share is node 1, but node 1 of an aggregate is
         // its synthetic root, which has no saved inode, and each child's root
         // is the inode with the empty alias in its volume.
@@ -488,7 +498,7 @@ pub(crate) fn validate_microvm_state(
                 .checked_add(alias.len())
                 .context("saved alias bytes overflow")?;
             anyhow::ensure!(
-                alias_bytes <= MAX_ALIAS_BYTES,
+                alias_bytes <= bounds.max_alias_bytes,
                 "saved aliases exceed the aggregate byte bound"
             );
             let path = decode_relative_path(alias)?;
@@ -564,7 +574,7 @@ pub(crate) fn validate_microvm_state(
             );
         }
         anyhow::ensure!(
-            handle.directory_entries.len() <= MAX_DIRECTORY_ENTRIES_PER_HANDLE,
+            handle.directory_entries.len() <= bounds.max_directory_entries_per_handle,
             "saved directory enumeration is too large"
         );
         anyhow::ensure!(
@@ -575,13 +585,13 @@ pub(crate) fn validate_microvm_state(
             !handle.directory_snapshot_built || handle.kind == lx::S_IFDIR,
             "saved directory snapshot belongs to a non-directory handle"
         );
-        VirtioFsFile::validate_directory_entries(&handle.directory_entries)
+        VirtioFsFile::validate_directory_entries(&handle.directory_entries, &bounds)
             .map_err(anyhow::Error::from)?;
         directory_entry_count = directory_entry_count
             .checked_add(handle.directory_entries.len())
             .context("saved directory entry count overflow")?;
         anyhow::ensure!(
-            directory_entry_count <= MAX_DIRECTORY_ENTRIES,
+            directory_entry_count <= bounds.max_directory_entries,
             "saved directory entries exceed the aggregate bound"
         );
         for entry in &handle.directory_entries {
@@ -590,7 +600,7 @@ pub(crate) fn validate_microvm_state(
                 .context("saved directory bytes overflow")?;
         }
         anyhow::ensure!(
-            directory_bytes <= MAX_DIRECTORY_BYTES,
+            directory_bytes <= bounds.max_directory_bytes,
             "saved directory entries exceed the aggregate byte bound"
         );
     }

@@ -29,6 +29,18 @@ pub(crate) const MAX_DIRECTORY_SNAPSHOT_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_DIRECTORY_ENTRIES: usize = 16 * 1024;
 pub(crate) const MAX_DIRECTORY_BYTES: usize = 4 * 1024 * 1024;
 
+/// Provisional Workload ceilings pending Q9 Phase A high-water, RSS and
+/// save/restore measurements; these are not a measured workload envelope.
+pub(crate) const WORKLOAD_MAX_INODES: usize = 262144;
+pub(crate) const WORKLOAD_MAX_HANDLES: usize = 65536;
+pub(crate) const WORKLOAD_MAX_ALIASES_PER_INODE: usize = 1024;
+pub(crate) const WORKLOAD_MAX_ALIASES: usize = 524288;
+pub(crate) const WORKLOAD_MAX_ALIAS_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const WORKLOAD_MAX_DIRECTORY_ENTRIES_PER_HANDLE: usize = 131072;
+pub(crate) const WORKLOAD_MAX_DIRECTORY_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const WORKLOAD_MAX_DIRECTORY_ENTRIES: usize = 262144;
+pub(crate) const WORKLOAD_MAX_DIRECTORY_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Protobuf, SavedStateRoot)]
 #[mesh(package = "virtio.fs")]
 pub(crate) struct SavedState {
@@ -88,6 +100,9 @@ pub(crate) struct SavedState {
     /// restores them.
     #[mesh(22)]
     pub aggregate_children: Vec<SavedAggregateChild>,
+    /// Filesystem capacity preset: 0 = Default, 1 = Workload.
+    #[mesh(23)]
+    pub limits_mode: u32,
 }
 
 /// The identity and access policy of one child of an aggregate attachment.

@@ -3,11 +3,8 @@
 
 //! microVM directory enumeration and persisted directory snapshots.
 
-use super::saved_state::MAX_DIRECTORY_BYTES;
-use super::saved_state::MAX_DIRECTORY_ENTRIES;
-use super::saved_state::MAX_DIRECTORY_ENTRIES_PER_HANDLE;
-use super::saved_state::MAX_DIRECTORY_ENTRY_NAME_BYTES;
-use super::saved_state::MAX_DIRECTORY_SNAPSHOT_BYTES;
+use super::profile::MicroVmFsBounds;
+use super::profile::MicroVmFsLimits;
 use super::saved_state::SavedDirectoryEntry;
 use crate::VirtioFs;
 use crate::file::DirectorySnapshot;
@@ -20,13 +17,25 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The directory snapshots that the handles of a microVM attachment hold, in
-/// total. A saved state holds at most [`MAX_DIRECTORY_ENTRIES`] entries and
-/// [`MAX_DIRECTORY_BYTES`] of names in the snapshots of all its handles, so a
+/// total. The selected preset bounds the entries and names across all
+/// snapshots of its handles, so a
 /// handle takes its snapshot's share of these bounds before it keeps the
 /// snapshot, and a save never finds more.
-#[derive(Default)]
 pub(crate) struct DirectorySnapshotBudget {
     used: Mutex<DirectorySnapshotSize>,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl Default for DirectorySnapshotBudget {
+    fn default() -> Self {
+        Self::new(&MicroVmFsLimits::Default.bounds())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static COOKIE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The entries of directory snapshots, and the bytes of their names.
@@ -45,6 +54,14 @@ pub(crate) struct DirectorySnapshotCharge {
 }
 
 impl DirectorySnapshotBudget {
+    pub(crate) fn new(bounds: &MicroVmFsBounds) -> Self {
+        Self {
+            used: Mutex::default(),
+            max_entries: bounds.max_directory_entries,
+            max_bytes: bounds.max_directory_bytes,
+        }
+    }
+
     /// Charges a snapshot of `entries` to the budget, or fails with `ENOSPC`
     /// when the snapshots would then exceed either bound.
     pub(crate) fn charge(
@@ -62,12 +79,12 @@ impl DirectorySnapshotBudget {
         let entries = used
             .entries
             .checked_add(size.entries)
-            .filter(|&entries| entries <= MAX_DIRECTORY_ENTRIES)
+            .filter(|&entries| entries <= self.max_entries)
             .ok_or(lx::Error::ENOSPC)?;
         let bytes = used
             .bytes
             .checked_add(size.bytes)
-            .filter(|&bytes| bytes <= MAX_DIRECTORY_BYTES)
+            .filter(|&bytes| bytes <= self.max_bytes)
             .ok_or(lx::Error::ENOSPC)?;
         *used = DirectorySnapshotSize { entries, bytes };
         Ok(DirectorySnapshotCharge {
@@ -96,6 +113,7 @@ impl VirtioFsFile {
         offset: u64,
         size: u32,
         plus: bool,
+        bounds: &MicroVmFsBounds,
     ) -> lx::Result<Vec<u8>> {
         if size as usize > crate::MAX_GUEST_BUFFER_SIZE {
             return Err(lx::Error::E2BIG);
@@ -107,25 +125,28 @@ impl VirtioFsFile {
                 if offset != 0 {
                     return Err(lx::Error::EINVAL);
                 }
-                let entries = self.build_microvm_directory_snapshot()?;
+                let entries = self.build_microvm_directory_snapshot(bounds)?;
                 let charge = fs.inner.directory_snapshot_budget.read().charge(&entries)?;
                 *snapshot = DirectorySnapshot {
                     built: true,
-                    entries,
+                    entries: entries.into(),
                     _charge: Some(charge),
                 };
             }
-            snapshot.entries.clone()
+            Arc::clone(&snapshot.entries)
         };
 
         let start = if offset == 0 {
             0
         } else {
             entries
-                .iter()
-                .position(|entry| entry.next_cookie == offset)
+                .binary_search_by_key(&offset, |entry| {
+                    #[cfg(test)]
+                    COOKIE_VISITS.with(|visits| visits.set(visits.get() + 1));
+                    entry.next_cookie
+                })
                 .map(|index| index + 1)
-                .ok_or(lx::Error::EINVAL)?
+                .map_err(|_| lx::Error::EINVAL)?
         };
         let mut buffer = Vec::new();
         buffer
@@ -148,7 +169,13 @@ impl VirtioFsFile {
                         break;
                     }
                 } else {
-                    match self.write_microvm_entry_plus(fs, &mut buffer, entry, &mut host_listing) {
+                    match self.write_microvm_entry_plus(
+                        fs,
+                        &mut buffer,
+                        entry,
+                        &mut host_listing,
+                        bounds,
+                    ) {
                         Ok(true) => {}
                         Ok(false) => break,
                         // As in `read_dir_with`, skip an entry whose name is
@@ -207,6 +234,7 @@ impl VirtioFsFile {
         buffer: &mut Vec<u8>,
         entry: &SavedDirectoryEntry,
         host_listing: &mut Option<HostListing>,
+        bounds: &MicroVmFsBounds,
     ) -> lx::Result<bool> {
         let name = lx::LxStr::from_bytes(&entry.name);
         // This check must happen before insert_lookup, because a
@@ -228,7 +256,7 @@ impl VirtioFsFile {
         // object, so only an entry on this directory's device shows whether
         // the name still reaches the listed object.
         if child.device_nr() == self.inode.device_nr() && attr.ino != entry.guest_inode_id {
-            self.check_still_listed(entry, host_listing)?;
+            self.check_still_listed(entry, host_listing, bounds)?;
         }
         // A name can reach the object of this handle's own node: a bind mount
         // of the directory on one of its own subdirectories does, and so does
@@ -281,6 +309,7 @@ impl VirtioFsFile {
         &self,
         entry: &SavedDirectoryEntry,
         host_listing: &mut Option<HostListing>,
+        bounds: &MicroVmFsBounds,
     ) -> lx::Result<()> {
         if entry.guest_inode_id == self.inode.guest_ino(0) {
             return Err(lx::Error::EIO);
@@ -297,7 +326,7 @@ impl VirtioFsFile {
         let host_listing = match host_listing {
             Some(host_listing) => host_listing,
             None => host_listing.insert(
-                self.build_microvm_directory_snapshot()?
+                self.build_microvm_directory_snapshot(bounds)?
                     .into_iter()
                     .map(|listed| (listed.name, listed.guest_inode_id))
                     .collect(),
@@ -315,12 +344,17 @@ impl VirtioFsFile {
     /// whose names or paths every lookup refuses: names that no FUSE request
     /// carries or that the share refuses, and paths longer than
     /// [`MAX_PATH_BYTES`](super::saved_state::MAX_PATH_BYTES). It fails with
-    /// `E2BIG` when the entries that it lists exceed a handle's bounds of
-    /// [`MAX_DIRECTORY_ENTRIES_PER_HANDLE`] entries or
-    /// [`MAX_DIRECTORY_SNAPSHOT_BYTES`] of names, toward which the entries
+    /// `E2BIG` when the entries that it lists exceed the selected per-handle
+    /// entry or name-byte bounds, toward which the entries
     /// that it leaves out never count, wherever the host lists them.
-    fn build_microvm_directory_snapshot(&self) -> lx::Result<Vec<SavedDirectoryEntry>> {
-        self.build_microvm_directory_snapshot_within(MAX_DIRECTORY_ENTRIES_PER_HANDLE)
+    fn build_microvm_directory_snapshot(
+        &self,
+        bounds: &MicroVmFsBounds,
+    ) -> lx::Result<Vec<SavedDirectoryEntry>> {
+        self.build_microvm_directory_snapshot_within(
+            bounds.max_directory_entries_per_handle,
+            bounds,
+        )
     }
 
     /// Lists this handle's directory as
@@ -330,6 +364,7 @@ impl VirtioFsFile {
     pub(crate) fn build_microvm_directory_snapshot_within(
         &self,
         max_entries: usize,
+        bounds: &MicroVmFsBounds,
     ) -> lx::Result<Vec<SavedDirectoryEntry>> {
         let stat = self.object_stat()?;
         if stat.mode & lx::S_IFMT != lx::S_IFDIR {
@@ -375,7 +410,7 @@ impl VirtioFsFile {
             total_bytes = total_bytes
                 .checked_add(name.len())
                 .ok_or(lx::Error::E2BIG)?;
-            if total_bytes > MAX_DIRECTORY_SNAPSHOT_BYTES {
+            if total_bytes > bounds.max_directory_snapshot_bytes {
                 return Err(lx::Error::E2BIG);
             }
             let next_cookie = u64::try_from(entries.len())
@@ -411,12 +446,15 @@ impl VirtioFsFile {
                 break;
             }
         }
-        Self::validate_directory_entries(&entries)?;
+        Self::validate_directory_entries(&entries, bounds)?;
         Ok(entries)
     }
 
-    pub(crate) fn validate_directory_entries(entries: &[SavedDirectoryEntry]) -> lx::Result<()> {
-        if entries.len() > MAX_DIRECTORY_ENTRIES_PER_HANDLE {
+    pub(crate) fn validate_directory_entries(
+        entries: &[SavedDirectoryEntry],
+        bounds: &MicroVmFsBounds,
+    ) -> lx::Result<()> {
+        if entries.len() > bounds.max_directory_entries_per_handle {
             return Err(lx::Error::E2BIG);
         }
         let mut total_bytes = 0usize;
@@ -424,7 +462,7 @@ impl VirtioFsFile {
         for (index, entry) in entries.iter().enumerate() {
             let dot_entry = entry.name == b"." || entry.name == b"..";
             if entry.name.is_empty()
-                || entry.name.len() > MAX_DIRECTORY_ENTRY_NAME_BYTES
+                || entry.name.len() > bounds.max_directory_entry_name_bytes
                 || entry.kind > 15
                 || (!dot_entry
                     && (entry.name.contains(&b'/')
@@ -443,7 +481,7 @@ impl VirtioFsFile {
             total_bytes = total_bytes
                 .checked_add(entry.name.len())
                 .ok_or(lx::Error::E2BIG)?;
-            if total_bytes > MAX_DIRECTORY_SNAPSHOT_BYTES {
+            if total_bytes > bounds.max_directory_snapshot_bytes {
                 return Err(lx::Error::E2BIG);
             }
         }

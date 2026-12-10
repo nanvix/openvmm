@@ -19,6 +19,7 @@ use super::profile::MICROVM_ATTACHMENT_ID;
 use super::profile::MICROVM_FUSE_MAJOR;
 use super::profile::MICROVM_FUSE_MAX_WRITE;
 use super::profile::MICROVM_FUSE_MIN_MINOR;
+use super::profile::MicroVmFsLimits;
 use super::profile::MicroVmVirtioFsProfile;
 use super::profile::microvm_root_identity;
 use super::saved_state::MAX_ALIAS_BYTES;
@@ -531,7 +532,7 @@ fn microvm_alias_limit_is_enforced_before_linking() {
     let profile = profile(temporary_directory.path());
     let fs = VirtioFs::new_microvm(temporary_directory.path(), profile).unwrap();
     let root = fs.get_inode(FUSE_ROOT_ID).unwrap();
-    let (inode, _) = fs
+    let (inode, node_id) = fs
         .insert_inode(
             root.lookup_child(lx::LxStr::from_bytes(b"entry"))
                 .unwrap()
@@ -539,7 +540,11 @@ fn microvm_alias_limit_is_enforced_before_linking() {
         )
         .unwrap();
     for index in 1..MAX_ALIASES_PER_INODE {
-        inode.add_alias(PathBuf::from(format!("alias-{index}")));
+        fs.inner
+            .inodes
+            .write()
+            .add_alias(node_id, PathBuf::from(format!("alias-{index}")))
+            .unwrap();
     }
     assert_eq!(
         fs.preflight_alias_add(&inode, Path::new("alias-overflow"))
@@ -663,7 +668,11 @@ fn retyped_object_is_not_bound_by_the_alias_limit_of_the_tracked_inode() {
         let temporary_directory = tempdir().unwrap();
         let (fs, file, node_id) = microvm_with_a_tracked_file(temporary_directory.path());
         for index in 1..MAX_ALIASES_PER_INODE {
-            file.add_alias(PathBuf::from(format!("alias-{index}")));
+            fs.inner
+                .inodes
+                .write()
+                .add_alias(node_id, PathBuf::from(format!("alias-{index}")))
+                .unwrap();
         }
 
         let directory = directory_with_the_inode_number_of(&file, path);
@@ -866,7 +875,12 @@ fn readdirplus_ends_the_listing_only_after_skipping_every_entry_left() {
         entry.next_cookie = cookie;
     }
     directory
-        .restore_directory_snapshot(&fs.inner.directory_snapshot_budget.read(), true, entries)
+        .restore_directory_snapshot(
+            &fs.inner.directory_snapshot_budget.read(),
+            true,
+            entries,
+            &MicroVmFsLimits::Default.bounds(),
+        )
         .unwrap();
     let after_dots = 2;
     for name in unlinked {
@@ -1096,7 +1110,12 @@ fn readdirplus_lists_an_entry_that_reaches_the_listed_node_without_a_node() {
         entry.next_cookie = cookie;
     }
     directory
-        .restore_directory_snapshot(&fs.inner.directory_snapshot_budget.read(), true, entries)
+        .restore_directory_snapshot(
+            &fs.inner.directory_snapshot_budget.read(),
+            true,
+            entries,
+            &MicroVmFsLimits::Default.bounds(),
+        )
         .unwrap();
 
     let reply = directory.read_dir(&fs, 0, 4096, true).unwrap();
@@ -1736,7 +1755,7 @@ fn microvm_listings_count_only_the_entries_that_the_policy_shows() {
         let fs = VirtioFs::new_microvm(root_path, profile).unwrap();
         let directory = fs.get_file(FUSE_ROOT_ID, open_root(&fs)).unwrap();
         let listed = directory
-            .build_microvm_directory_snapshot_within(4)
+            .build_microvm_directory_snapshot_within(4, &MicroVmFsLimits::Default.bounds())
             .map(|entries| {
                 let mut names: Vec<_> = entries
                     .into_iter()
@@ -1752,7 +1771,9 @@ fn microvm_listings_count_only_the_entries_that_the_policy_shows() {
             .collect();
         assert_eq!(listed, Ok(expected), "hidden={hidden}");
         assert_eq!(
-            directory.build_microvm_directory_snapshot_within(3).err(),
+            directory
+                .build_microvm_directory_snapshot_within(3, &MicroVmFsLimits::Default.bounds())
+                .err(),
             Some(lx::Error::E2BIG),
             "hidden={hidden}"
         );
@@ -1908,6 +1929,7 @@ fn microvm_listings_leave_out_entries_whose_paths_exceed_the_bound() {
             &fs.inner.directory_snapshot_budget.read(),
             true,
             listing_before,
+            &MicroVmFsLimits::Default.bounds(),
         )
         .unwrap();
     assert_eq!(listed_names(&fs, node_id, fh, true), [".", "..", "short"]);
@@ -1928,12 +1950,16 @@ fn readdirplus_fails_at_an_entry_whose_node_exceeds_the_bound_on_names() {
     // Track `filler` under names of the longest path, until the nodes hold
     // as many bytes of names as they can.
     let root = fs.get_inode(FUSE_ROOT_ID).unwrap();
-    let (filler, _) = fs
+    let (_, node_id) = fs
         .insert_inode(root.lookup_child(name("filler")).unwrap().0)
         .unwrap();
     let longest = MAX_PATH_BYTES / relative_path_encoded_len(Path::new("a")).unwrap();
     for index in 0..MAX_ALIAS_BYTES / MAX_PATH_BYTES {
-        filler.add_alias(PathBuf::from(format!("{index:0>longest$}")));
+        fs.inner
+            .inodes
+            .write()
+            .add_alias(node_id, PathBuf::from(format!("{index:0>longest$}")))
+            .unwrap();
     }
 
     let offset = offset_of(&directory, b"entry");
@@ -2436,4 +2462,74 @@ fn readdirplus_lists_mount_points() {
         assert_eq!(entries[name].0, lookup.attr.ino, "{name}");
     }
     assert_ne!(entries["proc"].0, entries["sys"].0);
+}
+
+#[test]
+fn default_capacity_stays_at_the_existing_bounds() {
+    use super::profile::MicroVmFsBounds;
+    use super::saved_state as saved;
+    assert_eq!(
+        MicroVmFsLimits::Default.bounds(),
+        MicroVmFsBounds {
+            max_inodes: MAX_INODES,
+            max_handles: saved::MAX_HANDLES,
+            max_path_bytes: MAX_PATH_BYTES,
+            max_aliases_per_inode: MAX_ALIASES_PER_INODE,
+            max_aliases: saved::MAX_ALIASES,
+            max_alias_bytes: MAX_ALIAS_BYTES,
+            max_directory_entries_per_handle: saved::MAX_DIRECTORY_ENTRIES_PER_HANDLE,
+            max_directory_entry_name_bytes: MAX_DIRECTORY_ENTRY_NAME_BYTES,
+            max_directory_snapshot_bytes: MAX_DIRECTORY_SNAPSHOT_BYTES,
+            max_directory_entries: MAX_DIRECTORY_ENTRIES,
+            max_directory_bytes: saved::MAX_DIRECTORY_BYTES,
+        }
+    );
+}
+
+#[test]
+fn same_path_restore_binds_both_limits_modes_before_live_changes() {
+    use super::state::save_dormant_microvm_state;
+    use super::state::validate_dormant_microvm_state;
+    use vmcore::save_restore::SavedStateBlob;
+    let temporary = tempdir().unwrap();
+    for (limits, mode, other) in [
+        (MicroVmFsLimits::Default, 0, 1),
+        (MicroVmFsLimits::Workload, 1, 0),
+    ] {
+        let p = profile(temporary.path()).with_limits(limits);
+        let source = VirtioFs::new_microvm(temporary.path(), p.clone()).unwrap();
+        let destination = VirtioFs::new_microvm(temporary.path(), p.clone()).unwrap();
+        let session = Session::new(destination.clone());
+        for wrong in [other, 2, u32::MAX] {
+            let mut state = source
+                .save_microvm_state(&p, SessionState::default())
+                .unwrap();
+            state.limits_mode = wrong;
+            assert!(
+                destination
+                    .restore_microvm_state(&p, state, &session)
+                    .is_err()
+            );
+            assert_eq!(
+                destination.inner.inodes.read().microvm_alias_usage(),
+                (1, 0)
+            );
+            assert_eq!(session.save_state(), SessionState::default());
+        }
+        let blob = SavedStateBlob::new(
+            source
+                .save_microvm_state(&p, SessionState::default())
+                .unwrap(),
+        );
+        let state: super::saved_state::SavedState = blob.parse().unwrap();
+        assert_eq!(state.limits_mode, mode);
+        assert_eq!(state.schema_version, 1);
+        destination
+            .restore_microvm_state(&p, state, &session)
+            .unwrap();
+    }
+    let mut dormant =
+        save_dormant_microvm_state(MICROVM_ATTACHMENT_ID, SessionState::default()).unwrap();
+    dormant.limits_mode = 1;
+    assert!(validate_dormant_microvm_state(&dormant, MICROVM_ATTACHMENT_ID).is_err());
 }

@@ -3,6 +3,7 @@
 
 use crate::file::VirtioFsFile;
 use crate::microvm::policy::SubtreePolicy;
+use crate::microvm::state::relative_path_encoded_len;
 use crate::util;
 use fuse::protocol::*;
 use lx::LxStr;
@@ -20,6 +21,66 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ALIAS_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DEDUP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AliasUsage {
+    pub(crate) count: usize,
+    pub(crate) bytes: usize,
+}
+
+impl AliasUsage {
+    fn of(aliases: &BTreeSet<PathBuf>) -> lx::Result<Self> {
+        #[cfg(test)]
+        ALIAS_VISITS.with(|visits| visits.set(visits.get() + aliases.len()));
+        let bytes = aliases.iter().try_fold(0usize, |bytes, path| {
+            bytes
+                .checked_add(relative_path_encoded_len(path)?)
+                .ok_or(lx::Error::E2BIG)
+        })?;
+        Ok(Self {
+            count: aliases.len(),
+            bytes,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AliasDelta {
+    removed: AliasUsage,
+    added: AliasUsage,
+}
+
+impl AliasDelta {
+    pub(crate) fn addition(added: AliasUsage) -> Self {
+        Self {
+            added,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn apply(self, usage: AliasUsage) -> lx::Result<AliasUsage> {
+        Ok(AliasUsage {
+            count: usage
+                .count
+                .checked_sub(self.removed.count)
+                .ok_or(lx::Error::EIO)?
+                .checked_add(self.added.count)
+                .ok_or(lx::Error::ENOSPC)?,
+            bytes: usage
+                .bytes
+                .checked_sub(self.removed.bytes)
+                .ok_or(lx::Error::EIO)?
+                .checked_add(self.added.bytes)
+                .ok_or(lx::Error::E2BIG)?,
+        })
+    }
+}
 
 /// Multiplier used to spread a volume id across the 64-bit inode space when
 /// namespacing inode numbers (see [`namespace_ino`]). It is the 64-bit
@@ -358,11 +419,15 @@ impl VirtioFsInode {
     }
 
     /// Increments the lookup count, saturating at `u64::MAX`.
-    pub fn lookup(&self, new_path: PathBuf) {
+    pub(crate) fn lookup(
+        &self,
+        new_path: PathBuf,
+        validate: &mut dyn FnMut(AliasDelta) -> lx::Result<()>,
+    ) -> lx::Result<AliasDelta> {
+        let delta = self.add_alias(new_path.clone(), validate)?;
         self.inc_lookup();
-        self.aliases.write().insert(new_path.clone());
-        let mut path = self.path.write();
-        *path = new_path;
+        *self.path.write() = new_path;
+        Ok(delta)
     }
 
     /// Increments the lookup count without updating the path, saturating at `u64::MAX`, and
@@ -630,7 +695,22 @@ impl VirtioFsInode {
 
     /// Returns all host-relative aliases currently known to the guest.
     pub(crate) fn aliases(&self) -> Vec<PathBuf> {
-        self.aliases.read().iter().cloned().collect()
+        let aliases = self.aliases.read();
+        #[cfg(test)]
+        ALIAS_VISITS.with(|visits| visits.set(visits.get() + aliases.len()));
+        aliases.iter().cloned().collect()
+    }
+
+    pub(crate) fn has_alias(&self, path: &Path) -> bool {
+        self.aliases.read().contains(path)
+    }
+
+    pub(crate) fn alias_count(&self) -> usize {
+        self.aliases.read().len()
+    }
+
+    pub(crate) fn alias_usage(&self) -> lx::Result<AliasUsage> {
+        AliasUsage::of(&self.aliases.read())
     }
 
     /// Adds an alias after a successful hard link.
@@ -638,63 +718,118 @@ impl VirtioFsInode {
     /// A request on another queue may have removed the primary path's name
     /// since the link reached the object through it; the new name then
     /// becomes the primary path (see [`Self::object_path`]).
-    pub(crate) fn add_alias(&self, path: PathBuf) {
+    pub(crate) fn add_alias(
+        &self,
+        path: PathBuf,
+        validate: &mut dyn FnMut(AliasDelta) -> lx::Result<()>,
+    ) -> lx::Result<AliasDelta> {
         let mut aliases = self.aliases.write();
+        let delta = if aliases.contains(&path) {
+            AliasDelta::default()
+        } else {
+            AliasDelta::addition(AliasUsage {
+                count: 1,
+                bytes: relative_path_encoded_len(&path)?,
+            })
+        };
+        validate(delta)?;
         aliases.insert(path.clone());
         let mut primary = self.path.write();
         if !aliases.contains(&*primary) {
             *primary = path;
         }
+        Ok(delta)
+    }
+
+    fn update_aliases(
+        &self,
+        change: impl FnOnce(&mut BTreeSet<PathBuf>),
+        validate: &mut dyn FnMut(AliasDelta) -> lx::Result<()>,
+    ) -> lx::Result<AliasDelta> {
+        let mut aliases = self.aliases.write();
+        let mut updated = aliases.clone();
+        change(&mut updated);
+        let delta = AliasDelta {
+            removed: AliasUsage::of(&aliases)?,
+            added: AliasUsage::of(&updated)?,
+        };
+        validate(delta)?;
+        *aliases = updated;
+        Ok(delta)
     }
 
     /// Removes all aliases at or below an unlinked directory path.
-    pub(crate) fn remove_alias_prefix(&self, path: &Path) {
-        let mut aliases = self.aliases.write();
+    pub(crate) fn remove_alias_prefix(
+        &self,
+        path: &Path,
+        validate: &mut dyn FnMut(AliasDelta) -> lx::Result<()>,
+    ) -> lx::Result<AliasDelta> {
         let removed_primary = self.path.read().starts_with(path);
-        aliases.retain(|alias| !alias.starts_with(path));
+        let delta = self.update_aliases(
+            |aliases| aliases.retain(|alias| !alias.starts_with(path)),
+            validate,
+        )?;
         if removed_primary {
-            if let Some(alias) = aliases.first() {
+            if let Some(alias) = self.aliases.read().first() {
                 *self.path.write() = alias.clone();
             }
         }
+        Ok(delta)
     }
 
     /// Replaces an alias prefix after a successful rename.
-    pub(crate) fn rename_alias_prefix(&self, old: &Path, new: &Path) {
-        let mut aliases = self.aliases.write();
-        let replacements: Vec<_> = aliases
-            .iter()
-            .filter_map(|alias| {
-                alias
-                    .strip_prefix(old)
-                    .ok()
-                    .map(|suffix| (alias.clone(), renamed_path(new, suffix)))
-            })
-            .collect();
-        for (old_alias, new_alias) in &replacements {
-            aliases.remove(old_alias);
-            aliases.insert(new_alias.clone());
-        }
-        drop(aliases);
+    pub(crate) fn rename_alias_prefix(
+        &self,
+        old: &Path,
+        new: &Path,
+        validate: &mut dyn FnMut(AliasDelta) -> lx::Result<()>,
+    ) -> lx::Result<AliasDelta> {
+        let delta = self.update_aliases(
+            |aliases| {
+                let replacements: Vec<_> = aliases
+                    .iter()
+                    .filter_map(|alias| {
+                        alias
+                            .strip_prefix(old)
+                            .ok()
+                            .map(|suffix| (alias.clone(), renamed_path(new, suffix)))
+                    })
+                    .collect();
+                for (old_alias, new_alias) in &replacements {
+                    aliases.remove(old_alias);
+                    aliases.insert(new_alias.clone());
+                }
+            },
+            validate,
+        )?;
 
         let mut path = self.path.write();
         let suffix = path.strip_prefix(old).ok().map(ToOwned::to_owned);
         if let Some(suffix) = suffix {
             *path = renamed_path(new, &suffix);
         }
+        Ok(delta)
     }
 
     /// Swaps two alias prefixes after a successful `RENAME_EXCHANGE`.
-    pub(crate) fn exchange_alias_prefixes(&self, first: &Path, second: &Path) {
-        let mut aliases = self.aliases.write();
-        *aliases = aliases
-            .iter()
-            .map(|alias| exchanged_path(alias, first, second))
-            .collect();
-        drop(aliases);
-
+    pub(crate) fn exchange_alias_prefixes(
+        &self,
+        first: &Path,
+        second: &Path,
+        validate: &mut dyn FnMut(AliasDelta) -> lx::Result<()>,
+    ) -> lx::Result<AliasDelta> {
+        let delta = self.update_aliases(
+            |aliases| {
+                *aliases = aliases
+                    .iter()
+                    .map(|alias| exchanged_path(alias, first, second))
+                    .collect();
+            },
+            validate,
+        )?;
         let mut path = self.path.write();
         *path = exchanged_path(&path, first, second);
+        Ok(delta)
     }
 
     /// The key used to deduplicate this inode in the `InodeMap`, so that
@@ -707,6 +842,8 @@ impl VirtioFsInode {
     /// stable node id across repeated lookups rather than allocating a fresh one
     /// each time.
     pub(crate) fn dedup_key(&self) -> DedupKey {
+        #[cfg(test)]
+        DEDUP_VISITS.with(|visits| visits.set(visits.get() + 1));
         if self.volume.supports_stable_file_id() {
             return DedupKey::Ino(self.volume_id(), self.device_nr, self.inode_nr());
         }
@@ -797,6 +934,55 @@ mod tests {
     use test_with_tracing::test;
 
     #[test]
+    fn alias_rewrites_skip_stable_keys_but_rebuild_path_keys() {
+        for stable in [true, false] {
+            let temporary = tempfile::tempdir().unwrap();
+            let mut volume =
+                VirtioFsVolume::new(LxVolume::new(temporary.path()).unwrap(), 0, false).unwrap();
+            volume.stable_file_ids = stable;
+            let volume = Arc::new(volume);
+            let mut stat = volume.lstat("").unwrap();
+            stat.mode = lx::S_IFREG | 0o644;
+            let mut map = InodeMap::new(true);
+            stat.inode_nr = 10;
+            let (_, first) = map
+                .insert(VirtioFsInode::with_attr(
+                    Arc::clone(&volume),
+                    "a".into(),
+                    &stat,
+                ))
+                .unwrap();
+            stat.inode_nr = 20;
+            map.insert(VirtioFsInode::with_attr(volume, "dest".into(), &stat))
+                .unwrap();
+            DEDUP_VISITS.with(|visits| visits.set(0));
+            map.remove_alias_prefix(0, Path::new("dest")).unwrap();
+            map.rename_alias_prefix(0, Path::new("a"), Path::new("dest"))
+                .unwrap();
+            map.exchange_alias_prefixes(0, Path::new("dest"), Path::new("other"))
+                .unwrap();
+            let visits = DEDUP_VISITS.with(|visits| visits.get());
+            if stable {
+                assert_eq!(visits, 0);
+            } else {
+                assert!(visits >= 6);
+            }
+            let inode = map.get(first).unwrap();
+            assert_eq!(inode.aliases(), [PathBuf::from("other")]);
+            assert_eq!(map.inodes_by_key.get(&inode.dedup_key()).unwrap().1, first);
+            assert_eq!(
+                map.microvm_alias_usage(),
+                (
+                    1,
+                    crate::microvm::state::encode_relative_path(Path::new("other"))
+                        .unwrap()
+                        .len()
+                )
+            );
+        }
+    }
+
+    #[test]
     fn forget_saturates_and_returns_updated_count() {
         let tmp = tempfile::tempdir().unwrap();
         let volume =
@@ -828,7 +1014,7 @@ mod tests {
 
         for (initial, expected) in [(1, 2), (u64::MAX - 1, u64::MAX), (u64::MAX, u64::MAX)] {
             inode.lookup_count.store(initial, Ordering::Release);
-            inode.lookup(PathBuf::new());
+            inode.lookup(PathBuf::new(), &mut |_| Ok(())).unwrap();
             assert_eq!(inode.lookup_count(), expected);
 
             inode.lookup_count.store(initial, Ordering::Release);
@@ -851,8 +1037,10 @@ mod tests {
 
         root.link("new".as_ref(), &file).unwrap();
         root.unlink("old".as_ref(), 0).unwrap();
-        file.remove_alias_prefix(Path::new("old"));
-        file.add_alias(PathBuf::from("new"));
+        file.remove_alias_prefix(Path::new("old"), &mut |_| Ok(()))
+            .unwrap();
+        file.add_alias(PathBuf::from("new"), &mut |_| Ok(()))
+            .unwrap();
 
         assert_eq!(&*file.object_path().unwrap(), Path::new("new"));
         assert_eq!(file.get_attr().unwrap().size, 4);

@@ -47,6 +47,8 @@ impl VirtioFsDevice {
     /// The filesystem must have been constructed with
     /// [`VirtioFs::new_microvm`], using this exact profile. This keeps the
     /// device shape and host-enforced filesystem policy inseparable.
+    /// Select capacity with `profile.with_limits(...)`, then build `fs` with
+    /// that same profile. The HostFs convenience constructors keep Default.
     pub fn new_microvm(
         driver_source: &VmTaskDriverSource,
         profile: MicroVmVirtioFsProfile,

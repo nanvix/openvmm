@@ -3,11 +3,7 @@
 
 //! microVM inode, alias, and path allocation limits.
 
-use super::saved_state::MAX_ALIAS_BYTES;
-use super::saved_state::MAX_ALIASES;
-use super::saved_state::MAX_ALIASES_PER_INODE;
-use super::saved_state::MAX_INODES;
-use super::saved_state::MAX_PATH_BYTES;
+use super::profile::MicroVmFsBounds;
 use super::state::relative_path_encoded_len;
 use super::state::validate_relative_path;
 use crate::InodeMap;
@@ -22,13 +18,18 @@ impl InodeMap {
     pub(crate) fn insert_microvm(
         &mut self,
         inode: VirtioFsInode,
+        bounds: &MicroVmFsBounds,
     ) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
-        self.preflight_microvm_insert(&inode)?;
+        self.preflight_microvm_insert(&inode, bounds)?;
         self.insert(inode)
     }
 
-    pub(crate) fn preflight_microvm_insert(&self, inode: &VirtioFsInode) -> lx::Result<()> {
-        self.preflight_microvm_insert_with(inode, false)
+    pub(crate) fn preflight_microvm_insert(
+        &self,
+        inode: &VirtioFsInode,
+        bounds: &MicroVmFsBounds,
+    ) -> lx::Result<()> {
+        self.preflight_microvm_insert_with(inode, false, bounds)
     }
 
     /// Checks an insert of `inode` with the node ID that a reservation holds
@@ -43,8 +44,9 @@ impl InodeMap {
     pub(crate) fn preflight_microvm_reserved_insert(
         &self,
         inode: &VirtioFsInode,
+        bounds: &MicroVmFsBounds,
     ) -> lx::Result<()> {
-        self.preflight_microvm_insert_with(inode, true)
+        self.preflight_microvm_insert_with(inode, true, bounds)
     }
 
     /// Checks an insert of `inode`, whose node, if it adds one, takes the node
@@ -54,39 +56,49 @@ impl InodeMap {
         &self,
         inode: &VirtioFsInode,
         reserved: bool,
+        bounds: &MicroVmFsBounds,
     ) -> lx::Result<()> {
         let path = inode.clone_path();
-        Self::validate_microvm_alias_path(&path)?;
+        Self::validate_microvm_alias_path(&path, bounds)?;
         // The insert aliases the inode under the dedup key only if it reuses
         // that inode, and otherwise adds a node (see `Self::dedup_entry`).
         if let Some(existing) = self.reused(inode) {
-            return self.preflight_microvm_alias_add(existing, &path);
+            return self.preflight_microvm_alias_add(existing, &path, bounds);
         }
-        self.preflight_microvm_node(&path, reserved)
+        self.preflight_microvm_node(&path, reserved, bounds)
     }
 
-    pub(crate) fn preflight_microvm_new_inode(&self, path: &Path) -> lx::Result<()> {
-        self.preflight_microvm_node(path, false)
+    pub(crate) fn preflight_microvm_new_inode(
+        &self,
+        path: &Path,
+        bounds: &MicroVmFsBounds,
+    ) -> lx::Result<()> {
+        self.preflight_microvm_node(path, false, bounds)
     }
 
     /// Checks a new node at `path` against the inode and alias limits and,
     /// unless a reservation holds its node ID (`reserved`), checks that the
     /// table can hand out its next node ID.
-    fn preflight_microvm_node(&self, path: &Path, reserved: bool) -> lx::Result<()> {
-        Self::validate_microvm_alias_path(path)?;
-        if self.inodes_by_node_id.values.len() >= MAX_INODES
+    fn preflight_microvm_node(
+        &self,
+        path: &Path,
+        reserved: bool,
+        bounds: &MicroVmFsBounds,
+    ) -> lx::Result<()> {
+        Self::validate_microvm_alias_path(path, bounds)?;
+        if self.inodes_by_node_id.values.len() >= bounds.max_inodes
             || (!reserved && !self.inodes_by_node_id.can_insert())
         {
             return Err(lx::Error::ENOSPC);
         }
-        let (alias_count, alias_bytes) = self.microvm_alias_usage()?;
-        if alias_count >= MAX_ALIASES {
+        let (alias_count, alias_bytes) = self.microvm_alias_usage();
+        if alias_count >= bounds.max_aliases {
             return Err(lx::Error::ENOSPC);
         }
         let path_bytes = relative_path_encoded_len(path)?;
         if alias_bytes
             .checked_add(path_bytes)
-            .is_none_or(|bytes| bytes > MAX_ALIAS_BYTES)
+            .is_none_or(|bytes| bytes > bounds.max_alias_bytes)
         {
             return Err(lx::Error::E2BIG);
         }
@@ -97,23 +109,23 @@ impl InodeMap {
         &self,
         inode: &VirtioFsInode,
         path: &Path,
+        bounds: &MicroVmFsBounds,
     ) -> lx::Result<()> {
-        Self::validate_microvm_alias_path(path)?;
-        let aliases = inode.aliases();
-        if aliases.iter().any(|alias| alias == path) {
+        Self::validate_microvm_alias_path(path, bounds)?;
+        if inode.has_alias(path) {
             return Ok(());
         }
-        if aliases.len() >= MAX_ALIASES_PER_INODE {
+        if inode.alias_count() >= bounds.max_aliases_per_inode {
             return Err(lx::Error::ENOSPC);
         }
-        let (alias_count, alias_bytes) = self.microvm_alias_usage()?;
-        if alias_count >= MAX_ALIASES {
+        let (alias_count, alias_bytes) = self.microvm_alias_usage();
+        if alias_count >= bounds.max_aliases {
             return Err(lx::Error::ENOSPC);
         }
         let path_bytes = relative_path_encoded_len(path)?;
         if alias_bytes
             .checked_add(path_bytes)
-            .is_none_or(|bytes| bytes > MAX_ALIAS_BYTES)
+            .is_none_or(|bytes| bytes > bounds.max_alias_bytes)
         {
             return Err(lx::Error::E2BIG);
         }
@@ -126,8 +138,9 @@ impl InodeMap {
         old: &Path,
         new: &Path,
         exchange: bool,
+        bounds: &MicroVmFsBounds,
     ) -> lx::Result<()> {
-        Self::validate_microvm_alias_path(new)?;
+        Self::validate_microvm_alias_path(new, bounds)?;
         let mut alias_count = 0usize;
         let mut alias_bytes = 0usize;
         for inode in self.inodes_by_node_id.values.values() {
@@ -153,21 +166,21 @@ impl InodeMap {
                     aliases.insert(new_alias);
                 }
             }
-            if aliases.len() > MAX_ALIASES_PER_INODE {
+            if aliases.len() > bounds.max_aliases_per_inode {
                 return Err(lx::Error::ENOSPC);
             }
             alias_count = alias_count
                 .checked_add(aliases.len())
                 .ok_or(lx::Error::ENOSPC)?;
-            if alias_count > MAX_ALIASES {
+            if alias_count > bounds.max_aliases {
                 return Err(lx::Error::ENOSPC);
             }
             for alias in aliases {
-                Self::validate_microvm_alias_path(&alias)?;
+                Self::validate_microvm_alias_path(&alias, bounds)?;
                 alias_bytes = alias_bytes
                     .checked_add(relative_path_encoded_len(&alias)?)
                     .ok_or(lx::Error::E2BIG)?;
-                if alias_bytes > MAX_ALIAS_BYTES {
+                if alias_bytes > bounds.max_alias_bytes {
                     return Err(lx::Error::E2BIG);
                 }
             }
@@ -175,24 +188,13 @@ impl InodeMap {
         Ok(())
     }
 
-    fn microvm_alias_usage(&self) -> lx::Result<(usize, usize)> {
-        let mut count = 0usize;
-        let mut bytes = 0usize;
-        for inode in self.inodes_by_node_id.values.values() {
-            let aliases = inode.aliases();
-            count = count.checked_add(aliases.len()).ok_or(lx::Error::ENOSPC)?;
-            for alias in aliases {
-                bytes = bytes
-                    .checked_add(relative_path_encoded_len(&alias)?)
-                    .ok_or(lx::Error::E2BIG)?;
-            }
-        }
-        Ok((count, bytes))
+    pub(crate) fn microvm_alias_usage(&self) -> (usize, usize) {
+        (self.total_alias_count, self.total_alias_bytes)
     }
 
-    fn validate_microvm_alias_path(path: &Path) -> lx::Result<()> {
+    fn validate_microvm_alias_path(path: &Path, bounds: &MicroVmFsBounds) -> lx::Result<()> {
         validate_relative_path(path, true)?;
-        if relative_path_encoded_len(path)? > MAX_PATH_BYTES {
+        if relative_path_encoded_len(path)? > bounds.max_path_bytes {
             return Err(lx::Error::E2BIG);
         }
         Ok(())
