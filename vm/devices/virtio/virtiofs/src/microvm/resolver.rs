@@ -4,12 +4,19 @@
 //! microVM resource-profile resolution.
 
 use super::profile::MicroVmAggregateChild;
+use super::profile::MicroVmFsLimits;
 use super::profile::MicroVmOwnerMode;
+use super::profile::MicroVmVirtioFsProfile;
 use super::profile::microvm_mount_tag;
+use crate::VirtioFs;
 use crate::virtio::VirtioFsDevice;
+#[cfg(target_os = "linux")]
+use anyhow::Context;
 use virtio_resources::fs::VirtioFsBackend;
 use virtio_resources::fs::VirtioFsHandle;
 use virtio_resources::fs::microvm::MicrovmAggregateChildKind;
+use virtio_resources::fs::microvm::MicrovmFsLimits;
+use virtio_resources::fs::microvm::MicrovmFsOwner;
 use virtio_resources::fs::microvm::VirtioFsProfile;
 use vmcore::vm_task::VmTaskDriverSource;
 
@@ -25,11 +32,27 @@ fn validate_tag(resource: &VirtioFsHandle, stable_id: &str) -> anyhow::Result<()
     Ok(())
 }
 
-fn owner_mode(caller_identity: bool) -> MicroVmOwnerMode {
-    if caller_identity {
-        MicroVmOwnerMode::Caller
-    } else {
-        MicroVmOwnerMode::Vmm
+fn owner_mode(owner: MicrovmFsOwner) -> anyhow::Result<MicroVmOwnerMode> {
+    match owner {
+        MicrovmFsOwner::Vmm => Ok(MicroVmOwnerMode::Vmm),
+        MicrovmFsOwner::Caller => Ok(MicroVmOwnerMode::Caller),
+        MicrovmFsOwner::Passthrough => {
+            #[cfg(target_os = "linux")]
+            {
+                lxutil::ensure_passthrough_capabilities()
+                    .context("microVM passthrough requires permitted filesystem capabilities")?;
+                Ok(MicroVmOwnerMode::Passthrough)
+            }
+            #[cfg(not(target_os = "linux"))]
+            anyhow::bail!("microVM passthrough requires a Linux host")
+        }
+    }
+}
+
+fn limits_mode(limits: MicrovmFsLimits) -> MicroVmFsLimits {
+    match limits {
+        MicrovmFsLimits::Default => MicroVmFsLimits::Default,
+        MicrovmFsLimits::Workload => MicroVmFsLimits::Workload,
     }
 }
 
@@ -54,7 +77,8 @@ pub(crate) fn resolve(
             denied_paths,
             allowed_paths,
             writable_paths,
-            caller_identity,
+            owner,
+            limits,
         } => {
             validate_tag(resource, stable_id)?;
             let VirtioFsBackend::HostFs {
@@ -73,23 +97,24 @@ pub(crate) fn resolve(
                 windows_options.is_none(),
                 "microVM virtio-fs does not accept HostFs Windows options"
             );
-            VirtioFsDevice::new_microvm_hostfs(
-                driver_source,
+            let profile = MicroVmVirtioFsProfile::from_attachment_with_policy(
                 stable_id.clone(),
                 root_identity.clone(),
                 *read_only,
                 denied_paths.clone(),
                 allowed_paths.clone(),
                 writable_paths.clone(),
-                owner_mode(*caller_identity),
-                root_path,
-                None,
             )?
+            .with_owner_mode(owner_mode(*owner)?)?
+            .with_limits(limits_mode(*limits));
+            let fs = VirtioFs::new_microvm(root_path, profile.clone())?;
+            VirtioFsDevice::new_microvm(driver_source, profile, fs, None)?
         }
         VirtioFsProfile::MicrovmAggregate {
             stable_id,
             children,
-            caller_identity,
+            owner,
+            limits,
         } => {
             validate_tag(resource, stable_id)?;
             let VirtioFsBackend::Aggregate { children: roots } = &resource.fs else {
@@ -134,17 +159,17 @@ pub(crate) fn resolve(
                     }
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            VirtioFsDevice::new_microvm_aggregate(
-                driver_source,
-                stable_id.clone(),
-                children,
-                owner_mode(*caller_identity),
+            let profile = MicroVmVirtioFsProfile::from_aggregate(stable_id.clone(), children)?
+                .with_owner_mode(owner_mode(*owner)?)?
+                .with_limits(limits_mode(*limits));
+            let fs = VirtioFs::new_microvm_aggregate(
                 &roots
                     .iter()
                     .map(|root| root.root_path.as_str())
                     .collect::<Vec<_>>(),
-                None,
-            )?
+                profile.clone(),
+            )?;
+            VirtioFsDevice::new_microvm(driver_source, profile, fs, None)?
         }
     };
     Ok(Some(device))
@@ -202,7 +227,8 @@ mod tests {
                     denied_paths: Vec::new(),
                     allowed_paths: Vec::new(),
                     writable_paths: Vec::new(),
-                    caller_identity: false,
+                    owner: MicrovmFsOwner::Vmm,
+                    limits: MicrovmFsLimits::Default,
                 },
             },
             VirtioResolveInput {
@@ -284,7 +310,8 @@ mod tests {
                             },
                         )
                         .collect(),
-                    caller_identity: false,
+                    owner: MicrovmFsOwner::Vmm,
+                    limits: MicrovmFsLimits::Default,
                 },
             },
             VirtioResolveInput {
@@ -369,7 +396,8 @@ mod tests {
                             allowed_paths: Vec::new(),
                             writable_paths: Vec::new(),
                         }],
-                        caller_identity: false,
+                        owner: MicrovmFsOwner::Vmm,
+                        limits: MicrovmFsLimits::Default,
                     },
                 },
                 VirtioResolveInput {

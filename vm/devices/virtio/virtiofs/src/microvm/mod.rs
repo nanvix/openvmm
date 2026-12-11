@@ -24,6 +24,8 @@ pub(crate) mod policy;
 mod policy_tests;
 pub mod profile;
 pub(crate) mod resolver;
+#[cfg(test)]
+mod resolver_tests;
 pub(crate) mod saved_state;
 pub(crate) mod state;
 #[cfg(test)]

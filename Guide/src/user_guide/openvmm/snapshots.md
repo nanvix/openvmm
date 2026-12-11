@@ -657,9 +657,10 @@ A recapturable restore refuses `--restore-memory`, `--restore-processors`,
 `--restore-activation-record` by presence, even for an apparently unchanged
 target. Host shares are outside the recapture prototype: all `--mount`,
 `--mount-aggregate`, `--mount-child`, `--mount-deny`, `--mount-allow`,
-`--mount-write`, and `--mount-owner` options are refused, including explicit
-default policies, as are source snapshots with an active host share. The
-ordinary capture restrictions on live network attachments still apply.
+`--mount-write`, `--mount-owner`, and `--mount-limits` options are refused,
+including explicit default policies, as are source snapshots with an
+active host share. The ordinary capture restrictions on live network
+attachments still apply.
 
 Restore allocates no automatic shared RAM file and exports no memory.
 With the default copy-on-write RAM, only after a later capture request has quiesced the VM does OpenVMM
@@ -897,7 +898,7 @@ guest-discoverable slot. A dormant slot has no host attachment or
 filesystem policy and carries explicit dormant device-private state. An active
 slot also records the stable attachment ID, exact canonical host path, pinned
 root identity, guest mount target, access mode, denied, allowed, and writable
-paths, ownership mode, no-DAX queue
+paths, ownership mode, capacity preset, no-DAX queue
 policy, and `live-revalidate` restore mode.
 Its device-private payload records FUSE negotiation, namespace IDs and aliases,
 lookup counts, reopenable handles, bounded directory-entry snapshots and
@@ -912,8 +913,9 @@ Restoring an active slot requires a fresh
 and its `--mount-child` options in the same order, with the same canonical
 host paths, kinds, target, and modes, the same
 `--mount-deny`, `--mount-allow`, and `--mount-write` paths, and the same
-`--mount-owner` mode. OpenVMM independently validates the roots and every
-saved object identity before starting a vCPU. A dormant-slot snapshot may
+`--mount-owner` mode and `--mount-limits` preset. OpenVMM independently
+validates the roots and every saved object identity before starting a
+vCPU. A dormant-slot snapshot may
 restore without an attachment or bind one new `--mount` to the slot, and a
 platform snapshot may instead bind a new `--mount-aggregate`, which OpenVMM
 validates as at a cold boot.

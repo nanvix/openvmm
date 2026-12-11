@@ -27,6 +27,7 @@ use crate::cli_args::SerialConfigCli;
 use crate::cli_args::microvm::MicrovmLoopbackForwardCli;
 use crate::cli_args::microvm::MicrovmMountChildCli;
 use crate::cli_args::microvm::MicrovmMountCli;
+use crate::cli_args::microvm::MicrovmMountLimitsCli;
 use crate::cli_args::microvm::MicrovmMountOwnerCli;
 use crate::cli_args::microvm::MicrovmNetworkActionCli;
 use crate::cli_args::microvm::MicrovmNetworkProfileCli;
@@ -601,6 +602,7 @@ fn set_filesystem_options(
     opt: &mut Options,
     filesystem: vmservice::VirtioFs,
 ) -> anyhow::Result<()> {
+    use vmservice::virtio_fs::Limits;
     use vmservice::virtio_fs::Owner;
 
     let vmservice::VirtioFs {
@@ -615,6 +617,7 @@ fn set_filesystem_options(
         writable_paths,
         owner,
         aggregate_children,
+        limits,
     } = filesystem;
     let access = |read_write| {
         if read_write {
@@ -682,6 +685,14 @@ fn set_filesystem_options(
         Owner::Unspecified => None,
         Owner::Vmm => Some(MicrovmMountOwnerCli::Vmm),
         Owner::Caller => Some(MicrovmMountOwnerCli::Caller),
+        Owner::Passthrough => Some(MicrovmMountOwnerCli::Passthrough),
+    };
+    opt.microvm.microvm_mount_limits = match Limits::from_i32(limits)
+        .with_context(|| format!("unknown microVM virtio-fs limits {limits}"))?
+    {
+        Limits::Unspecified => None,
+        Limits::Default => Some(MicrovmMountLimitsCli::Default),
+        Limits::Workload => Some(MicrovmMountLimitsCli::Workload),
     };
     Ok(())
 }
@@ -1325,6 +1336,7 @@ mod tests {
         assert_eq!(rpc.microvm_mount_allow, cli.microvm_mount_allow);
         assert_eq!(rpc.microvm_mount_write, cli.microvm_mount_write);
         assert_eq!(rpc.microvm_mount_owner, cli.microvm_mount_owner);
+        assert_eq!(rpc.microvm_mount_limits, cli.microvm_mount_limits);
         assert_eq!(rpc.cpu_profile, cli.cpu_profile);
     }
 
@@ -2607,6 +2619,20 @@ mod tests {
                 tag: "microvm".to_owned(),
                 root_path: "missing".to_owned(),
                 guest_mount_target: "/share".to_owned(),
+                limits: vmservice::virtio_fs::Limits::Default as i32,
+                ..Default::default()
+            },
+            vmservice::VirtioFs {
+                tag: "microvm".to_owned(),
+                root_path: "missing".to_owned(),
+                guest_mount_target: "/share".to_owned(),
+                limits: vmservice::virtio_fs::Limits::Workload as i32,
+                ..Default::default()
+            },
+            vmservice::VirtioFs {
+                tag: "microvm".to_owned(),
+                root_path: "missing".to_owned(),
+                guest_mount_target: "/share".to_owned(),
                 ..Default::default()
             },
             vmservice::VirtioFs {
@@ -2699,6 +2725,18 @@ mod tests {
             },
             vmservice::VirtioFs {
                 owner: vmservice::virtio_fs::Owner::Vmm as i32,
+                ..Default::default()
+            },
+            vmservice::VirtioFs {
+                limits: vmservice::virtio_fs::Limits::Default as i32,
+                ..Default::default()
+            },
+            vmservice::VirtioFs {
+                limits: vmservice::virtio_fs::Limits::Workload as i32,
+                ..Default::default()
+            },
+            vmservice::VirtioFs {
+                limits: -1,
                 ..Default::default()
             },
             vmservice::VirtioFs {
@@ -2801,6 +2839,85 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn filesystem_proto_roundtrip_preserves_cli_owner_and_limits() {
+        use prost::Message as _;
+        use vmservice::virtio_fs::Limits;
+        use vmservice::virtio_fs::Owner;
+
+        for (owner, spelling) in [
+            (Owner::Vmm, "vmm"),
+            (Owner::Caller, "caller"),
+            (Owner::Passthrough, "passthrough"),
+        ] {
+            for (limits, option) in [
+                (Limits::Unspecified, None),
+                (Limits::Default, Some("default")),
+                (Limits::Workload, Some("workload")),
+            ] {
+                for aggregate in [false, true] {
+                    let mut filesystem = vmservice::VirtioFs {
+                        tag: "microvm".to_owned(),
+                        guest_mount_target: "/share".to_owned(),
+                        owner: owner as i32,
+                        limits: limits as i32,
+                        ..Default::default()
+                    };
+                    let mut cli = vec!["--machine", "microvm", "--mount-owner", spelling];
+                    if aggregate {
+                        filesystem.aggregate_children =
+                            vec![vmservice::virtio_fs::AggregateChild {
+                                name: "data".to_owned(),
+                                host_path: "missing".to_owned(),
+                                ..Default::default()
+                            }];
+                        cli.extend([
+                            "--mount-aggregate",
+                            "/share",
+                            "--mount-child",
+                            "data,missing,ro",
+                        ]);
+                    } else {
+                        filesystem.root_path = "missing".to_owned();
+                        cli.extend(["--mount", "/share,missing,ro"]);
+                    }
+                    if let Some(option) = option {
+                        cli.extend(["--mount-limits", option]);
+                    }
+                    let bytes = filesystem.encode_to_vec();
+                    let decoded = vmservice::VirtioFs::decode(bytes.as_slice()).unwrap();
+                    let mut actual = command_line(&["--machine", "microvm"]);
+                    set_filesystem_options(&mut actual, decoded).unwrap();
+                    actual.validate_microvm_options().unwrap();
+                    assert_same_microvm_options(&actual, &command_line(&cli));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_filesystem_proto_owner_and_limits_are_errors() {
+        for (owner, limits, expected) in [
+            (-1, 0, "unknown microVM virtio-fs owner"),
+            (0, -1, "unknown microVM virtio-fs limits"),
+        ] {
+            let mut options = command_line(&["--machine", "microvm"]);
+            let error = set_filesystem_options(
+                &mut options,
+                vmservice::VirtioFs {
+                    tag: "microvm".to_owned(),
+                    root_path: "missing".to_owned(),
+                    guest_mount_target: "/share".to_owned(),
+                    owner,
+                    limits,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(expected));
         }
     }
 }

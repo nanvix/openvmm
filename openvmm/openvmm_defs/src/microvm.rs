@@ -433,6 +433,8 @@ pub enum MicrovmFilesystemOwner {
     /// Run each operation as its guest caller's UID and GID, with UID 0 and
     /// GID 0 squashed to the owner of the export root. Linux only.
     Caller,
+    /// Preserve unsquashed guest creation identity and modes. Linux only.
+    Passthrough,
 }
 
 impl MicrovmFilesystemOwner {
@@ -441,12 +443,32 @@ impl MicrovmFilesystemOwner {
         match self {
             Self::Vmm => "vmm",
             Self::Caller => "caller",
+            Self::Passthrough => "passthrough",
         }
     }
 
     /// Returns whether operations run as their guest callers.
     pub fn is_caller(self) -> bool {
         matches!(self, Self::Caller)
+    }
+}
+
+/// Fixed capacity preset of a microVM filesystem attachment.
+#[derive(MeshPayload, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MicrovmFilesystemLimits {
+    #[default]
+    Default,
+    /// Provisional larger bounds, pending workload measurements.
+    Workload,
+}
+
+impl MicrovmFilesystemLimits {
+    /// Returns the command-line spelling of this preset.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Workload => "workload",
+        }
     }
 }
 
@@ -473,6 +495,8 @@ pub struct MicrovmFilesystemConfig {
     /// Snapshot-authoritative host identity of guest operations, which
     /// applies to every child of an aggregate.
     pub owner: MicrovmFilesystemOwner,
+    /// Snapshot-authoritative fixed capacity preset.
+    pub limits: MicrovmFilesystemLimits,
     /// The children of an aggregate, in order; empty for a single directory.
     pub children: Vec<MicrovmFilesystemChildConfig>,
 }
@@ -786,6 +810,7 @@ impl MicrovmFilesystemConfig {
             allowed_paths: Vec::new(),
             writable_paths: Vec::new(),
             owner: MicrovmFilesystemOwner::Vmm,
+            limits: MicrovmFilesystemLimits::Default,
             children: Vec::new(),
         })
     }
@@ -832,6 +857,7 @@ impl MicrovmFilesystemConfig {
             allowed_paths: Vec::new(),
             writable_paths: Vec::new(),
             owner: MicrovmFilesystemOwner::Vmm,
+            limits: MicrovmFilesystemLimits::Default,
             children,
         })
     }
@@ -844,6 +870,12 @@ impl MicrovmFilesystemConfig {
     /// Selects the host identity that performs the guest's operations.
     pub fn with_owner(mut self, owner: MicrovmFilesystemOwner) -> Self {
         self.owner = owner;
+        self
+    }
+
+    /// Selects the fixed capacity preset for this attachment.
+    pub fn with_limits(mut self, limits: MicrovmFilesystemLimits) -> Self {
+        self.limits = limits;
         self
     }
 

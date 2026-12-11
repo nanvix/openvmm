@@ -267,7 +267,7 @@ pub struct SnapshotMicrovmFilesystem {
     /// Canonical host-relative paths hidden by the virtio-fs server.
     #[mesh(12)]
     pub denied_paths: Vec<String>,
-    /// Host identity of guest operations: empty for the VMM, or `caller`.
+    /// Host identity of guest operations: empty for the VMM, `caller`, or `passthrough`.
     #[mesh(13)]
     pub owner_mode: String,
     /// Canonical host-relative paths inside denied paths that the virtio-fs
@@ -283,6 +283,9 @@ pub struct SnapshotMicrovmFilesystem {
     /// root lists them, which own its policy; none for a single directory.
     #[mesh(16)]
     pub children: Vec<SnapshotMicrovmFilesystemChild>,
+    /// Fixed capacity preset: empty for Default, or `workload`.
+    #[mesh(17)]
+    pub limits_mode: String,
 }
 
 /// Canonical policy and host root of one child of an aggregate microVM
@@ -387,9 +390,16 @@ impl SnapshotMicrovmFilesystem {
                         .as_str()
                         .to_owned()
                 }
+                openvmm_defs::microvm::MicrovmFilesystemOwner::Passthrough => {
+                    "passthrough".to_owned()
+                }
             },
             allowed_paths: config.allowed_paths.clone(),
             writable_paths: config.writable_paths.clone(),
+            limits_mode: match config.limits {
+                openvmm_defs::microvm::MicrovmFilesystemLimits::Default => String::new(),
+                openvmm_defs::microvm::MicrovmFilesystemLimits::Workload => "workload".to_owned(),
+            },
             children: config
                 .children
                 .iter()
@@ -483,7 +493,9 @@ pub fn snapshot_microvm_filesystem_config(
         )
     }
     .context("snapshot filesystem policy is invalid")?;
-    Ok(config.with_owner(snapshot_microvm_filesystem_owner(&filesystem.owner_mode)?))
+    Ok(config
+        .with_owner(snapshot_microvm_filesystem_owner(&filesystem.owner_mode)?)
+        .with_limits(snapshot_microvm_filesystem_limits(&filesystem.limits_mode)?))
 }
 
 /// Parses the host identity of guest operations recorded in a snapshot
@@ -494,7 +506,19 @@ pub fn snapshot_microvm_filesystem_owner(
     match owner_mode {
         "" => Ok(openvmm_defs::microvm::MicrovmFilesystemOwner::Vmm),
         "caller" => Ok(openvmm_defs::microvm::MicrovmFilesystemOwner::Caller),
+        "passthrough" => Ok(openvmm_defs::microvm::MicrovmFilesystemOwner::Passthrough),
         mode => anyhow::bail!("snapshot filesystem owner mode '{mode}' is unsupported"),
+    }
+}
+
+/// Parses the fixed capacity preset recorded in a snapshot filesystem policy.
+pub fn snapshot_microvm_filesystem_limits(
+    limits_mode: &str,
+) -> anyhow::Result<openvmm_defs::microvm::MicrovmFilesystemLimits> {
+    match limits_mode {
+        "" => Ok(openvmm_defs::microvm::MicrovmFilesystemLimits::Default),
+        "workload" => Ok(openvmm_defs::microvm::MicrovmFilesystemLimits::Workload),
+        mode => anyhow::bail!("snapshot filesystem limits mode '{mode}' is unsupported"),
     }
 }
 

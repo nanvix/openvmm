@@ -313,6 +313,7 @@ option.
 | `DevicesConfig.virtiofs_config` | `--mount`, or `--mount-aggregate` with a `--mount-child` per `aggregate_children` entry |
 | `VirtioFs.denied_paths`, `allowed_paths`, and `writable_paths` | `--mount-deny`, `--mount-allow`, and `--mount-write` |
 | `VirtioFs.owner` | `--mount-owner` |
+| `VirtioFs.limits` | `--mount-limits` |
 | `DevicesConfig.microvm_sandbox_blocks` | `--microvm-sandbox-block` |
 | `MicrovmNetwork.address` | `--net` |
 | `MicrovmNetwork.profile` | `--network-profile` |
@@ -363,7 +364,7 @@ numbers, so that bindings generated from this fork's `vmservice.proto` also
 encode upstream's requests: `VMConfig.machine_profile` and `cpu_profile` take
 fields 23 and 24, `MemoryConfig.backing_file_path` field 10,
 `DevicesConfig.microvm_sandbox_blocks` and `microvm_network` fields 7 and 8,
-and `VirtioFs.guest_mount_target` to `aggregate_children` fields 5 to 11,
+and `VirtioFs.guest_mount_target` to `limits` fields 5 to 12,
 after upstream's `mount_options` and `windows_options` fields 3 and 4.
 Standard-machine requests reject these fields, and microVM attachments reject
 a non-empty `VirtioFs.mount_options` or any `windows_options` before opening
@@ -512,10 +513,11 @@ microVM slot. Set `tag` to `microvm` and `guest_mount_target` to an absolute
 Linux path, and supply either `root_path`, one host directory, or
 `aggregate_children`, several host directories or regular files.
 `read_write=false` selects the default read-only policy of a single
-directory, and the access-policy paths and `owner` apply as the command line's
-options do. Restoring an active attachment requires the exact same canonical
-roots, tag, guest target, access modes, policy paths, and owner, and the live
-roots must retain their saved identities. A snapshot captured with the slot
+directory, and the access-policy paths, `owner`, and `limits` apply as the
+command line's options do. Restoring an active attachment requires the
+exact same canonical roots, tag, guest target, access modes, policy paths,
+owner, and capacity preset, and the live roots must retain their saved
+identities. A snapshot captured with the slot
 dormant may omit the attachment or supply a new one, and only a platform
 snapshot an aggregate; after `ResumeVM`, the guest explicitly mounts tag
 `microvm`. The fixed device uses MMIO `0xd0001000`, IRQ 17, one request queue,

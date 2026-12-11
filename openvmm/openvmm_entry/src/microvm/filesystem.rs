@@ -958,12 +958,16 @@ pub(super) fn effective_microvm_filesystem(
     request: Option<MicrovmFilesystemRequest<'_>>,
     policy: MicrovmFilesystemPolicyPaths<'_>,
     owner: openvmm_defs::microvm::MicrovmFilesystemOwner,
+    limits: openvmm_defs::microvm::MicrovmFilesystemLimits,
     restore: Option<&openvmm_helpers::snapshot::microvm::SnapshotMachineContract>,
 ) -> anyhow::Result<Option<EffectiveMicrovmFilesystem>> {
+    let construct = |request| -> anyhow::Result<EffectiveMicrovmFilesystem> {
+        let mut filesystem = microvm_filesystem_from_request(request, policy, owner)?;
+        filesystem.config = filesystem.config.with_limits(limits);
+        Ok(filesystem)
+    };
     let Some(restore) = restore else {
-        return request
-            .map(|request| microvm_filesystem_from_request(request, policy, owner))
-            .transpose();
+        return request.map(construct).transpose();
     };
 
     validate_microvm_filesystem_slot(restore)?;
@@ -982,7 +986,7 @@ pub(super) fn effective_microvm_filesystem(
         // The snapshot's machine has only the dormant slot, whose device and
         // command line stay as captured whatever the restore binds to it, so
         // the restore builds the filesystem as a cold boot does.
-        return microvm_filesystem_from_request(request, policy, owner).map(Some);
+        return construct(request).map(Some);
     };
     let request =
         request.context("snapshot restore requires a fresh --mount attachment for fs:microvm0")?;
@@ -1021,7 +1025,13 @@ pub(super) fn effective_microvm_filesystem(
         owner.as_str(),
         config.owner.as_str()
     );
-    let effective = microvm_filesystem_from_request(request, policy, owner)?;
+    anyhow::ensure!(
+        limits == config.limits,
+        "restore-time --mount-limits {} does not match the snapshot contract ({})",
+        limits.as_str(),
+        config.limits.as_str()
+    );
+    let effective = construct(request)?;
     if config.is_aggregate() {
         anyhow::ensure!(
             effective
@@ -1053,6 +1063,10 @@ pub(super) fn effective_microvm_filesystem(
 }
 
 #[cfg(test)]
+#[path = "filesystem_disjoint_tests.rs"]
+mod disjoint_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::Options;
@@ -1082,6 +1096,7 @@ mod tests {
             requested.map(MicrovmFilesystemRequest::Single),
             policy,
             owner,
+            openvmm_defs::microvm::MicrovmFilesystemLimits::Default,
             restore,
         )
     }
@@ -1132,7 +1147,7 @@ mod tests {
 
     /// Builds the contract of a cold-booted machine with `filesystem`
     /// attached to the virtio-fs slot, or with a dormant slot.
-    fn effective_contract(
+    pub(super) fn effective_contract(
         filesystem: Option<&EffectiveMicrovmFilesystem>,
     ) -> openvmm_helpers::snapshot::microvm::SnapshotMachineContract {
         let slot = &openvmm_defs::microvm::MICROVM_FILESYSTEM_SLOTS[0];
@@ -1610,6 +1625,7 @@ mod tests {
                 writable: &options.microvm.microvm_mount_write,
             },
             VMM,
+            openvmm_defs::microvm::MicrovmFilesystemLimits::Default,
             restore,
         )?
         .context("the options request no filesystem")
@@ -2043,6 +2059,7 @@ mod tests {
                     writable: &options.microvm.microvm_mount_write,
                 },
                 owner,
+                openvmm_defs::microvm::MicrovmFilesystemLimits::Default,
                 contract,
             )
             .and_then(|filesystem| filesystem.context("the options request no filesystem"))

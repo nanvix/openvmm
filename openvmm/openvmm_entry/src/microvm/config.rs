@@ -122,6 +122,10 @@ impl<'a> MicrovmConfigBuilder<'a> {
                     openvmm_defs::microvm::MicrovmFilesystemOwner::Vmm,
                     Into::into,
                 ),
+                opt.microvm.microvm_mount_limits.map_or(
+                    openvmm_defs::microvm::MicrovmFilesystemLimits::Default,
+                    Into::into,
+                ),
                 restore_machine_contract,
             )?
         } else {
@@ -646,7 +650,8 @@ impl<'a> MicrovmConfigBuilder<'a> {
                                 }
                             })
                             .collect(),
-                        caller_identity: filesystem.config.owner.is_caller(),
+                        owner: filesystem_owner_mode(filesystem.config.owner),
+                        limits: filesystem_limits(filesystem.config.limits),
                     },
                 ),
                 Some(filesystem) => (
@@ -662,7 +667,8 @@ impl<'a> MicrovmConfigBuilder<'a> {
                         denied_paths: filesystem.config.denied_paths.clone(),
                         allowed_paths: filesystem.config.allowed_paths.clone(),
                         writable_paths: filesystem.config.writable_paths.clone(),
-                        caller_identity: filesystem.config.owner.is_caller(),
+                        owner: filesystem_owner_mode(filesystem.config.owner),
+                        limits: filesystem_limits(filesystem.config.limits),
                     },
                 ),
                 None => (
@@ -881,6 +887,29 @@ impl<'a> MicrovmConfigBuilder<'a> {
             ..std::mem::take(&mut self.resources)
         };
         Ok(())
+    }
+}
+
+fn filesystem_owner_mode(
+    owner: openvmm_defs::microvm::MicrovmFilesystemOwner,
+) -> virtio_resources::fs::microvm::MicrovmFsOwner {
+    use openvmm_defs::microvm::MicrovmFilesystemOwner;
+    use virtio_resources::fs::microvm::MicrovmFsOwner;
+    match owner {
+        MicrovmFilesystemOwner::Vmm => MicrovmFsOwner::Vmm,
+        MicrovmFilesystemOwner::Caller => MicrovmFsOwner::Caller,
+        MicrovmFilesystemOwner::Passthrough => MicrovmFsOwner::Passthrough,
+    }
+}
+
+fn filesystem_limits(
+    limits: openvmm_defs::microvm::MicrovmFilesystemLimits,
+) -> virtio_resources::fs::microvm::MicrovmFsLimits {
+    use openvmm_defs::microvm::MicrovmFilesystemLimits;
+    use virtio_resources::fs::microvm::MicrovmFsLimits;
+    match limits {
+        MicrovmFilesystemLimits::Default => MicrovmFsLimits::Default,
+        MicrovmFilesystemLimits::Workload => MicrovmFsLimits::Workload,
     }
 }
 
