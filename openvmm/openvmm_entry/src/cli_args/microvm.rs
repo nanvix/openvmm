@@ -33,6 +33,9 @@ pub enum MachineProfileCli {
 pub enum MicrovmNetworkProfileCli {
     /// Use the cross-platform user-mode Consomme NAT implementation.
     Portable,
+    /// Use one inherited TAP queue for a cold Linux/KVM microVM.
+    #[cfg(target_os = "linux")]
+    Tap,
 }
 
 /// Default action for one direction of microVM network traffic.
@@ -317,8 +320,22 @@ impl From<MicrovmNetworkProfileCli> for MicrovmNetworkProfile {
     fn from(value: MicrovmNetworkProfileCli) -> Self {
         match value {
             MicrovmNetworkProfileCli::Portable => Self::Portable,
+            #[cfg(target_os = "linux")]
+            MicrovmNetworkProfileCli::Tap => Self::Tap,
         }
     }
+}
+
+fn parse_microvm_tap_fd(value: &str) -> anyhow::Result<i32> {
+    anyhow::ensure!(
+        cfg!(target_os = "linux"),
+        "--net-tap-fd requires a Linux host"
+    );
+    let fd = value
+        .parse::<i32>()
+        .context("invalid inherited TAP file descriptor")?;
+    anyhow::ensure!(fd > 2, "--net-tap-fd must be greater than 2");
+    Ok(fd)
 }
 
 impl From<MicrovmNetworkActionCli> for net_backend_resources::egress::EgressAction {
@@ -509,9 +526,17 @@ pub struct MicrovmCli {
     #[clap(long, value_name = "PATH")]
     pub microvm_report: Option<PathBuf>,
 
-    /// Required host-network implementation contract for microVM `--net`.
+    /// Required host-network implementation contract for the microVM NIC.
     #[clap(long, value_enum, value_name = "PROFILE")]
     pub network_profile: Option<MicrovmNetworkProfileCli>,
+
+    /// Linux TAP descriptor inherited at process start; cold microVM only.
+    #[clap(long, value_name = "FD", value_parser = parse_microvm_tap_fd)]
+    pub net_tap_fd: Option<i32>,
+
+    /// Fixed nonzero unicast guest MAC for --network-profile tap.
+    #[clap(long, value_name = "MAC")]
+    pub net_mac: Option<net_backend_resources::mac_address::MacAddress>,
 
     /// Default action for connections initiated by the microVM guest.
     #[clap(long, value_enum, value_name = "ACTION")]
@@ -1010,6 +1035,8 @@ impl Options {
         if self.machine != MachineProfileCli::Microvm {
             anyhow::ensure!(
                 self.microvm.net_tap.is_none()
+                    && self.microvm.net_tap_fd.is_none()
+                    && self.microvm.net_mac.is_none()
                     && self.microvm.network_profile.is_none()
                     && self.microvm.network_egress.is_none()
                     && self.microvm.network_ingress.is_none()
@@ -1495,6 +1522,52 @@ impl Options {
                 && self.vmgs.is_none(),
             "microVM does not expose legacy NIC, MANA, graphics, TPM, watchdog, IMC, battery, or VMGS devices"
         );
+        let tap = self
+            .microvm
+            .network_profile
+            .map(MicrovmNetworkProfile::from)
+            == Some(MicrovmNetworkProfile::Tap);
+        if tap {
+            let fd = self
+                .microvm
+                .net_tap_fd
+                .context("--network-profile tap requires --net-tap-fd")?;
+            anyhow::ensure!(fd > 2, "--net-tap-fd must be greater than 2");
+            openvmm_defs::microvm::MicrovmTapNetworkConfig {
+                guest_mac: self
+                    .microvm
+                    .net_mac
+                    .context("--network-profile tap requires --net-mac")?,
+            }
+            .validate()?;
+            anyhow::ensure!(
+                self.net.is_empty() && self.microvm.net_tap.is_none(),
+                "--network-profile tap conflicts with --net and --net-tap"
+            );
+            anyhow::ensure!(
+                self.microvm.snapshot_destination.is_none() && self.restore_snapshot.is_none(),
+                "microVM TAP networking supports cold boot only; capture and restore are unsupported"
+            );
+            anyhow::ensure!(
+                self.microvm.network_egress.is_none()
+                    && self.microvm.network_ingress.is_none()
+                    && self.microvm.allow_host.is_empty()
+                    && self.microvm.block_host.is_empty()
+                    && self.microvm.allow_endpoint.is_empty()
+                    && self.microvm.network_egress_allow.is_empty()
+                    && self.microvm.network_egress_deny.is_empty()
+                    && self.microvm.host_loopback.is_none()
+                    && self.microvm.network_proxy.is_none()
+                    && self.microvm.host_loopback_forward.is_empty()
+                    && !self.microvm.restore_network_policy,
+                "microVM TAP networking does not support Consomme network policy or restore options"
+            );
+        } else {
+            anyhow::ensure!(
+                self.microvm.net_tap_fd.is_none() && self.microvm.net_mac.is_none(),
+                "--net-tap-fd and --net-mac require --network-profile tap"
+            );
+        }
         anyhow::ensure!(
             self.net.len() <= 1,
             "microVM permits at most one virtio-net device"
@@ -1505,7 +1578,7 @@ impl Options {
             "microVM --net requires --network-profile portable"
         );
         anyhow::ensure!(
-            self.microvm.network_profile.is_none()
+            self.microvm.network_profile != Some(MicrovmNetworkProfileCli::Portable)
                 || !self.net.is_empty()
                 || self.restore_snapshot.is_some(),
             "--network-profile portable requires --net or --restore-snapshot"

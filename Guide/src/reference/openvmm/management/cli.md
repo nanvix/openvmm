@@ -120,7 +120,7 @@ describes the source definitions.
   the gateway; network, broadcast, and gateway addresses cannot be assigned
   to the guest. Guest and gateway MAC addresses are derived as
   `52:54:00:<second>:<third>:<fourth>` from their IPv4 addresses. Networking
-  requires the only supported capability profile, `--network-profile portable`;
+  with `--net` requires `--network-profile portable`;
   omitting it rejects the command before OpenVMM opens host resources.
 
   The NIC is dual-stack. Its IPv6 identity embeds the IPv4 identity in the
@@ -140,8 +140,9 @@ describes the source definitions.
 
   `portable` uses an in-process Consomme endpoint on Linux/KVM, Linux/MSHV,
   and Windows/WHP. It needs no TAP, root access, driver, or host network
-  configuration. `--net-tap` is incompatible and is rejected before any
-  endpoint or host resource is created. The gateway provides DNS over UDP and
+  configuration. Named `--net-tap` is not supported in microVM mode; use
+  `--net-tap-fd` with the separate `tap` profile for an inherited descriptor.
+  The gateway provides DNS over UDP and
   TCP, ICMP echo, and outbound TCP/UDP through ordinary host sockets, over IPv4
   and IPv6. The IPv6 gateway answers Neighbor Discovery and echo requests
   itself; ICMPv6 to other destinations is not relayed, and IPv6 destinations
@@ -278,6 +279,40 @@ describes the source definitions.
   sockets and NAT flow tables are not serialized. The capture
   protocol does not retain pre-capture endpoint completions; restored guest
   software must establish new host-side flows.
+* `--network-profile tap --net-tap-fd <FD> --net-mac <MAC>`: On Linux/KVM,
+  attach one cold-plugged TAP NIC at MMIO `0xd0000000`, IRQ 16. The MAC must
+  be nonzero and unicast. The descriptor must be greater than 2, inherited at
+  process start with close-on-exec clear, and owned by no other in-process
+  code. The host creates and configures the TAP before launching OpenVMM;
+  OpenVMM does not open a TAP by name or need `CAP_NET_ADMIN` for this path.
+
+  ```bash
+  openvmm --machine microvm --hypervisor kvm \
+    --kernel path/to/vmlinux --initrd path/to/initramfs.cpio.gz \
+    --network-profile tap --net-tap-fd <FD> --net-mac <MAC>
+  ```
+
+  Use a single-queue TAP configured with `IFF_TAP | IFF_NO_PI | IFF_VNET_HDR`
+  before handoff. Linux aliases `IFF_NOFILTER` and `IFF_NO_PI` in its flag
+  readback for an unfiltered queue, so OpenVMM cannot independently prove
+  that such a descriptor disables packet information. The creator must
+  verify the descriptor-bound TAP identity (`kind=tun`) and `TYPE=TAP`,
+  `PI=0`, `VNET_HDR=1`, `MULTI_QUEUE=0` in its creation namespace before
+  each handoff, retaining the attached descriptor and failing closed on
+  unverifiable values. See the [inherited TAP contract](https://openvmm.dev/rustdoc/net_tap/tap/fn.duplicate_inherited_microvm_tap_fd.html).
+
+  OpenVMM duplicates the inherited descriptor once, marks the original
+  close-on-exec without owning or closing it, and retains the original until
+  process exit. Only the owned duplicate reaches the NIC. Later in-process
+  reuse clones the retained owned descriptor instead of claiming the
+  inherited descriptor again.
+
+  This profile has one queue, the fixed MAC/version-1 virtio feature mask,
+  no receive GSO, and no snapshot capture or restore support. It emits no
+  `virtnet_*` address, DNS, or ingress tokens: configure the guest network and
+  host routing externally. `--net`, named `--net-tap`, and the Consomme
+  egress, ingress, host-loopback, proxy, and restore-policy flags conflict
+  with this profile. `portable` networking and its snapshots are unchanged.
 * `--mount <GUEST_TARGET,HOST_PATH[,ro|rw]>`: With `--machine microvm`, attach
   one no-DAX HostFs device at MMIO `0xd0001000`, IRQ 17, with tag `microvm`.
   `--mount` may appear once. The default mode is read-only; `rw` must be

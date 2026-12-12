@@ -67,6 +67,7 @@ impl From<MicrovmConfig> for MicrovmManifest {
     fn from(config: MicrovmConfig) -> Self {
         let MicrovmConfig {
             network: _,
+            tap_network: _,
             filesystems: _,
             sandbox_blocks,
             filesystem_bootstrap: _,

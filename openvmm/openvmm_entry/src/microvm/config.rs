@@ -21,6 +21,8 @@ use super::network::effective_microvm_network;
 use super::network::microvm_ingress;
 use super::network::microvm_network_endpoint;
 use super::network::microvm_restore_network;
+#[cfg(target_os = "linux")]
+use super::network::microvm_tap_network_device;
 use super::output::MicrovmOutputDrain;
 use super::output::OutputCompletion;
 use super::output::RelayDrain;
@@ -142,6 +144,7 @@ impl<'a> MicrovmConfigBuilder<'a> {
         }
         let gateway_dns = network
             .as_ref()
+            .and_then(EffectiveMicrovmNetwork::portable)
             .and_then(|network| network.policy.gateway_dns_server());
 
         if active
@@ -203,9 +206,10 @@ impl<'a> MicrovmConfigBuilder<'a> {
             control_console_attachment: control_console
                 .as_ref()
                 .map(|(_, _, attachment)| attachment.clone()),
-            network_attachment: network.as_ref().map(|network| network.attachment.clone()),
+            network_attachment: network.as_ref().map(|network| network.attachment().clone()),
             egress_policy: network
                 .as_ref()
+                .and_then(EffectiveMicrovmNetwork::portable)
                 .map(|network| network.contract_policy.clone()),
             filesystem: filesystem
                 .as_ref()
@@ -462,6 +466,7 @@ impl<'a> MicrovmConfigBuilder<'a> {
                 let network = self
                     .network
                     .as_ref()
+                    .and_then(EffectiveMicrovmNetwork::portable)
                     .context("a restore that replaces the network policy requires a NIC")?;
                 Some(microvm_restore_network(&network.policy))
             } else {
@@ -583,7 +588,11 @@ impl<'a> MicrovmConfigBuilder<'a> {
         &mut self,
         add_virtio_device: &mut impl FnMut(VirtioBusCli, Resource<VirtioDeviceHandle>),
     ) -> anyhow::Result<()> {
-        if let Some(network) = self.network.as_ref() {
+        if let Some(network) = self
+            .network
+            .as_ref()
+            .and_then(EffectiveMicrovmNetwork::portable)
+        {
             let config = &network.config;
             let endpoint = microvm_network_endpoint(
                 config,
@@ -609,6 +618,17 @@ impl<'a> MicrovmConfigBuilder<'a> {
                     effective_features: Some(openvmm_defs::microvm::MICROVM_VIRTIO_NET_FEATURES),
                 }
                 .into_resource(),
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(EffectiveMicrovmNetwork::Tap { config, fd, .. }) = self.network.as_mut() {
+            let fd = fd
+                .take()
+                .context("microVM TAP descriptor has already been consumed")?;
+            add_virtio_device(
+                VirtioBusCli::Mmio,
+                microvm_tap_network_device(config, fd).into_resource(),
             );
         }
 
@@ -761,7 +781,16 @@ impl<'a> MicrovmConfigBuilder<'a> {
                 ));
             }
         }
-        cfg.microvm.network = self.network.as_ref().map(|network| network.config.clone());
+        cfg.microvm.network = self
+            .network
+            .as_ref()
+            .and_then(EffectiveMicrovmNetwork::portable)
+            .map(|network| network.config.clone());
+        cfg.microvm.tap_network = self
+            .network
+            .as_ref()
+            .and_then(EffectiveMicrovmNetwork::tap_config)
+            .cloned();
         let microvm_filesystems = self
             .filesystem
             .iter()
@@ -851,6 +880,7 @@ impl<'a> MicrovmConfigBuilder<'a> {
             let ingress = self
                 .network
                 .as_ref()
+                .and_then(EffectiveMicrovmNetwork::portable)
                 .and_then(|network| microvm_ingress(&network.policy));
             let network = cfg
                 .microvm
@@ -870,14 +900,18 @@ impl<'a> MicrovmConfigBuilder<'a> {
                 cmdline.push_str("nvx_snapshot_tier=");
                 cmdline.push_str(snapshot_tier.manifest_name());
             }
-            openvmm_defs::microvm::append_microvm_virtio_discovery(
-                cmdline,
-                network,
-                &cfg.microvm.filesystems,
-                has_console,
-                has_control_console,
-                &cfg.microvm.sandbox_blocks,
-            )?;
+            if cfg.microvm.tap_network.is_some() {
+                openvmm_defs::microvm::append_microvm_tap_virtio_discovery(cfg)?;
+            } else {
+                openvmm_defs::microvm::append_microvm_virtio_discovery(
+                    cmdline,
+                    network,
+                    &cfg.microvm.filesystems,
+                    has_console,
+                    has_control_console,
+                    &cfg.microvm.sandbox_blocks,
+                )?;
+            }
         }
         openvmm_defs::microvm::validate_machine_config(cfg, requested_hypervisor)?;
 
@@ -1004,6 +1038,10 @@ fn build_effective_microvm_command_line(
     }
     Ok(cmdline)
 }
+
+#[cfg(test)]
+#[path = "network_tap_tests.rs"]
+mod tap_tests;
 
 #[cfg(test)]
 mod tests {
