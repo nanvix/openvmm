@@ -320,7 +320,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             fast_path::set_msr_policy(&self.partition, fast_paths)?;
         }
         let mut vps = Vec::new();
-        let mut hypercall_page_vp = None;
+        let mut bsp = None;
         for vp_info in topology.vps_arch() {
             let index = vp_info.base.vp_index.index();
             let vp = self.partition.create_vp(index)?;
@@ -334,17 +334,16 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             let vp_hv = hv.as_ref().map(|hv| hv.add_vp(vp_info.base.vp_index));
             let apic = apic::ApicState::new(&apics, &vp_info, vmtime, &caps, vp_hv, self.stage_b)?;
             let vp = Arc::new(Mutex::new(vp));
-            if vp_info.base.vp_index == VpIndex::BSP
-                && fast_paths.0 & FastPaths::HYPERCALL_PAGE.0 != 0
-            {
-                hypercall_page_vp = Some(vp.clone());
+            if vp_info.base.vp_index == VpIndex::BSP && fast_paths.0 & fast_path::STATEFUL.0 != 0 {
+                bsp = Some(vp.clone());
             }
             vps.push((vp, apic));
         }
         self.partition.finalize()?;
 
         let inner = Arc::new(HvPartitionInner {
-            hypercall_page_vp,
+            bsp,
+            fast_paths,
             partition: self.partition,
             stage_b: self.stage_b,
             apic_ids: topology.vps_arch().map(|vp| vp.apic_id).collect(),
@@ -382,10 +381,13 @@ pub struct HvPartition {
 
 #[derive(Inspect)]
 struct HvPartitionInner {
-    /// The BSP, for the partition-wide page registers, only if hv owns both MSRs. Dropped before
-    /// the partition.
+    /// The BSP, for the partition-wide registers of the fast paths whose state hv keeps
+    /// (`fast_path::STATEFUL`), if the partition has any of them. Dropped before the partition.
     #[inspect(skip)]
-    hypercall_page_vp: Option<Arc<Mutex<libhv::Vp>>>,
+    bsp: Option<Arc<Mutex<libhv::Vp>>>,
+    /// The fast paths whose synthetic MSRs hv handles for the partition (`fast_path`).
+    #[inspect(hex, with = "|paths| paths.0")]
+    fast_paths: FastPaths,
     #[inspect(rename = "hv_partition_id", with = "|partition| partition.id().0")]
     partition: libhv::Partition,
     /// hv keeps the VPs' APICs (stage B), which take the VMM's interrupts.
@@ -465,13 +467,15 @@ impl virt::PartitionAccessState for HvPartition {
 }
 
 impl HvPartition {
-    fn hypercall_page_vp(&self) -> Result<MutexGuard<'_, libhv::Vp>, Error> {
-        self.inner
-            .hypercall_page_vp
-            .as_ref()
-            .ok_or(Error::NotSupported)?
-            .try_lock()
-            .ok_or(Error::BspBusy)
+    /// The BSP, idle, for the partition-wide registers of fast path `path`, which hv keeps only for
+    /// a partition that has the fast path. Callers stop the BSP first: while it runs, or while its
+    /// own state is accessed, this fails with `BspBusy` rather than wait.
+    fn fast_path_vp(&self, path: FastPaths) -> Result<MutexGuard<'_, libhv::Vp>, Error> {
+        if self.inner.fast_paths.0 & path.0 == 0 {
+            return Err(Error::NotSupported);
+        }
+        let bsp = self.inner.bsp.as_ref().ok_or(Error::NotSupported)?;
+        bsp.try_lock().ok_or(Error::BspBusy)
     }
 }
 
@@ -487,33 +491,40 @@ impl virt::x86::vm::AccessVmState for &HvPartition {
     }
 
     fn hypercall(&mut self) -> Result<virt::x86::vm::HypercallMsrs, Error> {
-        state::get_register_state(&*self.hypercall_page_vp()?)
+        state::get_register_state(&*self.fast_path_vp(FastPaths::HYPERCALL_PAGE)?)
     }
 
     fn set_hypercall(&mut self, value: &virt::x86::vm::HypercallMsrs) -> Result<(), Error> {
-        state::set_register_state(&*self.hypercall_page_vp()?, value)
+        state::set_register_state(&*self.fast_path_vp(FastPaths::HYPERCALL_PAGE)?, value)
     }
 
-    // Neither reference time nor the reference TSC page's MSR is saved yet, so saving a partition
-    // with the HV#1 interface fails here. With fast path 4, the page's MSR is hv's, and the
-    // emulator's copy of it stays at its reset value.
+    // Reference time follows the guest's TSC, in hv's counter and page as in the HV#1 interface's
+    // (`hv1`), so the interface's reference time is the partition's, whichever answers the guest.
     fn reftime(&mut self) -> Result<virt::x86::vm::ReferenceTime, Error> {
-        Err(Error::NotSupported)
+        let hv = self.inner.hv.as_ref().ok_or(Error::NotSupported)?;
+        let value = hv.global.ref_time_source().now().ref_time;
+        Ok(virt::x86::vm::ReferenceTime { value })
     }
 
+    // Nothing holds reference time apart from the TSC: a restore sets each VP's TSC after the
+    // partition's state, which sets the partition's TSC offset, and so carries the counter, in hv
+    // and in the interface alike.
     fn set_reftime(&mut self, _value: &virt::x86::vm::ReferenceTime) -> Result<(), Error> {
-        Err(Error::NotSupported)
+        self.inner.hv.as_ref().ok_or(Error::NotSupported)?;
+        Ok(())
     }
 
+    // hv keeps the page's MSR with fast path 4, and the emulator's copy stays at its reset value.
+    // Without the fast path, the emulator's MSR isn't saved yet.
     fn reference_tsc_page(&mut self) -> Result<virt::x86::vm::ReferenceTscPage, Error> {
-        Err(Error::NotSupported)
+        state::get_register_state(&*self.fast_path_vp(FastPaths::REFERENCE_TIME)?)
     }
 
     fn set_reference_tsc_page(
         &mut self,
-        _value: &virt::x86::vm::ReferenceTscPage,
+        value: &virt::x86::vm::ReferenceTscPage,
     ) -> Result<(), Error> {
-        Err(Error::NotSupported)
+        state::set_register_state(&*self.fast_path_vp(FastPaths::REFERENCE_TIME)?, value)
     }
 }
 

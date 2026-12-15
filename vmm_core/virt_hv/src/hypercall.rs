@@ -14,6 +14,7 @@ use crate::vp::VpAccess;
 use hv1_hypercall::X64HypercallRegister;
 use hvdef::Vtl;
 use hvdef::hypercall::MsrHypercallContents;
+use libhv::hv_abi::discovery::FastPaths;
 use libhv::hv_abi::message::ExecutionState;
 use libhv::hv_abi::message::InterceptHeader;
 use libhv::hv_abi::run_page::RegisterPage;
@@ -37,7 +38,7 @@ impl VpAccess<'_> {
     /// Whether the VMM can dispatch this forwarded call. When hv owns the page, it has already
     /// checked its enable bit; the emulator never saw the guest's MSR write.
     pub(crate) fn forwarded_page_enabled(&self) -> bool {
-        if self.partition.hypercall_page_vp.is_some() {
+        if self.partition.fast_paths.0 & FastPaths::HYPERCALL_PAGE.0 != 0 {
             return true;
         }
         self.apic.hv.as_ref().is_some_and(|hv| {
