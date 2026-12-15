@@ -1,12 +1,13 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-//! A child's MSRs outside its partition's MSR policy, which exit to the VMM. hv answers the MSRs
-//! whose state it switches itself (hv-abi's `HANDLEABLE_MSRS`), which a new child's policy holds,
-//! so these are the others:
+//! A child's MSRs outside its partition's MSR policy, which exit to the VMM. hv answers the MSRs in
+//! the policy itself: those whose state it switches (hv-abi's `HANDLEABLE_MSRS` outside the
+//! hypervisor range), which a new child's policy holds, and the synthetic MSRs of the fast paths
+//! that the backend takes (`fast_path`). So these are the others:
 //! - the APIC's, which the VMM's APIC answers;
 //! - the MTRRs, which hv keeps in the VP's registers;
-//! - the HV#1 interface's synthetic MSRs, if the partition has the interface;
+//! - the HV#1 interface's other synthetic MSRs, if the partition has the interface;
 //! - those of the features that the CPUID policy offers but hv doesn't answer, and those that
 //!   Linux reads on any Intel CPU, which the VMM answers as OpenHCL does for its guests:
 //!   `IA32_MISC_ENABLE`, a locked `IA32_FEATURE_CONTROL`, machine checks without banks, microcode

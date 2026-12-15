@@ -17,6 +17,7 @@ mod apic;
 mod cpuid;
 mod emulate;
 mod exit;
+mod fast_path;
 mod hv1;
 mod hypercall;
 mod kick;
@@ -308,6 +309,16 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             .x2apic_capable(caps.x2apic)
             .hyperv_enlightenments(hv1)
             .build();
+        // hv handles the synthetic MSRs of the fast paths that it reports and the backend takes,
+        // for a child with the HV#1 interface.
+        let fast_paths = if hv1 {
+            fast_path::chosen(self.info.fast_paths)
+        } else {
+            FastPaths::default()
+        };
+        if fast_paths != FastPaths::default() {
+            fast_path::set_msr_policy(&self.partition, fast_paths)?;
+        }
         let mut vps = Vec::new();
         let mut hypercall_page_vp = None;
         for vp_info in topology.vps_arch() {
@@ -324,10 +335,8 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             let apic = apic::ApicState::new(&apics, &vp_info, vmtime, &caps, vp_hv, self.stage_b)?;
             let vp = Arc::new(Mutex::new(vp));
             if vp_info.base.vp_index == VpIndex::BSP
-                && hv1
-                && self.info.fast_paths.0 & FastPaths::HYPERCALL_PAGE.0 != 0
+                && fast_paths.0 & FastPaths::HYPERCALL_PAGE.0 != 0
             {
-                hypercall::set_page_policy(&self.partition)?;
                 hypercall_page_vp = Some(vp.clone());
             }
             vps.push((vp, apic));
@@ -485,6 +494,9 @@ impl virt::x86::vm::AccessVmState for &HvPartition {
         state::set_register_state(&*self.hypercall_page_vp()?, value)
     }
 
+    // Neither reference time nor the reference TSC page's MSR is saved yet, so saving a partition
+    // with the HV#1 interface fails here. With fast path 4, the page's MSR is hv's, and the
+    // emulator's copy of it stays at its reset value.
     fn reftime(&mut self) -> Result<virt::x86::vm::ReferenceTime, Error> {
         Err(Error::NotSupported)
     }

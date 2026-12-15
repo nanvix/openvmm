@@ -3,7 +3,10 @@
 
 //! The HV#1 interface for a partition that has it (OpenVMM's `--hv`): its CPUID leaves,
 //! synthetic MSRs, reference time, and synthetic interrupt controller (SynIC). The VMM uses
-//! `hv1_emulator`, except for the hypercall page and its two MSRs when hv offers fast path 0.
+//! `hv1_emulator`, except for the synthetic MSRs of the fast paths that hv offers, which hv answers
+//! for the partition (`fast_path`): the hypercall page's two, with the page (fast path 0), the VP
+//! index and the TSC's frequency (fast path 3), and the reference counter and the reference TSC
+//! page's MSR, with the page (fast path 4).
 //!
 //! The interface offers what the VMM emulates so far: the hypercall page, with `HvPostMessage`
 //! and `HvSignalEvent`, the VP index, the reference counter and the reference TSC page, the TSC's
@@ -14,8 +17,9 @@
 //!
 //! The reference time is the guest's TSC, the root's plus the partition's TSC offset (hv's
 //! `docs/abi.md`), in 100 ns units, as the reference TSC page has the guest compute it: so the
-//! guest reads it from the page without an exit, and the reference counter, which reads through
-//! an exit, and the synthetic timers agree with the page.
+//! guest reads it from the page without an exit, and the reference counter and the synthetic
+//! timers agree with the page. hv computes the counter alike for fast path 4, from the same TSC,
+//! offset and frequency, so the counter reads the same whichever answers it.
 //!
 //! By default, a periodic synthetic timer expires at the period that the guest programs. A VMM
 //! sets a floor, a shortest period, only for a host whose exits are slow
