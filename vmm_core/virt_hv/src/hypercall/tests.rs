@@ -318,31 +318,6 @@ async fn raises_ud_outside_the_interfaces_rules(driver: DefaultDriver) {
     }
 }
 
-#[async_test]
-async fn opts_only_hv1_children_into_the_advertised_page(driver: DefaultDriver) {
-    for (hv1, paths, owns_page) in [
-        (true, FastPaths::default(), false),
-        (false, FastPaths::HYPERCALL_PAGE, false),
-        (true, FastPaths::HYPERCALL_PAGE, true),
-    ] {
-        let (fake, id, partition, _binder) = one_vp_with_paths(&driver, hv1, paths).await;
-        let ranges = fake.msr_policy(id);
-        let holds = |msr| ranges.iter().any(|r| (r.first..=r.last).contains(&msr));
-        assert_eq!(holds(hvdef::HV_X64_MSR_GUEST_OS_ID), owns_page);
-        assert_eq!(holds(HYPERCALL), owns_page);
-        assert!(holds(0x277)); // IA32_PAT, in the default policy.
-        assert!(fake.hypercall_policy(id).is_empty());
-        if !owns_page {
-            let mut state = partition.access_state(Vtl::Vtl0);
-            assert!(matches!(state.hypercall(), Err(crate::Error::NotSupported)));
-            assert!(matches!(
-                state.set_hypercall(&HypercallMsrs::default()),
-                Err(crate::Error::NotSupported)
-            ));
-        }
-    }
-}
-
 // hv forwards this call after checking its own enabled page. No WRMSR reached the emulator.
 #[async_test]
 async fn dispatches_a_call_forwarded_by_the_page_owner(driver: DefaultDriver) {

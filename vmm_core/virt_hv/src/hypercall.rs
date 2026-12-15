@@ -16,34 +16,10 @@ use hvdef::Vtl;
 use hvdef::hypercall::MsrHypercallContents;
 use libhv::hv_abi::message::ExecutionState;
 use libhv::hv_abi::message::InterceptHeader;
-use libhv::hv_abi::policy::HANDLEABLE_MSRS;
-use libhv::hv_abi::policy::HYPERVISOR_MSRS;
-use libhv::hv_abi::policy::MSR_GUEST_OS_ID;
-use libhv::hv_abi::policy::MSR_HYPERCALL;
-use libhv::hv_abi::policy::MsrRange;
 use libhv::hv_abi::run_page::RegisterPage;
 
 /// The L bit, 64-bit code, in a segment's attributes.
 const SEGMENT_LONG: u16 = 1 << 13;
-
-/// `SetMsrPolicy` replaces the default policy. Keep its non-synthetic MSRs, and opt into
-/// precisely the page's two MSRs, not the calls or MSRs of any other fast path.
-pub(crate) fn set_page_policy(partition: &libhv::Partition) -> libhv::Result<()> {
-    let synthetic = HYPERVISOR_MSRS.first..=HYPERVISOR_MSRS.last;
-    let mut ranges: Vec<_> = HANDLEABLE_MSRS
-        .into_iter()
-        .filter(|msr| !synthetic.contains(msr))
-        .map(|msr| MsrRange {
-            first: msr,
-            last: msr,
-        })
-        .collect();
-    ranges.push(MsrRange {
-        first: MSR_GUEST_OS_ID,
-        last: MSR_HYPERCALL,
-    });
-    partition.set_msr_policy(&ranges)
-}
 
 /// A hypercall exit, which the hypercall dispatcher handles on the VP's register page.
 pub(crate) struct HypercallExit<'a, 'b> {
