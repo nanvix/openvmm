@@ -318,6 +318,25 @@ async fn raises_ud_outside_the_interfaces_rules(driver: DefaultDriver) {
     }
 }
 
+// Test: With the HV#1 interface, on a fake hv whose only fast path is reference time, which keeps
+//       the BSP for the reference TSC page's MSR but leaves the hypercall page to the emulator,
+//       have VP 0 make a hypercall with VMCALL at 1000h before the guest enables its page.
+// Expected: The VMCALL raises #UD, as the emulator's disabled page says, and RIP stays.
+#[async_test]
+async fn checks_the_emulators_page_without_fast_path_0(driver: DefaultDriver) {
+    let (fake, id, _partition, mut binder) =
+        one_vp_with_paths(&driver, true, FastPaths::REFERENCE_TIME).await;
+    let mut processor = binder.access();
+    let registers = &mut processor.vp.run_page().registers;
+    registers.rip = 0x1000;
+    registers.dirty |= RegisterPage::DIRTY_INSTRUCTION_POINTER;
+    processor.vp.run_page().control.message = vmcall(0);
+    processor.handle_exit(&Pic::default()).await.unwrap();
+    assert_eq!(processor.vp.run_page().registers.rip, 0x1000);
+    let ud = PendingException::PENDING | 6 << PendingException::VECTOR_SHIFT;
+    assert_eq!(fake.register(id, 0, RegisterName::PENDING_EVENT0.0), ud);
+}
+
 // hv forwards this call after checking its own enabled page. No WRMSR reached the emulator.
 #[async_test]
 async fn dispatches_a_call_forwarded_by_the_page_owner(driver: DefaultDriver) {

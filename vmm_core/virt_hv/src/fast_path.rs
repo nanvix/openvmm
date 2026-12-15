@@ -22,6 +22,12 @@ use libhv::hv_abi::policy::MsrRange;
 const BACKEND: FastPaths =
     FastPaths(FastPaths::HYPERCALL_PAGE.0 | FastPaths::VP_INDEX.0 | FastPaths::REFERENCE_TIME.0);
 
+/// The fast paths of the backend's whose state hv keeps, in partition-wide registers that the VMM
+/// reads and writes through the BSP while it's idle: the hypercall page's two MSRs, and the
+/// reference TSC page's. The VP index keeps none.
+pub(crate) const STATEFUL: FastPaths =
+    FastPaths(FastPaths::HYPERCALL_PAGE.0 | FastPaths::REFERENCE_TIME.0);
+
 /// The fast paths that a child with the HV#1 interface gets: those that hv reports, `reported`,
 /// that the backend takes.
 pub(crate) fn chosen(reported: FastPaths) -> FastPaths {

@@ -11,18 +11,28 @@ use hvdef::Vtl;
 use libhv::hv_abi::discovery::FastPaths;
 use libhv::hv_abi::policy::HANDLEABLE_MSRS;
 use libhv::hv_abi::policy::HYPERVISOR_MSRS;
+use libhv::hv_abi::register::RegisterName;
 use libhv_fake::FakeHv;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 use std::collections::BTreeSet;
+use virt::BindProcessor;
+use virt::CpuidLeaf;
 use virt::HvConfig;
 use virt::PartitionAccessState;
+use virt::Processor;
 use virt::VpIndex;
 use virt::x86::vm::AccessVmState;
 use virt::x86::vm::HypercallMsrs;
+use virt::x86::vm::ReferenceTime;
 use virt::x86::vm::ReferenceTscPage;
+use virt::x86::vp;
+use virt::x86::vp::AccessVpState;
 use vm_topology::processor::ProcessorTopology;
 use vm_topology::processor::TopologyBuilder;
+
+/// The hypervisor-present bit, CPUID.01H:ECX bit 31.
+const HYPERVISOR: u32 = 1 << 31;
 
 /// The fast paths' synthetic MSRs, as the TLFS numbers them: the hypercall page's,
 /// `HV_X64_MSR_GUEST_OS_ID` and `HV_X64_MSR_HYPERCALL`; the VP index's, `HV_X64_MSR_VP_INDEX` and
@@ -35,8 +45,9 @@ const TSC_FREQUENCY: u32 = 0x4000_0022;
 const TIME_REF_COUNT: u32 = 0x4000_0020;
 const REFERENCE_TSC: u32 = 0x4000_0021;
 
-/// A partition with `topology`, with the HV#1 interface if `hv1`, on a fake hv that reports the
-/// fast paths `paths`, with the fake and the partition's ID there.
+/// A partition with `topology`, with the HV#1 interface if `hv1`, whose VMM leaves then set the
+/// hypervisor bit, as OpenVMM's do for it, on a fake hv that reports the fast paths `paths`, with
+/// the fake and the partition's ID there.
 async fn partition_on(
     driver: &DefaultDriver,
     topology: &ProcessorTopology,
@@ -49,7 +60,10 @@ async fn partition_on(
         allow_device_assignment: false,
         vtl2: None,
     });
-    let (partition, binders) = build_with(driver, &fake, topology, &[], hv_config)
+    let hypervisor = [0, 0, HYPERVISOR, 0];
+    let leaves = [CpuidLeaf::new(1, hypervisor).masked(hypervisor)];
+    let leaves = if hv1 { &leaves[..] } else { &[] };
+    let (partition, binders) = build_with(driver, &fake, topology, leaves, hv_config)
         .await
         .unwrap();
     let [id] = fake.partitions()[..] else {
@@ -60,15 +74,15 @@ async fn partition_on(
 
 // Test: Build one-VP partitions, with the HV#1 interface and without, on fake hvs that report
 //       no fast path; each of the backend's three alone; the hypercall page and the VP index, as hv
-//       reports them where the TSC runs at 10 MHz or slower; and those three with the remote
-//       flush, which the backend doesn't take yet.
+//       reports them where the TSC runs at 10 MHz or slower; and every bit, those of the remote
+//       flush and of any later fast path among them, which the backend doesn't take.
 // Expected: With the interface, the MSR policy holds every MSR that hv can handle outside the
 //       hypervisor range, and exactly the synthetic MSRs of the reported fast paths that the
 //       backend takes: GUEST_OS_ID and HYPERCALL for the hypercall page, VP_INDEX and
 //       TSC_FREQUENCY for the VP index, and TIME_REF_COUNT and REFERENCE_TSC for reference time.
 //       Without the interface, it holds none of them. The hypercall policy stays empty. The
-//       hypercall MSRs' state is hv's only with the hypercall page, and the reference TSC page's
-//       isn't saved yet, even where hv keeps it.
+//       partition's state holds hv's registers for the hypercall page's MSRs only with the
+//       hypercall page, and for the reference TSC page's MSR only with reference time.
 #[async_test]
 async fn opts_hv1_children_into_the_fast_paths_that_hv_reports(driver: DefaultDriver) {
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
@@ -77,7 +91,7 @@ async fn opts_hv1_children_into_the_fast_paths_that_hv_reports(driver: DefaultDr
         FastPaths::VP_INDEX,
         FastPaths::REFERENCE_TIME,
     );
-    let all = FastPaths(page.0 | FastPaths::REMOTE_FLUSH.0 | index.0 | time.0);
+    let every = FastPaths(u32::MAX);
     let cases: [(bool, FastPaths, &[u32]); 7] = [
         (true, FastPaths::default(), &[]),
         (true, page, &[GUEST_OS_ID, HYPERCALL]),
@@ -90,7 +104,7 @@ async fn opts_hv1_children_into_the_fast_paths_that_hv_reports(driver: DefaultDr
         ),
         (
             true,
-            all,
+            every,
             &[
                 GUEST_OS_ID,
                 HYPERCALL,
@@ -100,7 +114,7 @@ async fn opts_hv1_children_into_the_fast_paths_that_hv_reports(driver: DefaultDr
                 REFERENCE_TSC,
             ],
         ),
-        (false, all, &[]),
+        (false, every, &[]),
     ];
     let hypervisor = HYPERVISOR_MSRS.first..=HYPERVISOR_MSRS.last;
     for (hv1, paths, synthetic) in cases {
@@ -116,21 +130,30 @@ async fn opts_hv1_children_into_the_fast_paths_that_hv_reports(driver: DefaultDr
         assert!(fake.hypercall_policy(id).is_empty());
 
         let mut state = partition.access_state(Vtl::Vtl0);
-        if !synthetic.contains(&HYPERCALL) {
+        if synthetic.contains(&HYPERCALL) {
+            assert_eq!(state.hypercall().unwrap(), HypercallMsrs::default());
+        } else {
             assert!(matches!(state.hypercall(), Err(crate::Error::NotSupported)));
             assert!(matches!(
                 state.set_hypercall(&HypercallMsrs::default()),
                 Err(crate::Error::NotSupported)
             ));
         }
-        assert!(matches!(
-            state.reference_tsc_page(),
-            Err(crate::Error::NotSupported)
-        ));
-        assert!(matches!(
-            state.set_reference_tsc_page(&ReferenceTscPage::default()),
-            Err(crate::Error::NotSupported)
-        ));
+        if synthetic.contains(&REFERENCE_TSC) {
+            assert_eq!(
+                state.reference_tsc_page().unwrap(),
+                ReferenceTscPage::default()
+            );
+        } else {
+            assert!(matches!(
+                state.reference_tsc_page(),
+                Err(crate::Error::NotSupported)
+            ));
+            assert!(matches!(
+                state.set_reference_tsc_page(&ReferenceTscPage::default()),
+                Err(crate::Error::NotSupported)
+            ));
+        }
     }
 }
 
@@ -192,4 +215,71 @@ async fn keeps_reference_time_in_hv1_without_fast_path_4(driver: DefaultDriver) 
     // The fake's TSC runs at 1 GHz: 100 ticks to a unit.
     let counter = processor.read_msr(&dev, TIME_REF_COUNT);
     assert!(matches!(counter, Ok(time) if time == ROOT_TSC / 100));
+}
+
+// Test: Build a one-VP partition with the HV#1 interface on a fake hv that reports the hypercall
+//       page and reference time, and set its BSP's registers for the three MSRs that hv keeps, as
+//       the guest's writes leave them: the guest OS ID, a locked and disabled hypercall MSR, and a
+//       reference TSC MSR that names page 30h, disabled. Read the reference TSC MSR's state while
+//       the bound BSP's own state is accessed, and again once it isn't; then save the partition's
+//       state, and restore it into a second such partition.
+// Expected: The first read fails with BspBusy, rather than wait for the BSP, and the second reads
+//       the MSR from hv. The save holds every element of the partition's state, and the restore
+//       sets the three MSRs in hv, through the second partition's BSP.
+#[async_test]
+async fn saves_and_restores_hvs_msrs_through_the_bsp(driver: DefaultDriver) {
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let paths = FastPaths(FastPaths::HYPERCALL_PAGE.0 | FastPaths::REFERENCE_TIME.0);
+    let (_, _, source, mut binders) = partition_on(&driver, &topology, true, paths).await;
+    let names = [
+        RegisterName::GUEST_OS_ID,
+        RegisterName::HYPERCALL,
+        RegisterName::REFERENCE_TSC,
+    ];
+    let values: [u64; 3] = [0x8100_0000_0000_0042, 0x1_0002, 0x30_000];
+    let mut bound = binders[0].bind().unwrap();
+    let mut state = source.access_state(Vtl::Vtl0);
+    {
+        let active = bound.access_state(Vtl::Vtl0);
+        (active.vp)
+            .set_registers(&names, &values.map(u128::from))
+            .unwrap();
+        assert!(matches!(
+            state.reference_tsc_page(),
+            Err(crate::Error::BspBusy)
+        ));
+    }
+    let page = ReferenceTscPage {
+        tsc_reference_page: values[2],
+    };
+    assert_eq!(state.reference_tsc_page().unwrap(), page);
+    let saved = state.save_all().unwrap();
+
+    let (fake, id, target, _binders) = partition_on(&driver, &topology, true, paths).await;
+    target.access_state(Vtl::Vtl0).restore_all(&saved).unwrap();
+    for (name, value) in names.into_iter().zip(values) {
+        assert_eq!(fake.register(id, 0, name.0), u128::from(value));
+    }
+}
+
+// Test: Build a one-VP partition with the HV#1 interface on a fake hv that reports reference time.
+//       Read the partition's reference time; set the VP's TSC to twice the root's, as a restore
+//       does, and read it again; then set reference time to 0, and read it again.
+// Expected: Reference time is the guest's TSC in 100 ns units: the root's at first, with no
+//       offset, then twice that, once the TSC's write moved the partition's offset. Setting it
+//       changes nothing, since the TSC carries it.
+#[async_test]
+async fn takes_reference_time_from_the_guests_tsc(driver: DefaultDriver) {
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let (_, _, partition, mut binders) =
+        partition_on(&driver, &topology, true, FastPaths::REFERENCE_TIME).await;
+    let mut state = partition.access_state(Vtl::Vtl0);
+    assert_eq!(state.reftime().unwrap().value, ROOT_TSC / 100);
+    let tsc = vp::Tsc {
+        value: ROOT_TSC * 2,
+    };
+    binders[0].access().set_tsc(&tsc).unwrap();
+    assert_eq!(state.reftime().unwrap().value, ROOT_TSC * 2 / 100);
+    state.set_reftime(&ReferenceTime { value: 0 }).unwrap();
+    assert_eq!(state.reftime().unwrap().value, ROOT_TSC * 2 / 100);
 }
