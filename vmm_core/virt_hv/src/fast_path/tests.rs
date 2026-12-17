@@ -11,6 +11,7 @@ use hvdef::Vtl;
 use libhv::hv_abi::discovery::FastPaths;
 use libhv::hv_abi::policy::HANDLEABLE_MSRS;
 use libhv::hv_abi::policy::HYPERVISOR_MSRS;
+use libhv::hv_abi::policy::TlfsCallCode;
 use libhv::hv_abi::register::RegisterName;
 use libhv_fake::FakeHv;
 use pal_async::DefaultDriver;
@@ -45,6 +46,19 @@ const TSC_FREQUENCY: u32 = 0x4000_0022;
 const TIME_REF_COUNT: u32 = 0x4000_0020;
 const REFERENCE_TSC: u32 = 0x4000_0021;
 
+/// The remote flush's TLFS hypercalls, which hv serves with fast path 1.
+const FLUSH_CALLS: [TlfsCallCode; 4] = [
+    TlfsCallCode::FLUSH_VIRTUAL_ADDRESS_SPACE,
+    TlfsCallCode::FLUSH_VIRTUAL_ADDRESS_LIST,
+    TlfsCallCode::FLUSH_VIRTUAL_ADDRESS_SPACE_EX,
+    TlfsCallCode::FLUSH_VIRTUAL_ADDRESS_LIST_EX,
+];
+
+/// The recommendations in leaf 4000_0004h's EAX of the remote flush's hypercalls, and of the
+/// processor sets of their Ex forms.
+const RECOMMENDS_FLUSH: u32 = 1 << 2;
+const RECOMMENDS_EX_PROCESSOR_MASKS: u32 = 1 << 11;
+
 /// A partition with `topology`, with the HV#1 interface if `hv1`, whose VMM leaves then set the
 /// hypervisor bit, as OpenVMM's do for it, on a fake hv that reports the fast paths `paths`, with
 /// the fake and the partition's ID there.
@@ -73,34 +87,47 @@ async fn partition_on(
 }
 
 // Test: Build one-VP partitions, with the HV#1 interface and without, on fake hvs that report
-//       no fast path; each of the backend's three alone; the hypercall page and the VP index, as hv
-//       reports them where the TSC runs at 10 MHz or slower; and every bit, those of the remote
-//       flush and of any later fast path among them, which the backend doesn't take.
+//       no fast path; each of the backend's three that need none alone; the remote flush alone,
+//       without the hypercall page that it needs, and with it; the hypercall page and the VP
+//       index, as hv reports them where the TSC runs at 10 MHz or slower; and every bit, those of
+//       any later fast path among them, which the backend doesn't take.
 // Expected: With the interface, the MSR policy holds every MSR that hv can handle outside the
 //       hypervisor range, and exactly the synthetic MSRs of the reported fast paths that the
 //       backend takes: GUEST_OS_ID and HYPERCALL for the hypercall page, VP_INDEX and
 //       TSC_FREQUENCY for the VP index, and TIME_REF_COUNT and REFERENCE_TSC for reference time.
-//       Without the interface, it holds none of them. The hypercall policy stays empty. The
-//       partition's state holds hv's registers for the hypercall page's MSRs only with the
-//       hypercall page, and for the reference TSC page's MSR only with reference time.
+//       The hypercall policy holds the remote flush's four calls where the flush and the hypercall
+//       page are both reported, and is empty otherwise, and the VP's leaf 4000_0004h recommends
+//       the flush's hypercalls and their Ex forms' processor sets exactly then. Without the
+//       interface, neither policy holds any of them. The partition's state holds hv's registers
+//       for the hypercall page's MSRs only with the hypercall page, and for the reference TSC
+//       page's MSR only with reference time.
 #[async_test]
 async fn opts_hv1_children_into_the_fast_paths_that_hv_reports(driver: DefaultDriver) {
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
-    let (page, index, time) = (
+    let (page, flush, index, time) = (
         FastPaths::HYPERCALL_PAGE,
+        FastPaths::REMOTE_FLUSH,
         FastPaths::VP_INDEX,
         FastPaths::REFERENCE_TIME,
     );
     let every = FastPaths(u32::MAX);
-    let cases: [(bool, FastPaths, &[u32]); 7] = [
-        (true, FastPaths::default(), &[]),
-        (true, page, &[GUEST_OS_ID, HYPERCALL]),
-        (true, index, &[VP_INDEX, TSC_FREQUENCY]),
-        (true, time, &[TIME_REF_COUNT, REFERENCE_TSC]),
+    let cases: [(bool, FastPaths, &[u32], bool); 9] = [
+        (true, FastPaths::default(), &[], false),
+        (true, page, &[GUEST_OS_ID, HYPERCALL], false),
+        (true, index, &[VP_INDEX, TSC_FREQUENCY], false),
+        (true, time, &[TIME_REF_COUNT, REFERENCE_TSC], false),
+        (true, flush, &[], false),
+        (
+            true,
+            FastPaths(page.0 | flush.0),
+            &[GUEST_OS_ID, HYPERCALL],
+            true,
+        ),
         (
             true,
             FastPaths(page.0 | index.0),
             &[GUEST_OS_ID, HYPERCALL, VP_INDEX, TSC_FREQUENCY],
+            false,
         ),
         (
             true,
@@ -113,11 +140,12 @@ async fn opts_hv1_children_into_the_fast_paths_that_hv_reports(driver: DefaultDr
                 TIME_REF_COUNT,
                 REFERENCE_TSC,
             ],
+            true,
         ),
-        (false, every, &[]),
+        (false, every, &[], false),
     ];
     let hypervisor = HYPERVISOR_MSRS.first..=HYPERVISOR_MSRS.last;
-    for (hv1, paths, synthetic) in cases {
+    for (hv1, paths, synthetic, flushes) in cases {
         let (fake, id, partition, _binders) = partition_on(&driver, &topology, hv1, paths).await;
         let held: BTreeSet<u32> = (fake.msr_policy(id).iter())
             .flat_map(|range| range.first..=range.last)
@@ -127,8 +155,16 @@ async fn opts_hv1_children_into_the_fast_paths_that_hv_reports(driver: DefaultDr
             .filter(|msr| !hypervisor.contains(msr));
         let expected: BTreeSet<u32> = default.chain(synthetic.iter().copied()).collect();
         assert_eq!(held, expected, "HV#1 {hv1}, {paths:?}");
-        assert!(fake.hypercall_policy(id).is_empty());
-
+        let calls: &[TlfsCallCode] = if flushes { &FLUSH_CALLS } else { &[] };
+        assert_eq!(fake.hypercall_policy(id), calls, "HV#1 {hv1}, {paths:?}");
+        let entries = fake.cpuid(id, 0);
+        let hints = entries.iter().find(|entry| entry.leaf == 0x4000_0004);
+        assert_eq!(hints.is_some(), hv1);
+        if let Some(hints) = hints {
+            let recommended = RECOMMENDS_FLUSH | RECOMMENDS_EX_PROCESSOR_MASKS;
+            let expected = if flushes { recommended } else { 0 };
+            assert_eq!(hints.result.eax & recommended, expected, "{paths:?}");
+        }
         let mut state = partition.access_state(Vtl::Vtl0);
         if synthetic.contains(&HYPERCALL) {
             assert_eq!(state.hypercall().unwrap(), HypercallMsrs::default());

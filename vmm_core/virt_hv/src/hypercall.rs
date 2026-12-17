@@ -5,7 +5,8 @@
 //! VMMCALL on AMD's and Hygon's processors, and which hv forwards to the VMM as hypercall exits,
 //! with the VP's registers in the register page. The VMM answers `HvPostMessage` and
 //! `HvSignalEvent` through the SynIC's ports, which VMBus needs, and fails the other calls with
-//! `HV_STATUS_INVALID_HYPERCALL_CODE`.
+//! `HV_STATUS_INVALID_HYPERCALL_CODE`. The remote flush's calls exit only where hv doesn't serve
+//! them, fast path 1 (`fast_path`), and the interface then doesn't recommend them.
 
 #[cfg(test)]
 mod tests;

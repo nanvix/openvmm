@@ -277,11 +277,18 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
         config: PartitionConfig<'_>,
     ) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
         let topology = self.config.processor_topology;
-        // A partition with the HV#1 interface gets its leaves among the VMM's.
+        // A partition with the HV#1 interface gets its leaves among the VMM's. hv handles the
+        // synthetic MSRs and hypercalls of the fast paths that it reports and the backend takes,
+        // for a child with the interface, whose leaves recommend those hypercalls.
         let hv1 = self.config.hv_config.is_some();
+        let fast_paths = if hv1 {
+            fast_path::chosen(self.info.fast_paths)
+        } else {
+            FastPaths::default()
+        };
         let mut vmm_leaves = config.cpuid.to_vec();
         if hv1 {
-            vmm_leaves.extend(hv1::cpuid_leaves());
+            vmm_leaves.extend(hv1::cpuid_leaves(fast_path::recommends_flush(fast_paths)));
         }
         let cpuid = cpuid::policy(&self.supported, &vmm_leaves, topology, self.stage_b)?;
         // The capabilities follow what the VPs see, so they read the policy as hv answers from it.
@@ -309,15 +316,9 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             .x2apic_capable(caps.x2apic)
             .hyperv_enlightenments(hv1)
             .build();
-        // hv handles the synthetic MSRs of the fast paths that it reports and the backend takes,
-        // for a child with the HV#1 interface.
-        let fast_paths = if hv1 {
-            fast_path::chosen(self.info.fast_paths)
-        } else {
-            FastPaths::default()
-        };
         if fast_paths != FastPaths::default() {
             fast_path::set_msr_policy(&self.partition, fast_paths)?;
+            fast_path::set_hypercall_policy(&self.partition, fast_paths)?;
         }
         let mut vps = Vec::new();
         let mut bsp = None;
@@ -385,7 +386,7 @@ struct HvPartitionInner {
     /// (`fast_path::STATEFUL`), if the partition has any of them. Dropped before the partition.
     #[inspect(skip)]
     bsp: Option<Arc<Mutex<libhv::Vp>>>,
-    /// The fast paths whose synthetic MSRs hv handles for the partition (`fast_path`).
+    /// The fast paths whose MSRs and hypercalls hv handles for the partition (`fast_path`).
     #[inspect(hex, with = "|paths| paths.0")]
     fast_paths: FastPaths,
     #[inspect(rename = "hv_partition_id", with = "|partition| partition.id().0")]
