@@ -1491,6 +1491,11 @@ impl LocalApic {
         }
     }
 
+    /// Returns the highest-priority interrupt vector in service, if any.
+    pub fn in_service(&self) -> Option<u8> {
+        self.isr.top()
+    }
+
     /// Handles APIC offload, calling `update` with new bits in IRR, ISR, and
     /// the current value of TMR.
     ///

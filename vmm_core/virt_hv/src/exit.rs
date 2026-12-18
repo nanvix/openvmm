@@ -22,6 +22,7 @@ use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::run_page::RegisterPage;
 use virt::VpHaltReason;
 use virt::io::CpuIo;
+use x86defs::RFlags;
 
 /// The access size, in bytes, in `IoPortIntercept::access_info`.
 const IO_SIZE: u8 = 0b111;
@@ -180,9 +181,9 @@ impl VpAccess<'_> {
     async fn handle_halt(
         &mut self,
         _dev: &impl CpuIo,
-        _exit: &InterceptHeader,
+        exit: &InterceptHeader,
     ) -> Result<(), VpHaltReason> {
-        self.apic.halt();
+        self.apic.halt(RFlags::from(exit.rflags).interrupt_enable());
         Ok(())
     }
 
