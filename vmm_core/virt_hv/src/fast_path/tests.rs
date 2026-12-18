@@ -9,8 +9,9 @@ use crate::tests::build_with;
 use crate::tests::fake_hv;
 use hvdef::Vtl;
 use libhv::hv_abi::discovery::FastPaths;
+use libhv::hv_abi::policy::FAST_PATHS;
 use libhv::hv_abi::policy::HANDLEABLE_MSRS;
-use libhv::hv_abi::policy::HYPERVISOR_MSRS;
+use libhv::hv_abi::policy::MTRR_MSRS;
 use libhv::hv_abi::policy::TlfsCallCode;
 use libhv::hv_abi::register::RegisterName;
 use libhv_fake::FakeHv;
@@ -23,6 +24,7 @@ use virt::HvConfig;
 use virt::PartitionAccessState;
 use virt::Processor;
 use virt::VpIndex;
+use virt::state::StateElement;
 use virt::x86::vm::AccessVmState;
 use virt::x86::vm::HypercallMsrs;
 use virt::x86::vm::ReferenceTime;
@@ -86,36 +88,54 @@ async fn partition_on(
     (fake, id, partition, binders)
 }
 
-// Test: Build one-VP partitions, with the HV#1 interface and without, on fake hvs that report
-//       no fast path; each of the backend's three that need none alone; the remote flush alone,
-//       without the hypercall page that it needs, and with it; the hypercall page and the VP
-//       index, as hv reports them where the TSC runs at 10 MHz or slower; and every bit, those of
-//       any later fast path among them, which the backend doesn't take.
-// Expected: With the interface, the MSR policy holds every MSR that hv can handle outside the
-//       hypervisor range, and exactly the synthetic MSRs of the reported fast paths that the
-//       backend takes: GUEST_OS_ID and HYPERCALL for the hypercall page, VP_INDEX and
-//       TSC_FREQUENCY for the VP index, and TIME_REF_COUNT and REFERENCE_TSC for reference time.
-//       The hypercall policy holds the remote flush's four calls where the flush and the hypercall
-//       page are both reported, and is empty otherwise, and the VP's leaf 4000_0004h recommends
-//       the flush's hypercalls and their Ex forms' processor sets exactly then. Without the
-//       interface, neither policy holds any of them. The partition's state holds hv's registers
-//       for the hypercall page's MSRs only with the hypercall page, and for the reference TSC
-//       page's MSR only with reference time.
+// Test: Build one-VP partitions, with the HV#1 interface, on fake hvs that report no fast path;
+//       each of the backend's four that need none alone; the remote flush alone, without the
+//       hypercall page that it needs, and with it; the hypercall page and the VP index, as hv
+//       reports them where the TSC runs at 10 MHz or slower, and those two with the flush and the
+//       MTRRs, as hv reports them there now; and every bit, those of any later fast path among
+//       them, which the backend doesn't take. Without the interface: no fast path, the MTRRs
+//       alone, the four others, and every bit.
+// Expected: The MSR policy holds every MSR that hv can handle but the fast paths' MSRs, and
+//       exactly the MSRs of the reported fast paths that the backend takes for the child. Those
+//       are fast path 5's 30, the MTRRs, IA32_MTRRCAP, and SYSCFG, with the interface or without,
+//       so the policy holds them exactly where hv reports bit 5; and, with the interface only,
+//       GUEST_OS_ID and HYPERCALL for the hypercall page, VP_INDEX and TSC_FREQUENCY for the VP
+//       index, and TIME_REF_COUNT and REFERENCE_TSC for reference time. The hypercall policy
+//       holds the remote flush's four calls where the child has the interface and the flush and
+//       the hypercall page are both reported, and is empty otherwise, and the VP's leaf
+//       4000_0004h recommends the flush's hypercalls and their Ex forms' processor sets exactly
+//       then. The partition's state holds hv's registers for the hypercall page's MSRs only with
+//       the hypercall page, and for the reference TSC page's MSR only with reference time.
 #[async_test]
-async fn opts_hv1_children_into_the_fast_paths_that_hv_reports(driver: DefaultDriver) {
+async fn opts_children_into_the_fast_paths_that_hv_reports(driver: DefaultDriver) {
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
-    let (page, flush, index, time) = (
+    let (page, flush, index, time, mtrrs) = (
         FastPaths::HYPERCALL_PAGE,
         FastPaths::REMOTE_FLUSH,
         FastPaths::VP_INDEX,
         FastPaths::REFERENCE_TIME,
+        FastPaths::MTRRS,
     );
     let every = FastPaths(u32::MAX);
-    let cases: [(bool, FastPaths, &[u32], bool); 9] = [
+    let synthetic = [
+        GUEST_OS_ID,
+        HYPERCALL,
+        VP_INDEX,
+        TSC_FREQUENCY,
+        TIME_REF_COUNT,
+        REFERENCE_TSC,
+    ];
+    let slow: Vec<u32> = [GUEST_OS_ID, HYPERCALL, VP_INDEX, TSC_FREQUENCY]
+        .into_iter()
+        .chain(MTRR_MSRS)
+        .collect();
+    let all: Vec<u32> = synthetic.into_iter().chain(MTRR_MSRS).collect();
+    let cases: [(bool, FastPaths, &[u32], bool); 14] = [
         (true, FastPaths::default(), &[], false),
         (true, page, &[GUEST_OS_ID, HYPERCALL], false),
         (true, index, &[VP_INDEX, TSC_FREQUENCY], false),
         (true, time, &[TIME_REF_COUNT, REFERENCE_TSC], false),
+        (true, mtrrs, &MTRR_MSRS, false),
         (true, flush, &[], false),
         (
             true,
@@ -131,29 +151,29 @@ async fn opts_hv1_children_into_the_fast_paths_that_hv_reports(driver: DefaultDr
         ),
         (
             true,
-            every,
-            &[
-                GUEST_OS_ID,
-                HYPERCALL,
-                VP_INDEX,
-                TSC_FREQUENCY,
-                TIME_REF_COUNT,
-                REFERENCE_TSC,
-            ],
+            FastPaths(page.0 | flush.0 | index.0 | mtrrs.0),
+            &slow,
             true,
         ),
-        (false, every, &[], false),
+        (true, every, &all, true),
+        (false, FastPaths::default(), &[], false),
+        (false, mtrrs, &MTRR_MSRS, false),
+        (
+            false,
+            FastPaths(page.0 | flush.0 | index.0 | time.0),
+            &[],
+            false,
+        ),
+        (false, every, &MTRR_MSRS, false),
     ];
-    let hypervisor = HYPERVISOR_MSRS.first..=HYPERVISOR_MSRS.last;
-    for (hv1, paths, synthetic, flushes) in cases {
+    let fast = |msr: &u32| FAST_PATHS.iter().any(|path| path.msrs.contains(msr));
+    for (hv1, paths, opted, flushes) in cases {
         let (fake, id, partition, _binders) = partition_on(&driver, &topology, hv1, paths).await;
         let held: BTreeSet<u32> = (fake.msr_policy(id).iter())
             .flat_map(|range| range.first..=range.last)
             .collect();
-        let default = HANDLEABLE_MSRS
-            .into_iter()
-            .filter(|msr| !hypervisor.contains(msr));
-        let expected: BTreeSet<u32> = default.chain(synthetic.iter().copied()).collect();
+        let default = HANDLEABLE_MSRS.into_iter().filter(|msr| !fast(msr));
+        let expected: BTreeSet<u32> = default.chain(opted.iter().copied()).collect();
         assert_eq!(held, expected, "HV#1 {hv1}, {paths:?}");
         let calls: &[TlfsCallCode] = if flushes { &FLUSH_CALLS } else { &[] };
         assert_eq!(fake.hypercall_policy(id), calls, "HV#1 {hv1}, {paths:?}");
@@ -166,7 +186,7 @@ async fn opts_hv1_children_into_the_fast_paths_that_hv_reports(driver: DefaultDr
             assert_eq!(hints.result.eax & recommended, expected, "{paths:?}");
         }
         let mut state = partition.access_state(Vtl::Vtl0);
-        if synthetic.contains(&HYPERCALL) {
+        if opted.contains(&HYPERCALL) {
             assert_eq!(state.hypercall().unwrap(), HypercallMsrs::default());
         } else {
             assert!(matches!(state.hypercall(), Err(crate::Error::NotSupported)));
@@ -175,7 +195,7 @@ async fn opts_hv1_children_into_the_fast_paths_that_hv_reports(driver: DefaultDr
                 Err(crate::Error::NotSupported)
             ));
         }
-        if synthetic.contains(&REFERENCE_TSC) {
+        if opted.contains(&REFERENCE_TSC) {
             assert_eq!(
                 state.reference_tsc_page().unwrap(),
                 ReferenceTscPage::default()
@@ -191,6 +211,44 @@ async fn opts_hv1_children_into_the_fast_paths_that_hv_reports(driver: DefaultDr
             ));
         }
     }
+}
+
+// Test: Build a one-VP partition without the HV#1 interface on a fake hv that reports fast path 5,
+//       and set its VP's registers for IA32_MTRR_DEF_TYPE and the second variable range's mask, as
+//       the guest's WRMSRs leave them in hv. Read the VP's MTRRs, as a save does; reset them; and
+//       set them again from the save, as a restore does.
+// Expected: The MSR policy holds fast path 5's 30 MSRs, so the guest's accesses to them reach hv's
+//       registers rather than `msr`. The VMM's view of the MTRRs is those registers: the save
+//       returns the two values, the reset clears them in hv, and the restore sets them there again.
+#[async_test]
+async fn keeps_the_mtrrs_of_a_child_without_hv1_in_hvs_registers(driver: DefaultDriver) {
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let (fake, id, _partition, mut binders) =
+        partition_on(&driver, &topology, false, FastPaths::MTRRS).await;
+    let ranges = fake.msr_policy(id);
+    let holds = |msr| ranges.iter().any(|r| (r.first..=r.last).contains(&msr));
+    assert!(MTRR_MSRS.into_iter().all(holds));
+
+    let names = [
+        RegisterName::MTRR_DEF_TYPE,
+        RegisterName(RegisterName::MTRR_PHYS_MASK0.0 + 1),
+    ];
+    let values: [u64; 2] = [0xc06, 0xf_c000_0800];
+    let held = |fake: &FakeHv| names.map(|name| fake.register(id, 0, name.0));
+    let mut bound = binders[0].bind().unwrap();
+    let mut access = bound.access_state(Vtl::Vtl0);
+    (access.vp)
+        .set_registers(&names, &values.map(u128::from))
+        .unwrap();
+    let saved = access.mtrrs().unwrap();
+    assert_eq!(saved.msr_mtrr_def_type, values[0]);
+    assert_eq!(saved.variable[3], values[1]);
+
+    let reset = vp::Mtrrs::at_reset(access.caps(), &topology.vp_arch(VpIndex::BSP));
+    access.set_mtrrs(&reset).unwrap();
+    assert_eq!(held(&fake), [0, 0]);
+    access.set_mtrrs(&saved).unwrap();
+    assert_eq!(held(&fake), values.map(u128::from));
 }
 
 // Test: Build a two-VP partition with the HV#1 interface, on a fake hv that reports the VP index,

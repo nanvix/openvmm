@@ -277,15 +277,12 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
         config: PartitionConfig<'_>,
     ) -> Result<(HvPartition, Vec<HvProcessorBinder>), Error> {
         let topology = self.config.processor_topology;
-        // A partition with the HV#1 interface gets its leaves among the VMM's. hv handles the
-        // synthetic MSRs and hypercalls of the fast paths that it reports and the backend takes,
-        // for a child with the interface, whose leaves recommend those hypercalls.
+        // A partition with the HV#1 interface gets its leaves among the VMM's. hv handles the MSRs
+        // and hypercalls of the fast paths that it reports and the backend takes: the MTRRs' for
+        // every child, and the synthetic MSRs and hypercalls for a child with the interface, whose
+        // leaves recommend those hypercalls.
         let hv1 = self.config.hv_config.is_some();
-        let fast_paths = if hv1 {
-            fast_path::chosen(self.info.fast_paths)
-        } else {
-            FastPaths::default()
-        };
+        let fast_paths = fast_path::chosen(self.info.fast_paths, hv1);
         let mut vmm_leaves = config.cpuid.to_vec();
         if hv1 {
             vmm_leaves.extend(hv1::cpuid_leaves(fast_path::recommends_flush(fast_paths)));
