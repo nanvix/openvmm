@@ -6,14 +6,16 @@
 //! `hv1_emulator`, except for the synthetic MSRs of the fast paths that hv offers, which hv answers
 //! for the partition (`fast_path`): the hypercall page's two, with the page (fast path 0), the VP
 //! index and the TSC's frequency (fast path 3), and the reference counter and the reference TSC
-//! page's MSR, with the page (fast path 4).
+//! page's MSR, with the page (fast path 4). hv also serves the remote flush's hypercalls (fast path
+//! 1), which the VMM doesn't.
 //!
 //! The interface offers what the VMM emulates so far: the hypercall page, with `HvPostMessage`
 //! and `HvSignalEvent`, the VP index, the reference counter and the reference TSC page, the TSC's
 //! and the APIC timer's frequencies, the SynIC and its timers in direct mode, and the
-//! invariant-TSC control. With the frequencies, Linux takes the TSC's and the APIC timer's without
-//! calibrating them against the PIT or the PM timer, whose reads exit; with the invariant-TSC
-//! control, it keeps the TSC as its clock source.
+//! invariant-TSC control, and it recommends the remote flush's hypercalls where hv serves them.
+//! With the frequencies, Linux takes the TSC's and the APIC timer's without calibrating them
+//! against the PIT or the PM timer, whose reads exit; with the invariant-TSC control, it keeps the
+//! TSC as its clock source.
 //!
 //! The reference time is the guest's TSC, the root's plus the partition's TSC offset (hv's
 //! `docs/abi.md`), in 100 ns units, as the reference TSC page has the guest compute it: so the
@@ -91,12 +93,17 @@ const FEATURES: HvFeatures = HvFeatures::new()
     .with_frequency_regs_available(true)
     .with_direct_synthetic_timers(true);
 
-/// The interface's CPUID leaves: its vendor and signature, and what it offers.
-pub(crate) fn cpuid_leaves() -> Vec<CpuidLeaf> {
+/// The interface's CPUID leaves: its vendor and signature, and what it offers. They recommend the
+/// remote flush's hypercalls, in both forms, `Ex` with its sparse VP sets for more than 64 VPs,
+/// only if `flush`, where hv serves them (`fast_path`): the VMM doesn't, so guests otherwise flush
+/// their TLBs with IPIs.
+pub(crate) fn cpuid_leaves(flush: bool) -> Vec<CpuidLeaf> {
     // The VMM's APIC takes SINTs without auto-EOI, which the interface deprecates.
     let enlightenments = HvEnlightenmentInformation::new()
         .with_use_relaxed_timing(true)
-        .with_deprecate_auto_eoi(true);
+        .with_deprecate_auto_eoi(true)
+        .with_use_hypercall_for_remote_flush_and_local_flush_entire(flush)
+        .with_use_ex_processor_masks(flush);
     let mut leaves: Vec<_> =
         hv1_emulator::cpuid::make_hv_cpuid_leaves(FEATURES, enlightenments, MAX_CPUS)
             .into_iter()
