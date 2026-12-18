@@ -190,8 +190,8 @@ async fn injects_an_interrupt_that_the_vp_can_take(driver: DefaultDriver) {
     assert_eq!(processor.vp.run_page().control.injection, interrupt(0x30));
 }
 
-// Test: Send an MSI to a VP with interrupts off, then on with CR8 at the vector's class, then
-//       below it, scanning each time.
+// Test: Send an MSI to a VP with interrupts off and CR8 at the vector's class, then on with CR8
+//       there, then below it, scanning each time.
 // Expected: the first two scans ask hv for an interrupt window with the vector's class, and the
 //       third injects the interrupt.
 #[async_test]
@@ -200,7 +200,7 @@ async fn waits_for_a_window_until_the_vp_can_take_it(driver: DefaultDriver) {
     let mut processor = binder.access();
 
     partition.request_msi(Vtl::Vtl0, msi(0x30));
-    for (rflags, cr8) in [(IF_OFF, 0), (IF_ON, 3)] {
+    for (rflags, cr8) in [(IF_OFF, 3), (IF_ON, 3)] {
         let registers = &mut processor.vp.run_page().registers;
         (registers.rflags, registers.cr8) = (rflags, cr8);
         assert!(matches!(
@@ -226,6 +226,93 @@ async fn waits_for_a_window_until_the_vp_can_take_it(driver: DefaultDriver) {
     );
 }
 
+/// The xAPIC's in-service register `bank`, which holds vectors 32 × `bank` to 32 × `bank` + 31.
+fn isr(processor: &mut VpAccess<'_>, bank: u64) -> u32 {
+    let mut value = [0; 4];
+    processor.apic_read(&Pic::default(), 0xfee0_0100 + 0x10 * bank, &mut value);
+    u32::from_le_bytes(value)
+}
+
+// Test: Send an MSI to a VP that only has interrupts off, or only an interrupt shadow, and scan.
+// Expected: each scan posts the interrupt in the run page for hv to hold, without a window, and
+//       the APIC has it in service.
+#[async_test]
+async fn posts_an_interrupt_that_only_if_or_a_shadow_holds_back(driver: DefaultDriver) {
+    for (rflags, shadow) in [(IF_OFF, 0), (IF_ON, InterruptState::INTERRUPT_SHADOW)] {
+        let (partition, mut binder) = one_vp(&driver).await;
+        let mut processor = binder.access();
+        let registers = &mut processor.vp.run_page().registers;
+        (registers.rflags, registers.interrupt_state.0) = (rflags, shadow);
+
+        partition.request_msi(Vtl::Vtl0, msi(0x30));
+        assert!(matches!(
+            scan(&mut processor, &Pic::default()),
+            Poll::Ready(Ok(()))
+        ));
+        let control = processor.vp.run_page().control;
+        assert_eq!(
+            (control.injection, control.interrupt_window),
+            (interrupt(0x30), 0)
+        );
+        assert_eq!(isr(&mut processor, 1), 1 << 16);
+    }
+}
+
+// Test: Send an MSI to a VP that can take it, and scan; let hv take it, as a dispatch does, turn
+//       interrupts off, send a higher one, and scan again.
+// Expected: the second scan posts nothing while the first interrupt is in service, and asks hv for
+//       an interrupt window with the second's class.
+#[async_test]
+async fn waits_for_a_window_while_an_interrupt_is_in_service(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.access();
+
+    partition.request_msi(Vtl::Vtl0, msi(0x30));
+    assert!(matches!(
+        scan(&mut processor, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(processor.vp.run_page().control.injection, interrupt(0x30));
+    processor.vp.run_page().control.injection = PendingInterruption::default();
+    processor.vp.run_page().registers.rflags = IF_OFF;
+    partition.request_msi(Vtl::Vtl0, msi(0x40));
+    assert!(matches!(
+        scan(&mut processor, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    let control = processor.vp.run_page().control;
+    assert!(!control.injection.is_pending());
+    assert_eq!(
+        (control.interrupt_window, control.interrupt_priority),
+        (1, 4)
+    );
+}
+
+// Test: Post an interrupt to a VP with interrupts off, and let hv take it, as a dispatch does; then
+//       halt the VP with interrupts on, as `STI; HLT` does while hv holds the interrupt, and scan.
+//       Then do the same with interrupts off at the HLT, as `CLI; HLT` does.
+// Expected: with interrupts on, the VP doesn't halt: the scan dispatches it, for hv to deliver the
+//       interrupt. With interrupts off, the VP halts, and the scan waits.
+#[async_test]
+async fn a_posted_interrupt_keeps_sti_hlt_from_halting(driver: DefaultDriver) {
+    for (rflags, waits) in [(IF_ON, false), (IF_OFF, true)] {
+        let (partition, mut binder) = one_vp(&driver).await;
+        let mut processor = binder.access();
+        processor.vp.run_page().registers.rflags = IF_OFF;
+        partition.request_msi(Vtl::Vtl0, msi(0x30));
+        assert!(matches!(
+            scan(&mut processor, &Pic::default()),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(processor.vp.run_page().control.injection, interrupt(0x30));
+        processor.vp.run_page().control.injection = PendingInterruption::default();
+
+        processor.vp.run_page().registers.rflags = rflags;
+        processor.apic.halt(rflags == IF_ON);
+        assert_eq!(scan(&mut processor, &Pic::default()).is_pending(), waits);
+    }
+}
+
 // Test: Halt the VP, as its HLT exit does, scan, then send it an MSI and scan again.
 // Expected: the first scan waits, without dispatching the VP, and the second injects the
 //       interrupt and dispatches it.
@@ -234,7 +321,7 @@ async fn a_halted_vp_waits_for_an_interrupt(driver: DefaultDriver) {
     let (partition, mut binder) = one_vp(&driver).await;
     let mut processor = binder.access();
 
-    processor.apic.halt();
+    processor.apic.halt(true);
     assert!(scan(&mut processor, &Pic::default()).is_pending());
     partition.request_msi(Vtl::Vtl0, msi(0x30));
     assert!(matches!(
@@ -348,10 +435,10 @@ fn segment(base: u64, limit: u32, selector: u16, attributes: u16) -> SegmentRegi
 // Test: Start VP 1 with INIT and SIPI, and let it run until it halts at an exit that leaves hv an
 //       interrupt to deliver again, the exception that an exit's handler raised, and a single step
 //       that an interrupt shadow held back (hv holds only one of the first two at a time; the test
-//       checks that INIT drops each). Then have VP 0 send it INIT and a SIPI for page 10h, and
-//       scan VP 1 after each.
-// Expected: INIT makes the running VP 1 wait for a SIPI again, and drops the events that hv held;
-//       the SIPI starts it at 1000:0000.
+//       checks that INIT drops each), with an interrupt posted. Then have VP 0 send it INIT and a
+//       SIPI for page 10h, and scan VP 1 after each.
+// Expected: INIT makes the running VP 1 wait for a SIPI again, and drops the events that hv held
+//       and the posted interrupt, so the activity saves; the SIPI starts it at 1000:0000.
 #[async_test]
 async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
     let (_partition, mut binders) = vps(&driver, 2).await;
@@ -381,7 +468,8 @@ async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
         .set_registers(&names, &[interrupted, single_step])
         .unwrap();
     ap.inject_exception(13, Some(0)).unwrap();
-    ap.apic.halt();
+    ap.apic.posted = Some(true);
+    ap.apic.halt(false);
 
     send_ipi(&mut bsp, apic_id, init());
     assert!(scan(&mut ap, &Pic::default()).is_pending());
@@ -603,7 +691,7 @@ async fn wakes_a_halted_vp_for_its_timer(driver: DefaultDriver) {
         processor.apic_write(&dev, 0xfee0_0000 + offset, &value.to_le_bytes());
     }
     processor.vp.run_page().registers.rflags = IF_ON;
-    processor.apic.halt();
+    processor.apic.halt(true);
 
     let mut waited = false;
     let result = poll_fn(|cx| {
@@ -638,15 +726,16 @@ async fn saves_and_restores_the_activity(driver: DefaultDriver) {
 
 // Test: Leave VP 0 each event that waits for its delivery in turn: an interrupt in the run page,
 //       as a cancelled dispatch does, an interrupt in hv whose delivery an exit interrupted, an
-//       exception that an exit's handler raised, and a single step that an interrupt shadow held
-//       back. Save the VP's activity, restore one without events, and save it again.
+//       exception that an exit's handler raised, a single step that an interrupt shadow held
+//       back, and an interrupt that the scan posted for hv to hold. Save the VP's activity,
+//       restore one without events, and save it again.
 // Expected: The first save fails, and the restore drops the event, so the second save gives the
 //       restored activity.
 #[async_test]
 async fn restores_an_activity_without_the_events_that_the_vp_held(driver: DefaultDriver) {
     let (_partition, mut binder) = one_vp(&driver).await;
     let mut processor = binder.access();
-    let holds: [fn(&mut VpAccess<'_>); 4] = [
+    let holds: [fn(&mut VpAccess<'_>); 5] = [
         |processor| processor.vp.run_page().control.injection = interrupt(0x40),
         |processor| {
             let name = [RegisterName::PENDING_INTERRUPTION];
@@ -659,6 +748,7 @@ async fn restores_an_activity_without_the_events_that_the_vp_held(driver: Defaul
             let single_step = PendingDebugException::SINGLE_STEP.into();
             processor.vp.set_registers(&name, &[single_step]).unwrap();
         },
+        |processor| processor.apic.posted = Some(true),
     ];
     let activity = vp::Activity::default();
 
@@ -1078,7 +1168,7 @@ async fn a_timer_shorter_than_a_scan_doesnt_hold_it(driver: DefaultDriver) {
     assert_eq!(processor.vp.run_page().control.injection, interrupt(0x40));
     processor.vp.run_page().control.injection = PendingInterruption::default();
     processor.vp.run_page().registers.rflags = IF_OFF;
-    processor.apic.halt();
+    processor.apic.halt(false);
     for _ in 0..100 {
         assert!(scan(&mut processor, &dev).is_pending());
     }
