@@ -2,11 +2,13 @@
 // Licensed under the MIT License.
 
 //! A child's MSRs outside its partition's MSR policy, which exit to the VMM. hv answers the MSRs in
-//! the policy itself: those whose state it switches (hv-abi's `HANDLEABLE_MSRS` outside the
-//! hypervisor range), which a new child's policy holds, and the synthetic MSRs of the fast paths
-//! that the backend takes (`fast_path`). So these are the others:
+//! the policy itself: those whose state it switches (hv-abi's `HANDLEABLE_MSRS` but the fast paths'
+//! MSRs), which a new child's policy holds, and the MSRs of the fast paths that the backend takes
+//! (`fast_path`). So these are the others:
 //! - the APIC's, which the VMM's APIC answers;
-//! - the MTRRs, which hv keeps in the VP's registers;
+//! - the MTRRs, `IA32_MTRRCAP`, and `SYSCFG`, where hv doesn't report fast path 5, the MTRRs: hv
+//!   keeps the MTRRs in the VP's registers, which these accesses read and write, and answers the
+//!   three alike where it has the fast path; and the variable ranges past the eighth, either way;
 //! - the HV#1 interface's other synthetic MSRs, if the partition has the interface;
 //! - those of the features that the CPUID policy offers but hv doesn't answer, and those that
 //!   Linux reads on any Intel CPU, which the VMM answers as OpenHCL does for its guests:
