@@ -234,6 +234,8 @@ enum Stage {
     Refused,
 }
 
+// nanvix/hv's stage B scenarios match "the partition runs in stage B" in the partition's journal
+// (`Hv::create_partition`'s line), so that prefix must stay, and stay stage B's alone.
 impl std::fmt::Display for Stage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -249,8 +251,9 @@ impl Hv {
     /// Creates a child, in stage B where hv offers it and the backend doesn't keep stage A, and
     /// returns its stage. An hvdrv that doesn't serve stage B refuses the flag, though an older one
     /// still passes hv's features on, so the child keeps stage A then. It logs the stage at the
-    /// info level, as "the partition runs in <stage>", which hv's scenarios look for.
+    /// info level, as "the partition runs in <stage>", with hvdrv's error where it refused stage B.
     fn create_partition(&self, info: &libhv::Info) -> Result<(libhv::Partition, Stage), Error> {
+        let mut refusal = None;
         let (partition, stage) = if self.keep_stage_a {
             (self.hv.create_partition()?, Stage::Kept)
         } else if info.features.0 & Features::APIC.0 == 0 {
@@ -262,12 +265,20 @@ impl Hv {
             {
                 Ok(partition) => (partition, Stage::B),
                 Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                    (self.hv.create_partition()?, Stage::Refused)
+                    let partition = self.hv.create_partition()?;
+                    refusal = Some(error);
+                    (partition, Stage::Refused)
                 }
                 Err(error) => return Err(error.into()),
             }
         };
-        tracing::info!("the partition runs in {stage}");
+        match &refusal {
+            Some(error) => tracing::info!(
+                error = error as &dyn std::error::Error,
+                "the partition runs in {stage}"
+            ),
+            None => tracing::info!("the partition runs in {stage}"),
+        }
         Ok((partition, stage))
     }
 }
