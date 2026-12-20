@@ -290,3 +290,62 @@ async fn failed_start_of_a_restored_nic_keeps_its_queue_lifecycle(driver: Defaul
     assert_eq!(restored.wait_for_used().await.0, 2);
     assert_eq!(queue.take_tx_avail_log().len(), 1);
 }
+
+#[async_test]
+async fn interrupted_queue_stop_restarts_original_descriptor_owners(driver: DefaultDriver) {
+    let features = VirtioDeviceFeatures::new();
+    let mut harness = TestHarness::new_save_restore(&driver);
+    let mut handle = harness.enable_and_get_handle().await;
+    harness.device.quiesce_input().await.unwrap();
+    handle.tx_avail_behavior.lock().sync = false;
+    harness.post_tx_and_signal(0, 64);
+    handle.wait_for_tx_avail().await;
+    *handle.ext.fail_next_quiesce.lock() = true;
+
+    let rx = harness.device.stop_queue(0).await.unwrap();
+    let tx = harness.device.stop_queue(1).await.unwrap();
+    assert_ne!(tx.avail_index, tx.used_index);
+    assert!(harness.device.save_device().is_err());
+    assert!(harness.device.save_device().is_err());
+
+    let mut changed = harness.rx_queue_resources();
+    changed.params.desc_addr += 16;
+    assert!(
+        harness
+            .device
+            .start_queue(0, changed, &features, Some(rx))
+            .await
+            .is_err()
+    );
+    harness
+        .device
+        .start_queue(0, harness.rx_queue_resources(), &features, Some(rx))
+        .await
+        .unwrap();
+    assert!(
+        harness
+            .device
+            .start_queue(0, harness.rx_queue_resources(), &features, Some(rx))
+            .await
+            .is_err()
+    );
+    harness
+        .device
+        .start_queue(1, harness.tx_queue_resources(), &features, Some(tx))
+        .await
+        .unwrap();
+    harness.device.resume_input().await.unwrap();
+
+    handle.complete_tx(vec![net_backend::TxId(0)]);
+    assert_eq!(harness.wait_for_used().await.0, 0);
+    assert_eq!(handle.take_tx_avail_log().len(), 1);
+    harness.post_tx_and_signal(2, 64);
+    handle.wait_for_tx_avail().await;
+    handle.complete_tx(vec![net_backend::TxId(2)]);
+    assert_eq!(harness.wait_for_used().await.0, 2);
+    harness.device.quiesce_input().await.unwrap();
+    assert!(harness.try_read_tx_used().is_none());
+    harness.device.stop_queue(0).await.unwrap();
+    harness.device.stop_queue(1).await.unwrap();
+    harness.device.save_device().unwrap().unwrap();
+}

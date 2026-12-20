@@ -31,6 +31,7 @@ use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::io::Write;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use zerocopy::IntoBytes;
@@ -39,7 +40,7 @@ use zerocopy::IntoBytes;
 pub(crate) struct TxState {
     pub(crate) pending: Option<PendingTx>,
     pub(crate) ready: VecDeque<TxId>,
-    pub(crate) error: Option<std::io::Error>,
+    pub(crate) error: Option<Arc<std::io::Error>>,
     egress_policy: Option<EgressPolicy>,
 }
 
@@ -74,6 +75,9 @@ impl TapQueue {
     }
 
     pub(crate) fn poll_pending_tx(&mut self, cx: &mut Context<'_>) {
+        if self.tx.error.is_some() {
+            return;
+        }
         let Some(pending) = self.tx.pending.as_ref() else {
             return;
         };
@@ -93,15 +97,15 @@ impl TapQueue {
                 self.tx.ready.push_back(pending.id);
             }
             Poll::Ready(Ok(bytes_written)) => {
-                self.tx.error = Some(std::io::Error::new(
+                self.tx.error = Some(Arc::new(std::io::Error::new(
                     ErrorKind::WriteZero,
                     format!(
                         "partial TAP packet write: wrote {bytes_written} of {} bytes",
                         header.len() + pending.packet.len()
                     ),
-                ));
+                )));
             }
-            Poll::Ready(Err(error)) => self.tx.error = Some(error),
+            Poll::Ready(Err(error)) => self.tx.error = Some(Arc::new(error)),
             Poll::Pending => {}
         }
     }
@@ -113,6 +117,9 @@ impl TapQueue {
         pool: &mut dyn BufferAccess,
         segments: &mut &[TxSegment],
     ) -> anyhow::Result<(bool, usize)> {
+        if let Some(error) = &self.tx.error {
+            return Err(anyhow::Error::new(error.clone())).context("TAP transmit queue failed");
+        }
         if segments.is_empty() || self.tx.pending.is_some() {
             return Ok((false, 0));
         }
@@ -157,10 +164,17 @@ impl TapQueue {
             ];
             match tap.write_vectored(&bufs) {
                 Ok(bytes_written) if bytes_written == header_bytes.len() + packet.len() => {}
-                Ok(bytes_written) => anyhow::bail!(
-                    "partial TAP packet write: wrote {bytes_written} of {} bytes",
-                    header_bytes.len() + packet.len()
-                ),
+                Ok(bytes_written) => {
+                    let error = Arc::new(std::io::Error::new(
+                        ErrorKind::WriteZero,
+                        format!(
+                            "partial TAP packet write: wrote {bytes_written} of {} bytes",
+                            header_bytes.len() + packet.len()
+                        ),
+                    ));
+                    self.tx.error = Some(error.clone());
+                    return Err(anyhow::Error::new(error));
+                }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     // The call now completes asynchronously, so the packets
                     // that it already wrote or denied complete through
@@ -174,7 +188,11 @@ impl TapQueue {
                     self.tx.pending = Some(PendingTx { id, header, packet });
                     return Ok((false, consumed));
                 }
-                Err(error) => return Err(error).context("failed to write TAP packet"),
+                Err(error) => {
+                    let error = Arc::new(error);
+                    self.tx.error = Some(error.clone());
+                    return Err(anyhow::Error::new(error)).context("failed to write TAP packet");
+                }
             }
         }
         Ok((true, consumed))
@@ -182,8 +200,8 @@ impl TapQueue {
 
     /// Implements `tx_poll`.
     pub(crate) fn poll_tx_done(&mut self, done: &mut [TxId]) -> Result<usize, TxError> {
-        if let Some(error) = self.tx.error.take() {
-            return Err(TxError::Fatal(error.into()));
+        if let Some(error) = &self.tx.error {
+            return Err(TxError::Fatal(anyhow::Error::new(error.clone())));
         }
         let count = done.len().min(self.tx.ready.len());
         for (destination, id) in done.iter_mut().zip(self.tx.ready.drain(..count)) {

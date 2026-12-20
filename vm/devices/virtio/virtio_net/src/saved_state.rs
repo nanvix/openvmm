@@ -23,6 +23,7 @@ use net_backend_resources::consomme::static_ipv4::StaticIpv4Config;
 use std::ops::ControlFlow;
 use virtio::device::saved_state::DeviceQueueState;
 use virtio::device::saved_state::DeviceStateValidator;
+use virtio::queue::QueueParams;
 use virtio::queue::QueueState;
 use virtio::spec::VirtioDeviceFeatures;
 use virtio_resources::net::VirtioNetHandle;
@@ -48,6 +49,13 @@ pub(crate) struct Lifecycle {
     stopped_queue_count: u32,
     pub(crate) endpoint_generation: u64,
     pub(crate) input_quiesced: bool,
+    pub(crate) input_quiesce_failed: bool,
+    retained_stop: Option<RetainedStop>,
+}
+
+struct RetainedStop {
+    progress: Vec<QueueState>,
+    restarted: Vec<bool>,
 }
 
 impl Lifecycle {
@@ -57,6 +65,7 @@ impl Lifecycle {
         self.stop_error = None;
         self.stopped_feature_banks = None;
         self.stopped_queue_count = 0;
+        self.retained_stop = None;
     }
 }
 
@@ -141,6 +150,9 @@ impl Device {
         if pair_idx >= self.pairs.len() {
             return ControlFlow::Continue(());
         }
+        if let Some(retained) = &self.lifecycle.retained_stop {
+            return ControlFlow::Break(retained.progress.get(usize::from(idx)).copied());
+        }
         match self.pairs[pair_idx] {
             QueuePairState::HalfOpen { is_rx, .. } if is_rx == idx.is_multiple_of(2) => {
                 let previous = std::mem::replace(&mut self.pairs[pair_idx], QueuePairState::Empty);
@@ -159,13 +171,93 @@ impl Device {
             QueuePairState::Active if self.adapter.save_restore.is_some() => {
                 if let Err(error) = self.capture_stopped_pairs().await {
                     self.lifecycle.stop_error = Some(error);
-                    return ControlFlow::Break(None);
+                    if let Err(error) = self.retain_stopped_workers() {
+                        self.lifecycle.input_quiesce_failed = true;
+                        self.lifecycle.stop_error = Some(error);
+                        return ControlFlow::Break(None);
+                    }
+                    return ControlFlow::Break(
+                        self.lifecycle
+                            .retained_stop
+                            .as_ref()
+                            .and_then(|retained| retained.progress.get(usize::from(idx)).copied()),
+                    );
                 }
                 ControlFlow::Break(self.take_stopped_queue(idx))
             }
             QueuePairState::Stopped { .. } => ControlFlow::Break(self.take_stopped_queue(idx)),
             _ => ControlFlow::Continue(()),
         }
+    }
+
+    fn retain_stopped_workers(&mut self) -> anyhow::Result<()> {
+        let coordinator = self
+            .coordinator
+            .state()
+            .ok_or_else(|| anyhow::anyhow!("stopped virtio-net coordinator is unavailable"))?;
+        let mut progress = Vec::new();
+        for worker in &coordinator.workers {
+            let state = worker
+                .state()
+                .ok_or_else(|| anyhow::anyhow!("stopped virtio-net worker is unavailable"))?;
+            progress.push(state.virtio_state.rx_queue.queue_state());
+            progress.push(state.virtio_state.tx_queue.queue_state());
+        }
+        self.lifecycle.retained_stop = Some(RetainedStop {
+            restarted: vec![false; progress.len()],
+            progress,
+        });
+        Ok(())
+    }
+
+    /// A failed save never transfers ownership out of the worker. A rollback
+    /// reuses its original queues instead of constructing new descriptor owners.
+    pub(crate) fn restart_retained_queue(
+        &mut self,
+        idx: u16,
+        params: &QueueParams,
+        features: &VirtioDeviceFeatures,
+        initial_state: Option<QueueState>,
+    ) -> anyhow::Result<bool> {
+        let Some(retained) = self.lifecycle.retained_stop.as_mut() else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            !self.lifecycle.input_quiesce_failed,
+            "cannot restart a failed virtio-net device"
+        );
+        let index = usize::from(idx);
+        let progress = retained
+            .progress
+            .get(index)
+            .ok_or_else(|| anyhow::anyhow!("invalid retained virtio-net queue index"))?;
+        anyhow::ensure!(
+            initial_state == Some(*progress) && !retained.restarted[index],
+            "virtio-net rollback queue progress changed or was restarted twice"
+        );
+        let worker = self
+            .coordinator
+            .state()
+            .and_then(|coordinator| coordinator.workers.get(index / 2))
+            .and_then(|worker| worker.state())
+            .ok_or_else(|| anyhow::anyhow!("retained virtio-net worker is unavailable"))?;
+        let previous = &worker.virtio_state.params[index % 2];
+        anyhow::ensure!(
+            params.size == previous.size
+                && params.enable == previous.enable
+                && params.desc_addr == previous.desc_addr
+                && params.avail_addr == previous.avail_addr
+                && params.used_addr == previous.used_addr
+                && features.bank(0) == worker.negotiated_features.into_bits()
+                && features.bank(1) == worker.negotiated_features_bank1.into_bits(),
+            "virtio-net rollback queue configuration changed"
+        );
+        retained.restarted[index] = true;
+        if retained.restarted.iter().all(|restarted| *restarted) {
+            self.lifecycle.retained_stop = None;
+            self.lifecycle.stop_error = None;
+        }
+        Ok(true)
     }
 
     fn take_stopped_queue(&mut self, idx: u16) -> Option<QueueState> {
@@ -209,8 +301,18 @@ impl Device {
 
     /// Implements `save_device`.
     pub(crate) fn save_private_state(&mut self) -> Result<Option<SavedStateBlob>, SaveError> {
+        if self.lifecycle.input_quiesce_failed {
+            return Err(SaveError::Other(anyhow::anyhow!(
+                "virtio-net input quiesce rollback failed"
+            )));
+        }
         if let Some(error) = self.lifecycle.stop_error.take() {
             return Err(SaveError::Other(error));
+        }
+        if self.lifecycle.retained_stop.is_some() {
+            return Err(SaveError::Other(anyhow::anyhow!(
+                "virtio-net failed stop still owns its queue descriptors"
+            )));
         }
         let config = self.adapter.save_restore.as_ref().ok_or_else(|| {
             SaveError::Other(anyhow::anyhow!(

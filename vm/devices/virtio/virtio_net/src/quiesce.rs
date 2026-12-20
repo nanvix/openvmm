@@ -18,8 +18,33 @@ use crate::EndpointQueueState;
 use crate::Worker;
 use crate::WorkerError;
 use anyhow::Context as _;
+use pal_async::timer::Instant;
+use pal_async::timer::PolledTimer;
 use std::future::pending;
+use std::task::Poll;
+use std::time::Duration;
 use task_control::StopTask;
+
+const QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The disposition of a failed input-quiesce transaction.
+#[derive(Debug, thiserror::Error)]
+pub enum InputQuiesceError {
+    /// Input and workers were restored; the source can retry the checkpoint.
+    #[error("virtio-net input quiesce failed; source input was restored: {0:#}")]
+    RolledBack(#[source] anyhow::Error),
+    /// Device ownership could not be restored; the source must not resume.
+    #[error("virtio-net input quiesce failed ({quiesce:#}); rollback failed ({rollback:#})")]
+    Terminal {
+        #[source]
+        quiesce: anyhow::Error,
+        rollback: anyhow::Error,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("network endpoint quiesce timed out")]
+struct QuiesceTimeout;
 
 impl Device {
     /// Implements `quiesce_input`.
@@ -28,19 +53,49 @@ impl Device {
             self.adapter.save_restore.is_some(),
             "virtio-net input quiesce is unavailable without saved-state configuration"
         );
+        anyhow::ensure!(
+            !self.lifecycle.input_quiesce_failed,
+            "virtio-net input quiesce rollback failed; device cannot continue"
+        );
         self.lifecycle.input_quiesced = true;
-        self.quiesce_active_workers(true).await
+        match self.quiesce_active_workers(true).await {
+            Ok(()) => Ok(()),
+            Err(quiesce) => match self.resume_endpoint_input().await {
+                Ok(()) => Err(InputQuiesceError::RolledBack(quiesce).into()),
+                Err(rollback) => {
+                    self.lifecycle.input_quiesce_failed = true;
+                    Err(InputQuiesceError::Terminal { quiesce, rollback }.into())
+                }
+            },
+        }
     }
 
     /// Implements `resume_input`.
     pub(crate) async fn resume_endpoint_input(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.lifecycle.input_quiesce_failed,
+            "virtio-net input quiesce rollback failed; device cannot resume"
+        );
+        // The snapshot boundary also resumes every unit after a failed gate.
+        // A successful device-local rollback must not re-admit RX a second time.
+        if !self.lifecycle.input_quiesced {
+            return Ok(());
+        }
         self.resume_quiesced_input().await?;
         self.lifecycle.input_quiesced = false;
         Ok(())
     }
 
     pub(crate) async fn quiesce_active_workers(&mut self, restart: bool) -> anyhow::Result<()> {
+        let deadline = Instant::now() + QUIESCE_TIMEOUT;
         if !self.coordinator.is_running() && self.coordinator.state().is_none() {
+            anyhow::ensure!(
+                !self
+                    .pairs
+                    .iter()
+                    .any(|pair| matches!(pair, crate::QueuePairState::Active)),
+                "active virtio-net coordinator is unavailable"
+            );
             return Ok(());
         }
         self.coordinator.stop().await;
@@ -59,7 +114,7 @@ impl Device {
                     state.context("virtio-net worker state is unavailable during quiesce")?;
                 if let Some(queue) = queue.state.as_mut() {
                     state
-                        .quiesce_endpoint(queue)
+                        .quiesce_endpoint(queue, deadline)
                         .await
                         .map_err(anyhow::Error::new)?;
                 }
@@ -78,6 +133,13 @@ impl Device {
 
     async fn resume_quiesced_input(&mut self) -> anyhow::Result<()> {
         if !self.coordinator.is_running() && self.coordinator.state().is_none() {
+            anyhow::ensure!(
+                !self
+                    .pairs
+                    .iter()
+                    .any(|pair| matches!(pair, crate::QueuePairState::Active)),
+                "active virtio-net coordinator is unavailable"
+            );
             return Ok(());
         }
         self.coordinator.stop().await;
@@ -86,7 +148,6 @@ impl Device {
                 .coordinator
                 .state_mut()
                 .context("virtio-net coordinator state is unavailable")?;
-            coordinator.input_quiesced = false;
             for worker in &mut coordinator.workers {
                 worker.stop().await;
             }
@@ -96,6 +157,9 @@ impl Device {
                 if let Some(queue) = queue.state.as_mut() {
                     state.resume_endpoint(queue)?;
                 }
+            }
+            coordinator.input_quiesced = false;
+            for worker in &mut coordinator.workers {
                 worker.start();
             }
         }
@@ -126,12 +190,13 @@ impl Coordinator {
     }
 
     async fn quiesce_workers(&mut self) -> anyhow::Result<()> {
+        let deadline = Instant::now() + QUIESCE_TIMEOUT;
         for worker in &mut self.workers {
             let (queue, state) = worker.get_mut();
             let state = state.context("virtio-net worker state is unavailable")?;
             if let Some(queue) = queue.state.as_mut() {
                 state
-                    .quiesce_endpoint(queue)
+                    .quiesce_endpoint(queue, deadline)
                     .await
                     .map_err(anyhow::Error::new)?;
             }
@@ -144,15 +209,12 @@ impl Worker {
     async fn quiesce_endpoint(
         &mut self,
         queue_state: &mut EndpointQueueState,
+        deadline: Instant,
     ) -> Result<(), WorkerError> {
         for _ in 0..=usize::from(self.virtio_state.tx_queue_size) {
             while self.transmit_pending_segments(queue_state)? {}
 
-            queue_state
-                .queue
-                .quiesce(&mut self.active_state.pending_rx_packets)
-                .await
-                .map_err(WorkerError::Endpoint)?;
+            self.quiesce_queue(queue_state, deadline).await?;
             self.process_endpoint_rx(queue_state.queue.as_mut())?;
             self.process_endpoint_tx(queue_state.queue.as_mut())?;
 
@@ -163,11 +225,7 @@ impl Worker {
                     .iter()
                     .all(Option::is_none)
             {
-                let ownership = queue_state
-                    .queue
-                    .quiesce(&mut self.active_state.pending_rx_packets)
-                    .await
-                    .map_err(WorkerError::Endpoint)?;
+                let ownership = self.quiesce_queue(queue_state, deadline).await?;
                 if ownership.rx_ready != 0 || ownership.tx_ready != 0 {
                     return Err(WorkerError::Endpoint(anyhow::anyhow!(
                         "network endpoint retained completions after quiesce drain"
@@ -181,7 +239,32 @@ impl Worker {
         )))
     }
 
+    async fn quiesce_queue(
+        &mut self,
+        queue_state: &mut EndpointQueueState,
+        deadline: Instant,
+    ) -> Result<net_backend::quiesce::QueueQuiesceResult, WorkerError> {
+        let mut timer = PolledTimer::new(&self.driver);
+        let mut quiesce = queue_state
+            .queue
+            .quiesce(&mut self.active_state.pending_rx_packets);
+        std::future::poll_fn(|cx| {
+            if timer.poll_until(cx, deadline).is_ready() {
+                return Poll::Ready(Err(anyhow::Error::new(QuiesceTimeout)));
+            }
+            quiesce.as_mut().poll(cx)
+        })
+        .await
+        .map_err(WorkerError::Endpoint)
+    }
+
     fn resume_endpoint(&mut self, queue_state: &mut EndpointQueueState) -> anyhow::Result<()> {
+        // A failed quiesce may still hold completions. Publish them before
+        // re-admitting the remaining RX descriptors, never the completed ones.
+        self.process_endpoint_rx(queue_state.queue.as_mut())
+            .map_err(anyhow::Error::new)?;
+        self.process_endpoint_tx(queue_state.queue.as_mut())
+            .map_err(anyhow::Error::new)?;
         queue_state.queue.resume()?;
         let count = self
             .active_state
