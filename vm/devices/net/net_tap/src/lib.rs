@@ -11,6 +11,7 @@ pub mod resolver;
 pub mod tap;
 mod tx;
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use futures::io::AsyncRead;
 use inspect::InspectMut;
@@ -35,6 +36,7 @@ use net_backend::TxOffloadSupport;
 use net_backend::TxSegment;
 use net_backend_resources::egress::EgressPolicy;
 use pal_async::driver::Driver;
+use pal_async::timer::PolledTimer;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -244,6 +246,7 @@ struct TapQueue {
     read_since_pending: bool,
     tx: tx::TxState,
     input_quiesced: bool,
+    quiesce_timer: PolledTimer,
 }
 
 struct Inner {
@@ -301,6 +304,7 @@ impl TapQueue {
             read_since_pending: false,
             tx: tx::TxState::new(egress_policy),
             input_quiesced: false,
+            quiesce_timer: PolledTimer::new(driver),
         })
     }
 }
@@ -430,6 +434,10 @@ impl Queue for TapQueue {
     }
 
     fn resume(&mut self) -> anyhow::Result<()> {
+        if let Some(error) = &self.tx.error {
+            return Err(anyhow::Error::new(error.clone()))
+                .context("cannot resume a failed TAP transmit queue");
+        }
         self.input_quiesced = false;
         Ok(())
     }

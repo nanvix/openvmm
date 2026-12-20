@@ -62,6 +62,9 @@ use vmcore::vm_task::VmTaskDriverSource;
 pub(super) struct QueueHandleExt {
     replace_next_tx: Arc<Mutex<Option<Vec<u8>>>>,
     quiesce_notify: mesh::Receiver<()>,
+    pub(super) fail_next_quiesce: Arc<Mutex<bool>>,
+    pub(super) block_next_quiesce: Arc<Mutex<bool>>,
+    pub(super) fail_resume: Arc<Mutex<bool>>,
 }
 
 impl MockQueueHandle {
@@ -110,6 +113,9 @@ impl Endpoint for ForkMockEndpoint {
             egress_policy: self.egress_policy.clone(),
             replace_next_tx: handle.ext.replace_next_tx.clone(),
             quiesce_notify: handle.ext.quiesce_notify.sender(),
+            fail_next_quiesce: handle.ext.fail_next_quiesce.clone(),
+            block_next_quiesce: handle.ext.block_next_quiesce.clone(),
+            fail_resume: handle.ext.fail_resume.clone(),
         };
         self.endpoint.queue_tx.send(handle);
         queues.push(Box::new(queue));
@@ -153,6 +159,9 @@ struct ForkMockQueue {
     egress_policy: Option<EgressPolicy>,
     replace_next_tx: Arc<Mutex<Option<Vec<u8>>>>,
     quiesce_notify: mesh::Sender<()>,
+    fail_next_quiesce: Arc<Mutex<bool>>,
+    block_next_quiesce: Arc<Mutex<bool>>,
+    fail_resume: Arc<Mutex<bool>>,
 }
 
 impl InspectMut for ForkMockQueue {
@@ -189,10 +198,25 @@ impl net_backend::Queue for ForkMockQueue {
     ) -> anyhow::Result<QueueQuiesceResult> {
         self.quiesce_notify.send(());
         self.queue.rx_pending.lock().clear();
+        if std::mem::take(&mut *self.block_next_quiesce.lock()) {
+            std::future::pending::<()>().await;
+        }
+        if std::mem::take(&mut *self.fail_next_quiesce.lock()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "injected queue-stop timeout",
+            )
+            .into());
+        }
         Ok(QueueQuiesceResult {
             rx_ready: self.queue.rx_ready.lock().len(),
             tx_ready: self.queue.tx_completions.lock().iter().map(Vec::len).sum(),
         })
+    }
+
+    fn resume(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(!*self.fail_resume.lock(), "injected terminal queue failure");
+        Ok(())
     }
 
     fn tx_avail(

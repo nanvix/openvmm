@@ -17,6 +17,8 @@ mod quiesce;
 pub mod resolver;
 mod saved_state;
 
+pub use quiesce::InputQuiesceError;
+
 #[cfg(test)]
 mod tests;
 
@@ -62,6 +64,7 @@ use virtio::VirtioQueueCallbackWork;
 use virtio::device::saved_state::DeviceStateValidator;
 use virtio::in_order::InOrderCompletion;
 use virtio::queue::QueueCompletion;
+use virtio::queue::QueueParams;
 use virtio::queue::QueueState;
 use virtio::spec::VirtioDeviceFeatures;
 use vmcore::save_restore::RestoreError;
@@ -262,6 +265,7 @@ enum QueuePairState {
         driver: VmTaskDriver,
         queue: VirtioQueue,
         queue_size: u16,
+        params: QueueParams,
         /// true if this is the RX queue (even index), false if TX (odd).
         is_rx: bool,
         feature_banks: [u32; 2],
@@ -354,6 +358,9 @@ impl VirtioDevice for Device {
         let pair_idx = (idx / 2) as usize;
         let is_rx = idx.is_multiple_of(2);
 
+        if self.restart_retained_queue(idx, &resources.params, features, initial_state)? {
+            return Ok(());
+        }
         self.prepare_queue_start(pair_idx, is_rx, features)?;
         match &self.pairs[pair_idx] {
             QueuePairState::Empty | QueuePairState::Stopped { .. } => {
@@ -387,6 +394,7 @@ impl VirtioDevice for Device {
                     driver,
                     queue,
                     queue_size,
+                    params: resources.params,
                     is_rx,
                     feature_banks: [features.bank(0), features.bank(1)],
                 };
@@ -440,6 +448,7 @@ impl VirtioDevice for Device {
                     driver,
                     queue: pending_queue,
                     queue_size: pending_queue_size,
+                    params: pending_params,
                     is_rx: pending_is_rx,
                     feature_banks: _,
                 } = prev
@@ -467,6 +476,11 @@ impl VirtioDevice for Device {
                     tx_queue_size,
                     rx_in_order: InOrderCompletion::new(rx_queue_size),
                     tx_in_order: InOrderCompletion::new(tx_queue_size),
+                    params: if pending_is_rx {
+                        [pending_params, resources.params]
+                    } else {
+                        [resources.params, pending_params]
+                    },
                 };
                 self.insert_worker(
                     virtio_state,
@@ -972,6 +986,8 @@ impl AsyncRun<Worker> for NetQueue {
 
 #[derive(Inspect)]
 struct VirtioState {
+    #[inspect(skip)]
+    params: [QueueParams; 2],
     rx_queue: VirtioQueue,
     rx_queue_size: u16,
     tx_queue: VirtioQueue,

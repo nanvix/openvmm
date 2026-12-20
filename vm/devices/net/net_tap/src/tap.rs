@@ -192,6 +192,11 @@ pub struct Tap {
 }
 
 impl Tap {
+    #[cfg(test)]
+    pub(crate) fn from_test_fd(fd: OwnedFd) -> Self {
+        Self { tap: fd.into() }
+    }
+
     /// Wraps an already-open TAP fd and validates it.
     ///
     /// The fd must already have `TUNSETIFF` applied with `IFF_VNET_HDR`.
