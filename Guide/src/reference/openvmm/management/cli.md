@@ -89,7 +89,7 @@ describes the source definitions.
     in-hypervisor APIC
   * `no_enlightenments` — disable in-hypervisor Hyper-V enlightenment support
 
-  `hv` accepts the following parameter:
+  `hv` accepts the following parameters:
   * `stimer_floor_ms=<n>` — the shortest period, in milliseconds, of the
     guest's periodic synthetic timers (default 0: no floor). A timer that the
     guest programs with a shorter period expires at the floor instead, and
@@ -97,6 +97,10 @@ describes the source definitions.
     are slow enough that UEFI's 10 ms timer ticks would nest until the
     firmware's stack overflows; the firmware measures the time between ticks,
     so its clock stays right.
+  * `stage=<a|b>` — the guest's local APICs. `b` takes stage B, hv's own APICs,
+    where hv offers them, and `a` keeps stage A, OpenVMM's (default: stage A).
+    Where hv doesn't offer stage B, or its driver refuses it, the guest keeps
+    stage A; OpenVMM logs the stage that the partition runs in, and why.
 
   Examples:
   ```bash
@@ -105,6 +109,7 @@ describes the source definitions.
   --hypervisor whp:user_mode_apic,no_enlightenments
   --hypervisor kvm
   --hypervisor hv:stimer_floor_ms=20
+  --hypervisor hv:stage=b
   ```
 * `--isolation <MODE>`: Enable a confidential or isolated VM mode.
   Supported modes include `vbs` and, for `x86_64` guests on KVM or MSHV,

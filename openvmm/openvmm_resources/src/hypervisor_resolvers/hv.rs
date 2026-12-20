@@ -28,6 +28,9 @@ impl vm_resource::ResolveResource<HypervisorKind, HvHandle> for HvResolver {
         if let Some(ms) = resource.stimer_floor_ms {
             backend.set_periodic_timer_floor(Duration::from_millis(ms.into()));
         }
+        if let Some(keep) = resource.keep_stage_a {
+            backend.set_keep_stage_a(keep);
+        }
         Ok(ResolvedHypervisorBackend::new(backend))
     }
 }
