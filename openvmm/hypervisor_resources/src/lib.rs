@@ -57,6 +57,11 @@ pub struct HvHandle {
     /// `None` takes the backend's default, which is no floor, so `None` and
     /// `Some(0)` act alike.
     pub stimer_floor_ms: Option<u32>,
+    /// Whether the partition keeps stage A, the VMM's APICs, even where hv
+    /// offers stage B, its own APICs for children: `Some(true)` keeps stage
+    /// A, and `Some(false)` takes stage B where hv offers it. `None` takes the
+    /// backend's default, `virt_hv::DEFAULT_KEEP_STAGE_A`.
+    pub keep_stage_a: Option<bool>,
 }
 
 impl ResourceId<HypervisorKind> for HvHandle {

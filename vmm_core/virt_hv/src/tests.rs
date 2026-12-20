@@ -6,6 +6,7 @@ use crate::Error;
 use crate::Hv;
 use crate::HvPartition;
 use crate::HvProcessorBinder;
+use crate::Stage;
 use guestmem::GuestMemory;
 use hvdef::Vtl;
 use libhv::VirtualInterrupt;
@@ -51,6 +52,16 @@ const HYPERVISOR: u32 = 1 << 31;
 /// The root's TSC in the tests, which stands still, as libhv's fake's host TSC does, at the same
 /// value: so a child's TSC reads as it plus the partition's TSC offset in both.
 pub(crate) const ROOT_TSC: u64 = 1 << 40;
+
+/// An edge-triggered fixed interrupt for APIC ID 0, with vector 41h: hv's destination-based call
+/// takes it from a stage B partition, and refuses it from a stage A one.
+const MSI: VirtualInterrupt = VirtualInterrupt {
+    kind: InterruptType::FIXED,
+    level_triggered: false,
+    logical_destination: false,
+    destination: 0,
+    vector: 0x41,
+};
 
 fn root_tsc() -> u64 {
     ROOT_TSC
@@ -460,7 +471,7 @@ async fn keeps_stage_a_by_default(driver: DefaultDriver) {
 // Test: Ask for stage B from a fake hv that offers it, with hvdrv refusing stage B's flag, as an
 //       hvdrv from before stage B does.
 // Expected: the backend creates the partition again in stage A, which hv's destination-based call
-//       refuses.
+//       refuses, and says that hvdrv refused stage B.
 #[test]
 fn falls_back_to_stage_a_where_hvdrv_refuses_stage_b() {
     let fake = fake_hv_with_stage_b();
@@ -468,15 +479,35 @@ fn falls_back_to_stage_a_where_hvdrv_refuses_stage_b() {
     hv.set_keep_stage_a(false);
     let info = hv.info().unwrap();
     fake.fail_next(io::ErrorKind::InvalidInput, Status::SUCCESS);
-    let (child, stage_b) = hv.create_partition(&info).unwrap();
-    assert!(!stage_b);
-    let msi = VirtualInterrupt {
-        kind: InterruptType::FIXED,
-        level_triggered: false,
-        logical_destination: false,
-        destination: 0,
-        vector: 0x41,
-    };
-    let error = child.assert_virtual_interrupt(msi).unwrap_err();
+    let (child, stage) = hv.create_partition(&info).unwrap();
+    assert_eq!(stage, Stage::Refused);
+    let error = child.assert_virtual_interrupt(MSI).unwrap_err();
     assert_eq!(error.status(), Some(Status::FEATURE_UNAVAILABLE));
+}
+
+// Test: Create a partition on a fake hv that offers stage B, with the backend asked for it and with
+//       the backend keeping stage A, and on one that doesn't offer it, with the backend asked for
+//       it.
+// Expected: the backend says which stage each partition got, and why it's stage A where it is:
+//       stage B; stage A, which the backend keeps; and stage A, which hv doesn't offer. Only the
+//       stage B partition takes hv's destination-based call.
+#[test]
+fn says_which_stage_it_chose() {
+    let cases = [
+        (fake_hv_with_stage_b(), false, Stage::B),
+        (fake_hv_with_stage_b(), true, Stage::Kept),
+        (fake_hv(), false, Stage::NotOffered),
+    ];
+    for (fake, keep_stage_a, expected) in cases {
+        let mut hv = test_hv(&fake);
+        hv.set_keep_stage_a(keep_stage_a);
+        let info = hv.info().unwrap();
+        let (child, stage) = hv.create_partition(&info).unwrap();
+        assert_eq!(stage, expected);
+        assert_eq!(
+            child.assert_virtual_interrupt(MSI).is_ok(),
+            stage == Stage::B,
+            "{stage}"
+        );
+    }
 }

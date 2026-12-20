@@ -36,37 +36,59 @@ impl hypervisor_resources::HypervisorProbe for HvProbe {
         let handle = HvHandle {
             hv: hv.into(),
             stimer_floor_ms: None,
+            keep_stage_a: None,
         };
         Ok(Some(handle.into_resource()))
     }
 
     fn new_resource(&self, params: &[(&str, &str)]) -> anyhow::Result<Resource<HypervisorKind>> {
-        let stimer_floor_ms = parse_hv_params(params)?;
+        let HvParams {
+            stimer_floor_ms,
+            keep_stage_a,
+        } = parse_hv_params(params)?;
         let hv = open_hv().context("hv is not available")?;
         let handle = HvHandle {
             hv: hv.into(),
             stimer_floor_ms,
+            keep_stage_a,
         };
         Ok(handle.into_resource())
     }
 }
 
-/// Parses hv's parameters: `stimer_floor_ms=<n>`, the floor in milliseconds on the periods of the
-/// guest's periodic synthetic timers (0 keeps the guest's periods), which it returns.
-fn parse_hv_params(params: &[(&str, &str)]) -> anyhow::Result<Option<u32>> {
-    let mut stimer_floor_ms = None;
+/// hv's parameters, from `--hypervisor hv:<key>=<value>,...`. `None` takes the backend's default.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HvParams {
+    /// `stimer_floor_ms=<n>`: the floor in milliseconds on the periods of the guest's periodic
+    /// synthetic timers (0 keeps the guest's periods).
+    stimer_floor_ms: Option<u32>,
+    /// `stage=a` or `stage=b`: whether the partition keeps stage A, the VMM's APICs (`true`), or
+    /// takes stage B, hv's, where hv offers it (`false`).
+    keep_stage_a: Option<bool>,
+}
+
+/// Parses hv's parameters, failing on an unknown key or a value that the key doesn't take.
+fn parse_hv_params(params: &[(&str, &str)]) -> anyhow::Result<HvParams> {
+    let mut parsed = HvParams::default();
     for &(key, value) in params {
         match key {
             "stimer_floor_ms" => {
                 let ms = value
                     .parse()
                     .with_context(|| format!("invalid value for hv parameter {key}: {value}"))?;
-                stimer_floor_ms = Some(ms);
+                parsed.stimer_floor_ms = Some(ms);
+            }
+            "stage" => {
+                parsed.keep_stage_a = Some(match value {
+                    "a" => true,
+                    "b" => false,
+                    _ => anyhow::bail!("invalid value for hv parameter {key}: {value} (a or b)"),
+                });
             }
             _ => anyhow::bail!("unknown hv parameter: {key}"),
         }
     }
-    Ok(stimer_floor_ms)
+    Ok(parsed)
 }
 
 fn open_hv() -> std::io::Result<fs_err::File> {

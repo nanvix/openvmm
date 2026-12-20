@@ -121,7 +121,8 @@ pub struct Hv {
 pub const DEFAULT_PERIODIC_TIMER_FLOOR: Duration = Duration::ZERO;
 
 /// Whether children keep stage A by default where hv offers stage B: they do, until the backend
-/// takes all of stage B, so a partition gets stage B only after `Hv::set_keep_stage_a(false)`.
+/// takes all of stage B, so a partition gets stage B only after `Hv::set_keep_stage_a(false)`,
+/// which OpenVMM's `--hypervisor hv:stage=b` calls.
 pub const DEFAULT_KEEP_STAGE_A: bool = true;
 
 impl Hv {
@@ -207,41 +208,67 @@ impl virt::Hypervisor for Hv {
         }
         let supported = cpuid::Supported::query(&self.hv, self.cpuid)?;
         kick::init()?;
-        let (partition, stage_b) = self.create_partition(&info)?;
+        let (partition, stage) = self.create_partition(&info)?;
         Ok(HvProtoPartition {
             config,
             info,
             supported,
             partition,
-            stage_b,
+            stage_b: stage == Stage::B,
             rdtsc: self.rdtsc,
             periodic_timer_floor: self.periodic_timer_floor,
         })
     }
 }
 
+/// A child's stage, as [`Hv::create_partition`] chose it, and why it's stage A where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Stage B: hv keeps the VPs' APICs.
+    B,
+    /// Stage A, the VMM's APICs, which the backend keeps ([`Hv::set_keep_stage_a`]).
+    Kept,
+    /// Stage A, since hv's features don't offer stage B.
+    NotOffered,
+    /// Stage A, since hvdrv refused stage B's flag.
+    Refused,
+}
+
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Stage::B => "stage B, hv's APICs",
+            Stage::Kept => "stage A, the VMM's APICs, which the backend keeps",
+            Stage::NotOffered => "stage A, the VMM's APICs, since hv doesn't offer stage B",
+            Stage::Refused => "stage A, the VMM's APICs, since hvdrv refused stage B",
+        })
+    }
+}
+
 impl Hv {
-    /// Creates a child, in stage B where hv offers it and the backend doesn't keep stage A; says
-    /// whether it did. An hvdrv that doesn't serve stage B refuses the flag, though an older one
-    /// still passes hv's features on, so the child keeps stage A then.
-    fn create_partition(&self, info: &libhv::Info) -> Result<(libhv::Partition, bool), Error> {
-        if self.keep_stage_a || info.features.0 & Features::APIC.0 == 0 {
-            return Ok((self.hv.create_partition()?, false));
-        }
-        match self
-            .hv
-            .create_partition_with(CreatePartitionInput::FLAG_APIC)
-        {
-            Ok(partition) => Ok((partition, true)),
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                tracing::info!(
-                    error = &error as &dyn std::error::Error,
-                    "stage B refused, so the partition keeps stage A"
-                );
-                Ok((self.hv.create_partition()?, false))
+    /// Creates a child, in stage B where hv offers it and the backend doesn't keep stage A, and
+    /// returns its stage. An hvdrv that doesn't serve stage B refuses the flag, though an older one
+    /// still passes hv's features on, so the child keeps stage A then. It logs the stage at the
+    /// info level, as "the partition runs in <stage>", which hv's scenarios look for.
+    fn create_partition(&self, info: &libhv::Info) -> Result<(libhv::Partition, Stage), Error> {
+        let (partition, stage) = if self.keep_stage_a {
+            (self.hv.create_partition()?, Stage::Kept)
+        } else if info.features.0 & Features::APIC.0 == 0 {
+            (self.hv.create_partition()?, Stage::NotOffered)
+        } else {
+            match self
+                .hv
+                .create_partition_with(CreatePartitionInput::FLAG_APIC)
+            {
+                Ok(partition) => (partition, Stage::B),
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    (self.hv.create_partition()?, Stage::Refused)
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => Err(error.into()),
-        }
+        };
+        tracing::info!("the partition runs in {stage}");
+        Ok((partition, stage))
     }
 }
 
