@@ -115,6 +115,7 @@ pub(crate) fn resolve(
             children,
             owner,
             limits,
+            retire_on_capture,
         } => {
             validate_tag(resource, stable_id)?;
             let VirtioFsBackend::Aggregate { children: roots } = &resource.fs else {
@@ -169,7 +170,12 @@ pub(crate) fn resolve(
                     .collect::<Vec<_>>(),
                 profile.clone(),
             )?;
-            VirtioFsDevice::new_microvm(driver_source, profile, fs, None)?
+            let device = VirtioFsDevice::new_microvm(driver_source, profile, fs, None)?;
+            if *retire_on_capture {
+                device.retire_unused_aggregate_on_capture()?
+            } else {
+                device
+            }
         }
     };
     Ok(Some(device))
@@ -312,6 +318,7 @@ mod tests {
                         .collect(),
                     owner: MicrovmFsOwner::Vmm,
                     limits: MicrovmFsLimits::Default,
+                    retire_on_capture: false,
                 },
             },
             VirtioResolveInput {
@@ -398,6 +405,7 @@ mod tests {
                         }],
                         owner: MicrovmFsOwner::Vmm,
                         limits: MicrovmFsLimits::Default,
+                        retire_on_capture: false,
                     },
                 },
                 VirtioResolveInput {

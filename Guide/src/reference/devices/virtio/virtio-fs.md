@@ -394,6 +394,22 @@ numbering, the restored share keeps numbering all of its objects that way.
 
 ## Snapshot attachments
 
+`--microvm-mount-retire-on-capture` opts a cold `--mount-aggregate` launch
+with `--snapshot-destination` into retiring its unused share. After the guest
+unmounts and destroys the FUSE session, capture saves the existing dormant
+device slot, with no host attachment, root identity, or canonical host paths.
+An initialized session, nonroot inode, open handle, or admitted request
+refuses capture before publication; rollback retains the source attachment.
+Without the flag, capture keeps the existing active-attachment behavior.
+The captured guest command line retains its canonical aggregate bootstrap;
+this is not a host attachment and does not authorize a new mount on restore.
+
+Restore a retired continuation with neither `--mount` nor `--mount-aggregate`.
+The dormant slot needs no source host directory, and a guest remount cannot
+reach the retired share. The general dormant-slot restore interface can bind
+a new share, so callers of this continuation must enforce this no-host-mount
+invariant; retirement does not authorize rebinding or hotplug.
+
 A microVM snapshot stores FUSE negotiation, namespace identifiers, lookup
 counts, reopenable handles, directory cookies, and virtqueue progress. It
 does not copy the host directory or serialize native file descriptors and

@@ -58,6 +58,8 @@ use std::path::PathBuf;
 /// The live host side of the microVM filesystem.
 #[derive(Clone, Debug)]
 pub(crate) struct MicrovmFilesystemHost {
+    /// Device save must validate retirement before this attachment is omitted.
+    pub(crate) retire_on_capture: bool,
     /// Snapshot identity of the filesystem's attachment.
     pub(crate) attachment: SnapshotAttachment,
     /// Canonical host root of a single directory; empty for an aggregate.
@@ -68,6 +70,27 @@ pub(crate) struct MicrovmFilesystemHost {
 }
 
 impl MicrovmFilesystemHost {
+    pub(crate) fn capture_source<'a>(
+        &'a self,
+        config: &'a openvmm_defs::microvm::MicrovmFilesystemConfig,
+    ) -> Option<openvmm_helpers::snapshot::microvm::MicrovmFilesystemSource<'a>> {
+        if self.retire_on_capture {
+            return None;
+        }
+        Some(
+            openvmm_helpers::snapshot::microvm::MicrovmFilesystemSource {
+                config,
+                canonical_host_path: &self.root_path,
+                attachment: self.attachment.clone(),
+                children: self
+                    .children
+                    .iter()
+                    .map(|(root_path, attachment)| (root_path.as_path(), attachment))
+                    .collect(),
+            },
+        )
+    }
+
     /// Returns every live host root of the filesystem.
     pub(crate) fn root_paths(&self) -> Vec<&Path> {
         if self.children.is_empty() {

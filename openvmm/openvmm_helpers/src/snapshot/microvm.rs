@@ -1307,7 +1307,7 @@ pub fn microvm_machine_contract(
         "microVM virtio-fs slot {} must be discovered once by the effective command line",
         slot.stable_id
     );
-    // The bootstrap tokens of the attached filesystem, exactly.
+    // Keep the guest's aggregate bootstrap when capture retired its attachment.
     let bootstrap = tokens
         .iter()
         .copied()
@@ -1322,10 +1322,13 @@ pub fn microvm_machine_contract(
             .any(|prefix| token.starts_with(prefix))
         })
         .collect::<Vec<_>>();
-    let expected_bootstrap = filesystem
-        .as_ref()
-        .map(|filesystem| filesystem.config.command_line_fragment(slot))
-        .unwrap_or_default();
+    let expected_bootstrap = if let Some(filesystem) = &filesystem {
+        filesystem.config.command_line_fragment(slot)
+    } else {
+        openvmm_defs::microvm::retired_microvm_aggregate_bootstrap(&effective_command_line)
+            .context("microVM filesystem command line does not match its saved policy")?
+            .join(" ")
+    };
     anyhow::ensure!(
         bootstrap
             == expected_bootstrap

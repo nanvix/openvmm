@@ -818,6 +818,39 @@ fn validate_microvm_guest_mount_target(
     Ok(())
 }
 
+/// Validates the retained bootstrap of an aggregate whose snapshot slot is dormant.
+/// This describes the captured guest command line, not a new host attachment.
+pub fn retired_microvm_aggregate_bootstrap(command_line: &str) -> anyhow::Result<Vec<&str>> {
+    let bootstrap = command_line
+        .split_ascii_whitespace()
+        .filter(|token| {
+            [
+                "virtfs_dir=",
+                "virtfs_tag=",
+                "virtfs_mode=",
+                "virtfs_aggregate=",
+            ]
+            .iter()
+            .any(|prefix| token.starts_with(prefix))
+        })
+        .collect::<Vec<_>>();
+    if bootstrap.is_empty() {
+        return Ok(bootstrap);
+    }
+    let [target, "virtfs_tag=microvm", mode, "virtfs_aggregate=1"] = bootstrap.as_slice() else {
+        anyhow::bail!("dormant microVM slot requires the exact retired aggregate bootstrap");
+    };
+    let target = target
+        .strip_prefix("virtfs_dir=")
+        .ok_or_else(|| anyhow::anyhow!("retired aggregate is missing its guest target"))?;
+    validate_microvm_guest_mount_target(target)?;
+    anyhow::ensure!(
+        matches!(*mode, "virtfs_mode=ro" | "virtfs_mode=rw"),
+        "retired aggregate has an invalid access mode"
+    );
+    Ok(bootstrap)
+}
+
 impl MicrovmFilesystemConfig {
     /// Validates and constructs the microVM filesystem configuration.
     pub fn new(
@@ -1646,6 +1679,12 @@ fn validate_microvm_command_line(config: &Config) -> anyhow::Result<()> {
         tokens.starts_with(&base_tokens),
         "microVM command line does not begin with the ABI base tokens"
     );
+    let retired_bootstrap =
+        if !config.microvm.filesystem_bootstrap && config.microvm.filesystems.is_empty() {
+            retired_microvm_aggregate_bootstrap(cmdline)?
+        } else {
+            Vec::new()
+        };
     for prefix in [
         "earlycon=",
         "console=",
@@ -1682,11 +1721,16 @@ fn validate_microvm_command_line(config: &Config) -> anyhow::Result<()> {
                 usize::from(config.microvm.network.is_some())
             }
             "virtnet_ip6=" | "virtnet_gw6=" => usize::from(config.microvm.network.is_some()),
-            "virtfs_dir=" | "virtfs_tag=" | "virtfs_mode=" => bootstrapped.len(),
-            "virtfs_aggregate=" => bootstrapped
-                .iter()
-                .filter(|filesystem| filesystem.is_aggregate())
-                .count(),
+            "virtfs_dir=" | "virtfs_tag=" | "virtfs_mode=" => {
+                bootstrapped.len() + usize::from(!retired_bootstrap.is_empty())
+            }
+            "virtfs_aggregate=" => {
+                usize::from(!retired_bootstrap.is_empty())
+                    + bootstrapped
+                        .iter()
+                        .filter(|filesystem| filesystem.is_aggregate())
+                        .count()
+            }
             _ => 1,
         };
         anyhow::ensure!(
@@ -1746,6 +1790,7 @@ fn validate_microvm_command_line(config: &Config) -> anyhow::Result<()> {
             );
         }
     }
+    expected_discovery.extend(retired_bootstrap.into_iter().map(str::to_owned));
     check_microvm_discovery_tokens(&tokens, &expected_discovery)
 }
 
@@ -3932,6 +3977,35 @@ mod tests {
                 .is_err()
         );
         assert!(build_microvm_command_line(&["virtfs_aggregate=1".to_owned()], false).is_err());
+    }
+
+    #[test]
+    fn retired_aggregate_bootstrap_requires_canonical_target_and_complete_policy() {
+        for mode in ["ro", "rw"] {
+            let valid = format!(
+                "quiet virtfs_dir=/run/shares virtfs_tag=microvm virtfs_mode={mode} virtfs_aggregate=1"
+            );
+            retired_microvm_aggregate_bootstrap(&valid).unwrap();
+            for invalid in [
+                valid.replace("virtfs_aggregate=1", ""),
+                valid.replace("virtfs_aggregate=1", "virtfs_aggregate=0"),
+                valid.replace("virtfs_tag=microvm", "virtfs_tag=other"),
+                valid.replace("/run/shares", "/run/../shares"),
+                valid.replace("/run/shares", "/"),
+                valid.replace(&format!("virtfs_mode={mode}"), "virtfs_mode=unknown"),
+                format!("{valid} virtfs_aggregate=1"),
+            ] {
+                assert!(
+                    retired_microvm_aggregate_bootstrap(&invalid).is_err(),
+                    "{invalid}"
+                );
+            }
+        }
+        assert!(
+            retired_microvm_aggregate_bootstrap("quiet")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

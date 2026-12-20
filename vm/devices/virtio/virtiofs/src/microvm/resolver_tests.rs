@@ -52,6 +52,7 @@ fn resource(
                 }],
                 owner,
                 limits,
+                retire_on_capture: false,
             },
         )
     } else {

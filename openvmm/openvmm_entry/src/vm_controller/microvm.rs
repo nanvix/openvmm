@@ -363,18 +363,7 @@ impl SnapshotBoundaryController<'_> {
                 .filesystems
                 .first()
                 .zip(self.microvm.resources.filesystem.as_ref())
-                .map(|(config, host)| {
-                    openvmm_helpers::snapshot::microvm::MicrovmFilesystemSource {
-                        config,
-                        canonical_host_path: &host.root_path,
-                        attachment: host.attachment.clone(),
-                        children: host
-                            .children
-                            .iter()
-                            .map(|(root_path, attachment)| (root_path.as_path(), attachment))
-                            .collect(),
-                    }
-                });
+                .and_then(|(config, host)| host.capture_source(config));
             // A platform capture binds no block, whatever generation it took.
             let generation = self
                 .microvm

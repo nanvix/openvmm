@@ -134,6 +134,7 @@ impl<'a> MicrovmConfigBuilder<'a> {
             None
         };
         if opt.microvm.snapshot_destination.is_some()
+            && !opt.microvm.microvm_mount_retire_on_capture
             && let Some(filesystem) = &filesystem
         {
             tracing::warn!(
@@ -214,6 +215,7 @@ impl<'a> MicrovmConfigBuilder<'a> {
             filesystem: filesystem
                 .as_ref()
                 .map(|filesystem| super::MicrovmFilesystemHost {
+                    retire_on_capture: opt.microvm.microvm_mount_retire_on_capture,
                     attachment: filesystem.attachment.clone(),
                     root_path: PathBuf::from(&filesystem.root_path),
                     children: filesystem
@@ -672,6 +674,7 @@ impl<'a> MicrovmConfigBuilder<'a> {
                             .collect(),
                         owner: filesystem_owner_mode(filesystem.config.owner),
                         limits: filesystem_limits(filesystem.config.limits),
+                        retire_on_capture: self.opt.microvm.microvm_mount_retire_on_capture,
                     },
                 ),
                 Some(filesystem) => (
