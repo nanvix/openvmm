@@ -82,6 +82,46 @@ fn resource(
 }
 
 #[async_test]
+async fn aggregate_retirement_resource_selects_dormant_save(driver: DefaultDriver) {
+    use super::saved_state::SavedState;
+    use virtio::VirtioDevice;
+
+    let root = tempfile::tempdir().unwrap();
+    let driver = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+    for retire in [false, true] {
+        let mut resource = resource(
+            root.path(),
+            root.path(),
+            true,
+            MicrovmFsOwner::Vmm,
+            ResourceLimits::Default,
+        );
+        let VirtioFsProfile::MicrovmAggregate {
+            retire_on_capture, ..
+        } = &mut resource.profile
+        else {
+            unreachable!("the test requests an aggregate");
+        };
+        *retire_on_capture = retire;
+        let mut device = resolve(&resource, &driver).unwrap().unwrap();
+        device.quiesce_input().await.unwrap();
+        let saved = device
+            .save_device()
+            .unwrap()
+            .unwrap()
+            .parse::<SavedState>()
+            .unwrap();
+        assert_eq!(saved.dormant, retire);
+        if retire {
+            assert!(saved.attachment_root_identity.is_empty());
+            assert!(saved.aggregate_children.is_empty());
+        } else {
+            assert_eq!(saved.aggregate_children.len(), 1);
+        }
+    }
+}
+
+#[async_test]
 async fn resource_presets_and_existing_owners_reach_both_backend_profiles(driver: DefaultDriver) {
     let root = tempfile::tempdir().unwrap();
     let driver = VmTaskDriverSource::new(SingleDriverBackend::new(driver));

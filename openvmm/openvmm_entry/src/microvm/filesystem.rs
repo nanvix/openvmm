@@ -1640,6 +1640,47 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_retirement_launch_preserves_the_cold_share() {
+        pal_async::DefaultPool::run_with(async |driver| {
+            let root = tempfile::tempdir().unwrap();
+            let kernel = tempfile::NamedTempFile::new().unwrap();
+            let options = aggregate_options(
+                &[format!("rootfs,{},ro", root.path().display())],
+                &[
+                    "--kernel",
+                    kernel.path().to_str().unwrap(),
+                    "--single-process",
+                    "--snapshot-destination",
+                    "capture",
+                    "--microvm-mount-retire-on-capture",
+                ],
+            );
+            let mesh = crate::VmmMesh::new(&driver, true).unwrap();
+            let result = crate::vm_config_from_command_line(
+                driver,
+                &mesh,
+                &options,
+                &super::super::MicrovmRestore::default(),
+            )
+            .await;
+            mesh.shutdown().await;
+            let (config, resources) = result.unwrap();
+            assert_eq!(config.microvm.filesystems.len(), 1);
+            let host = resources.microvm.filesystem.unwrap();
+            assert!(host.retire_on_capture);
+            assert_eq!(host.children.len(), 1);
+            assert_eq!(
+                host.children[0].0,
+                fs_err::canonicalize(root.path()).unwrap()
+            );
+            assert!(
+                host.capture_source(&config.microvm.filesystems[0])
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
     fn retired_aggregate_contract_keeps_slot_without_host_identity_or_paths() {
         let root = tempfile::tempdir().unwrap();
         let options = aggregate_options(
