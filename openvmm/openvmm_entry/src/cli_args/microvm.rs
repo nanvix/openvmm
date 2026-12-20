@@ -649,6 +649,17 @@ pub struct MicrovmCli {
     )]
     pub microvm_mount_aggregate: Option<String>,
 
+    /// Save an unused aggregate as a dormant slot, without host paths or identity.
+    ///
+    /// Capture refuses a live FUSE session, inode, handle, or admitted request.
+    /// Restore this continuation without --mount or --mount-aggregate.
+    #[clap(
+        long = "microvm-mount-retire-on-capture",
+        requires_all = ["microvm_mount_aggregate", "snapshot_destination"],
+        conflicts_with = "restore_snapshot"
+    )]
+    pub microvm_mount_retire_on_capture: bool,
+
     /// expose a host directory or, with `file`, a regular host file as a
     /// named child of the `--mount-aggregate` root
     ///
@@ -1001,7 +1012,8 @@ impl Options {
                 && self.microvm.microvm_mount_allow.is_empty()
                 && self.microvm.microvm_mount_write.is_empty()
                 && self.microvm.microvm_mount_owner.is_none()
-                && self.microvm.microvm_mount_limits.is_none(),
+                && self.microvm.microvm_mount_limits.is_none()
+                && !self.microvm.microvm_mount_retire_on_capture,
             "{kind} microVM restore does not support host shares"
         );
         for (present, option) in [
@@ -1056,6 +1068,7 @@ impl Options {
                     && self.microvm.microvm_mount_write.is_empty()
                     && self.microvm.microvm_mount_owner.is_none()
                     && self.microvm.microvm_mount_limits.is_none()
+                    && !self.microvm.microvm_mount_retire_on_capture
                     && self.microvm.microvm_sandbox_block.is_empty()
                     && self.microvm.microvm_workload_identity.is_none()
                     && self.microvm.microvm_lifecycle.is_none()
@@ -1392,6 +1405,13 @@ impl Options {
         );
         let has_filesystem =
             self.microvm.microvm_mount.is_some() || self.microvm.microvm_mount_aggregate.is_some();
+        anyhow::ensure!(
+            !self.microvm.microvm_mount_retire_on_capture
+                || (self.microvm.microvm_mount_aggregate.is_some()
+                    && self.microvm.snapshot_destination.is_some()
+                    && self.restore_snapshot.is_none()),
+            "--microvm-mount-retire-on-capture requires a cold --mount-aggregate launch with --snapshot-destination"
+        );
         anyhow::ensure!(
             has_filesystem
                 || (self.microvm.microvm_mount_deny.is_empty()
@@ -1816,6 +1836,46 @@ mod tests {
     use openvmm_defs::microvm::build_microvm_control_command_line;
     use openvmm_defs::microvm::check_microvm_command_line;
     use test_with_tracing::test;
+
+    #[test]
+    fn aggregate_capture_retirement_requires_explicit_cold_capture() {
+        let valid = [
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--mount-aggregate",
+            "/run/shares",
+            "--mount-child",
+            "rootfs,carrier,ro,file",
+            "--snapshot-destination",
+            "capture",
+            "--microvm-mount-retire-on-capture",
+        ];
+        let options = Options::try_parse_from(valid).unwrap();
+        options.validate_microvm_options().unwrap();
+        for removed in ["--mount-aggregate", "--snapshot-destination"] {
+            let mut arguments = valid.to_vec();
+            let index = arguments
+                .iter()
+                .position(|argument| *argument == removed)
+                .unwrap();
+            arguments.drain(index..index + 2);
+            assert!(Options::try_parse_from(arguments).is_err());
+        }
+        let mut standard = Options::try_parse_from(valid).unwrap();
+        standard.machine = MachineProfileCli::Standard;
+        assert!(standard.validate_microvm_options().is_err());
+        let mut no_capture = Options::try_parse_from(valid).unwrap();
+        no_capture.microvm.snapshot_destination = None;
+        assert!(no_capture.validate_microvm_options().is_err());
+        let mut restore = options;
+        restore.restore_snapshot = Some("snapshot".into());
+        assert!(restore.validate_microvm_options().is_err());
+        assert!(
+            Options::try_parse_from(valid.into_iter().chain(["--restore-snapshot", "snapshot"]))
+                .is_err()
+        );
+    }
 
     #[test]
     fn test_machine_profile_option_parsed() {

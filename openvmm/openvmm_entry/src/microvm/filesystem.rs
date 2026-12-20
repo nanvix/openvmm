@@ -1150,6 +1150,13 @@ mod tests {
     pub(super) fn effective_contract(
         filesystem: Option<&EffectiveMicrovmFilesystem>,
     ) -> openvmm_helpers::snapshot::microvm::SnapshotMachineContract {
+        effective_contract_with_retirement(filesystem, false)
+    }
+
+    fn effective_contract_with_retirement(
+        filesystem: Option<&EffectiveMicrovmFilesystem>,
+        retire_on_capture: bool,
+    ) -> openvmm_helpers::snapshot::microvm::SnapshotMachineContract {
         let slot = &openvmm_defs::microvm::MICROVM_FILESYSTEM_SLOTS[0];
         let mut command_line = build_microvm_command_line(&[], false).unwrap();
         openvmm_defs::microvm::append_microvm_virtio_discovery(
@@ -1178,23 +1185,24 @@ mod tests {
         .map(str::to_owned)
         .to_vec();
         state_unit_names.push(format!("virtiofs-{}", slot.mmio_base));
+        let host = filesystem.map(|filesystem| super::super::MicrovmFilesystemHost {
+            retire_on_capture,
+            attachment: filesystem.attachment.clone(),
+            root_path: filesystem.root_path.clone().into(),
+            children: filesystem
+                .children
+                .iter()
+                .map(|(root, attachment)| (root.into(), attachment.clone()))
+                .collect(),
+        });
         openvmm_helpers::snapshot::microvm::microvm_machine_contract(
             if cfg!(windows) { "whp" } else { "kvm" },
             openvmm_helpers::snapshot::microvm::MICROVM_BOOT_LAYOUT_VERSION,
             command_line,
             None,
-            filesystem.map(|filesystem| {
-                openvmm_helpers::snapshot::microvm::MicrovmFilesystemSource {
-                    config: &filesystem.config,
-                    canonical_host_path: Path::new(&filesystem.root_path),
-                    attachment: filesystem.attachment.clone(),
-                    children: filesystem
-                        .children
-                        .iter()
-                        .map(|(root_path, attachment)| (Path::new(root_path), attachment))
-                        .collect(),
-                }
-            }),
+            filesystem
+                .zip(host.as_ref())
+                .and_then(|(filesystem, host)| host.capture_source(&filesystem.config)),
             None,
             None,
             Vec::new(),
@@ -1629,6 +1637,131 @@ mod tests {
             restore,
         )?
         .context("the options request no filesystem")
+    }
+
+    #[test]
+    fn aggregate_retirement_launch_preserves_the_cold_share() {
+        pal_async::DefaultPool::run_with(async |driver| {
+            let root = tempfile::tempdir().unwrap();
+            let kernel = tempfile::NamedTempFile::new().unwrap();
+            let options = aggregate_options(
+                &[format!("rootfs,{},ro", root.path().display())],
+                &[
+                    "--kernel",
+                    kernel.path().to_str().unwrap(),
+                    "--single-process",
+                    "--snapshot-destination",
+                    "capture",
+                    "--microvm-mount-retire-on-capture",
+                ],
+            );
+            let mesh = crate::VmmMesh::new(&driver, true).unwrap();
+            let result = crate::vm_config_from_command_line(
+                driver,
+                &mesh,
+                &options,
+                &super::super::MicrovmRestore::default(),
+            )
+            .await;
+            mesh.shutdown().await;
+            let (config, resources) = result.unwrap();
+            assert_eq!(config.microvm.filesystems.len(), 1);
+            let host = resources.microvm.filesystem.unwrap();
+            assert!(host.retire_on_capture);
+            assert_eq!(host.children.len(), 1);
+            assert_eq!(
+                host.children[0].0,
+                fs_err::canonicalize(root.path()).unwrap()
+            );
+            assert!(
+                host.capture_source(&config.microvm.filesystems[0])
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn retired_aggregate_contract_keeps_slot_without_host_identity_or_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let options = aggregate_options(
+            &[format!("rootfs,{},ro", root.path().display())],
+            &[
+                "--snapshot-destination",
+                "capture",
+                "--microvm-mount-retire-on-capture",
+            ],
+        );
+        let filesystem = options_filesystem(&options, None).unwrap();
+        let active = effective_contract(Some(&filesystem));
+        assert!(active.microvm_filesystem.is_some());
+        assert!(
+            active
+                .attachments
+                .iter()
+                .any(|attachment| attachment.stable_id == MICROVM_FILESYSTEM_STABLE_ID)
+        );
+        let retired = effective_contract_with_retirement(Some(&filesystem), true);
+        assert!(retired.microvm_filesystem.is_none());
+        assert!(
+            retired
+                .attachments
+                .iter()
+                .all(|attachment| attachment.stable_id != MICROVM_FILESYSTEM_STABLE_ID)
+        );
+        assert_eq!(retired.devices, active.devices);
+        assert_eq!(
+            retired.effective_command_line,
+            active.effective_command_line
+        );
+        assert_eq!(
+            retired.microvm_filesystem_slot_version,
+            active.microvm_filesystem_slot_version
+        );
+        drop(root);
+        assert!(
+            effective_microvm_filesystem(
+                None,
+                MicrovmFilesystemPolicyPaths {
+                    denied: &[],
+                    allowed: &[],
+                    writable: &[]
+                },
+                VMM,
+                openvmm_defs::microvm::MicrovmFilesystemLimits::Default,
+                Some(&retired),
+            )
+            .unwrap()
+            .is_none()
+        );
+        let restore = super::super::MicrovmRestore {
+            machine_contract: Some(retired.clone()),
+            ..Default::default()
+        };
+        pal_async::DefaultPool::run_with(async |driver| {
+            let kernel = tempfile::NamedTempFile::new().unwrap();
+            let options = Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--single-process",
+                "--kernel",
+                kernel.path().to_str().unwrap(),
+            ])
+            .unwrap();
+            let mesh = crate::VmmMesh::new(&driver, true).unwrap();
+            let result =
+                crate::vm_config_from_command_line(driver, &mesh, &options, &restore).await;
+            mesh.shutdown().await;
+            let (config, resources) = result.unwrap();
+            assert!(config.microvm.filesystems.is_empty());
+            assert!(resources.microvm.filesystem.is_none());
+            assert!(
+                config
+                    .virtio_devices
+                    .iter()
+                    .any(|(_, device)| device.id() == "virtiofs")
+            );
+        });
     }
 
     #[test]

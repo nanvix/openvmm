@@ -62,6 +62,8 @@ pub enum VirtioFsProfile {
         owner: MicrovmFsOwner,
         /// Fixed capacity preset, shared by every child.
         limits: MicrovmFsLimits,
+        /// Save the dormant slot only if the aggregate is uninitialized and empty.
+        retire_on_capture: bool,
     },
     MicrovmDormant {
         stable_id: String,

@@ -56,6 +56,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CaptureRetirementError {
+    #[error("capture retirement requires an aggregate attachment")]
+    NotAggregate,
+    #[error("capture retirement requires an uninitialized FUSE session")]
+    Initialized,
+    #[error("capture retirement refuses an open filesystem handle")]
+    OpenHandle,
+    #[error("capture retirement refuses an inode beyond the synthetic root")]
+    LiveInode,
+}
+
 pub(crate) fn attribute_timeout(fs: &VirtioFs) -> Duration {
     fs.microvm_profile().map_or(
         ATTRIBUTE_TIMEOUT,
@@ -528,6 +540,28 @@ impl VirtioFs {
     pub(crate) fn preflight_file_insert(&self) -> lx::Result<()> {
         let files = self.inner.files.read();
         validate_file_insert(self, &files)
+    }
+
+    pub(crate) fn verify_capture_retirement(
+        &self,
+        session: SessionState,
+    ) -> Result<(), CaptureRetirementError> {
+        if self.inner.aggregate().is_none() {
+            return Err(CaptureRetirementError::NotAggregate);
+        }
+        if session != SessionState::default()
+            || *self.inner.negotiation.read() != FuseNegotiation::default()
+        {
+            return Err(CaptureRetirementError::Initialized);
+        }
+        if !self.inner.files.read().values.is_empty() {
+            return Err(CaptureRetirementError::OpenHandle);
+        }
+        // An aggregate's root is synthetic, so no real root inode is retained.
+        if !self.inner.inodes.read().inodes_by_node_id.values.is_empty() {
+            return Err(CaptureRetirementError::LiveInode);
+        }
+        Ok(())
     }
 
     pub(crate) fn save_microvm_state(

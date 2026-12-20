@@ -42,6 +42,18 @@ fn microvm_device_options(
 }
 
 impl VirtioFsDevice {
+    /// Opts an aggregate into rollback-safe dormant-slot capture.
+    pub fn retire_unused_aggregate_on_capture(mut self) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.microvm_profile
+                .as_ref()
+                .is_some_and(MicroVmVirtioFsProfile::is_aggregate),
+            "capture retirement requires a microVM aggregate attachment"
+        );
+        self.retire_on_capture = true;
+        Ok(self)
+    }
+
     /// Creates the fixed no-DAX microVM virtio-fs device.
     ///
     /// The filesystem must have been constructed with
@@ -210,6 +222,12 @@ pub(crate) fn save_device(
         .verify_drained()
         .map_err(SaveError::Other)?;
     let state = match (&device.microvm_profile, &device.stateful_fs) {
+        (Some(_), Some(fs)) if device.retire_on_capture => {
+            fs.verify_capture_retirement(device.fs.save_state())
+                .map_err(|error| SaveError::Other(error.into()))?;
+            save_dormant_microvm_state(attachment_id, device.fs.save_state())
+                .map_err(SaveError::Other)?
+        }
         (Some(profile), Some(fs)) => fs
             .save_microvm_state(profile, device.fs.save_state())
             .map_err(SaveError::Other)?,
@@ -317,6 +335,160 @@ mod tests {
     use vmcore::line_interrupt::LineInterrupt;
     use vmcore::save_restore::AsyncSaveRestore;
     use vmcore::vm_task::SingleDriverBackend;
+
+    fn aggregate_device(driver: &DefaultDriver, root: &Path) -> VirtioFsDevice {
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+        VirtioFsDevice::new_microvm_aggregate(
+            &driver_source,
+            MICROVM_ATTACHMENT_ID.to_owned(),
+            vec![
+                MicroVmAggregateChild::new(
+                    "rootfs".to_owned(),
+                    microvm_root_identity(root).unwrap(),
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .unwrap(),
+            ],
+            MicroVmOwnerMode::Vmm,
+            &[root],
+            None,
+        )
+        .unwrap()
+    }
+
+    #[async_test]
+    async fn retired_aggregate_restores_without_source_share(driver: DefaultDriver) {
+        let root = tempfile::tempdir().unwrap();
+        let mut source = aggregate_device(&driver, root.path());
+        source.quiesce_input().await.unwrap();
+        let active = source
+            .save_device()
+            .unwrap()
+            .unwrap()
+            .parse::<SavedState>()
+            .unwrap();
+        assert!(!active.dormant);
+        assert_eq!(active.aggregate_children.len(), 1);
+        source.resume_input().await.unwrap();
+        source = source.retire_unused_aggregate_on_capture().unwrap();
+        source.quiesce_input().await.unwrap();
+        let saved = source.save_device().unwrap().unwrap();
+        let retired = saved.parse::<SavedState>().unwrap();
+        assert!(retired.dormant);
+        assert!(retired.attachment_root_identity.is_empty());
+        assert!(retired.aggregate_children.is_empty());
+        assert!(retired.inodes.is_empty());
+        assert!(retired.handles.is_empty());
+        drop(source);
+        drop(root);
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+        let mut destination = VirtioFsDevice::new_microvm_dormant(
+            &driver_source,
+            MICROVM_ATTACHMENT_ID.to_owned(),
+            None,
+        )
+        .unwrap();
+        destination.restore_device(Some(saved)).unwrap();
+        destination.quiesce_input().await.unwrap();
+        assert!(
+            destination
+                .save_device()
+                .unwrap()
+                .unwrap()
+                .parse::<SavedState>()
+                .unwrap()
+                .dormant
+        );
+    }
+
+    #[async_test]
+    async fn aggregate_retirement_refuses_session_and_rolls_back(driver: DefaultDriver) {
+        let root = tempfile::tempdir().unwrap();
+        let mut device = aggregate_device(&driver, root.path())
+            .retire_unused_aggregate_on_capture()
+            .unwrap();
+        let initialized = fuse::SessionState {
+            initialized: true,
+            info: fuse::SessionInfoState {
+                major: super::super::profile::MICROVM_FUSE_MAJOR,
+                minor: super::super::profile::MICROVM_FUSE_MIN_MINOR,
+                max_write: super::super::profile::MICROVM_FUSE_MAX_WRITE,
+                time_gran: 1,
+                ..Default::default()
+            },
+        };
+        device.fs.restore_state(initialized).unwrap();
+        device.quiesce_input().await.unwrap();
+        assert!(
+            format!("{}", device.save_device().unwrap_err()).contains("uninitialized FUSE session")
+        );
+        assert_eq!(device.fs.save_state(), initialized);
+        device.resume_input().await.unwrap();
+        device.fs.destroy();
+        device.quiesce_input().await.unwrap();
+        assert!(
+            device
+                .save_device()
+                .unwrap()
+                .unwrap()
+                .parse::<SavedState>()
+                .unwrap()
+                .dormant
+        );
+    }
+
+    #[async_test]
+    async fn aggregate_retirement_refuses_handles_and_nonroot_inodes(driver: DefaultDriver) {
+        use super::super::policy_tests::name;
+        use super::super::policy_tests::request;
+        use fuse::Fuse;
+        use fuse::protocol::FUSE_ROOT_ID;
+        use zerocopy::FromZeros;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut device = aggregate_device(&driver, root.path())
+            .retire_unused_aggregate_on_capture()
+            .unwrap();
+        let fs = device.stateful_fs.clone().unwrap();
+        let child = fs.lookup(&request(FUSE_ROOT_ID), name("rootfs")).unwrap();
+        let handle = fs.open_dir(&request(child.nodeid), 0).unwrap();
+        device.quiesce_input().await.unwrap();
+        assert!(
+            format!("{}", device.save_device().unwrap_err()).contains("open filesystem handle")
+        );
+        device.resume_input().await.unwrap();
+        fs.release_dir(
+            &request(child.nodeid),
+            &fuse::protocol::fuse_release_in {
+                fh: handle.fh,
+                ..fuse::protocol::fuse_release_in::new_zeroed()
+            },
+        )
+        .unwrap();
+        device.quiesce_input().await.unwrap();
+        assert!(format!("{}", device.save_device().unwrap_err()).contains("inode beyond"));
+        device.resume_input().await.unwrap();
+        assert_eq!(
+            fs.lookup(&request(FUSE_ROOT_ID), name("rootfs"))
+                .unwrap()
+                .nodeid,
+            child.nodeid
+        );
+        fs.forget(child.nodeid, 2);
+        device.quiesce_input().await.unwrap();
+        assert!(
+            device
+                .save_device()
+                .unwrap()
+                .unwrap()
+                .parse::<SavedState>()
+                .unwrap()
+                .dormant
+        );
+    }
 
     #[async_test]
     async fn microvm_profile_has_fixed_device_shape(driver: DefaultDriver) {

@@ -99,6 +99,8 @@ pub struct VirtioFsDevice {
     pub(crate) microvm_profile: Option<MicroVmVirtioFsProfile>,
     #[inspect(skip)]
     pub(crate) stateful_fs: Option<VirtioFs>,
+    #[inspect(skip)]
+    pub(crate) retire_on_capture: bool,
     /// The fixed profile's per-request credential dispatch.
     #[inspect(skip)]
     pub(crate) owner_dispatch: Option<OwnerDispatch>,
@@ -233,6 +235,7 @@ impl VirtioFsDevice {
             microvm_attachment_id: None,
             microvm_profile: None,
             stateful_fs: None,
+            retire_on_capture: false,
             owner_dispatch: None,
             admission: Arc::new(RequestAdmission::new()),
             save_error: None,
@@ -579,6 +582,59 @@ mod tests {
     use std::pin::pin;
     use test_with_tracing::test;
     use vmcore::vm_task::SingleDriverBackend;
+
+    #[async_test]
+    async fn aggregate_retirement_refuses_admitted_request_without_losing_attachment(
+        driver: DefaultDriver,
+    ) {
+        use crate::profile::MICROVM_ATTACHMENT_ID;
+        use crate::profile::MicroVmAggregateChild;
+        use crate::profile::MicroVmOwnerMode;
+        use crate::profile::microvm_root_identity;
+
+        let root = tempfile::tempdir().unwrap();
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+        let mut device = VirtioFsDevice::new_microvm_aggregate(
+            &driver_source,
+            MICROVM_ATTACHMENT_ID.to_owned(),
+            vec![
+                MicroVmAggregateChild::new(
+                    "rootfs".to_owned(),
+                    microvm_root_identity(root.path()).unwrap(),
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .unwrap(),
+            ],
+            MicroVmOwnerMode::Vmm,
+            &[root.path()],
+            None,
+        )
+        .unwrap()
+        .retire_unused_aggregate_on_capture()
+        .unwrap();
+        let admitted = device.admission.accept().now_or_never().flatten().unwrap();
+        device.quiesce_input().await.unwrap();
+        assert!(format!("{}", device.save_device().unwrap_err()).contains("in-flight request"));
+        device.resume_input().await.unwrap();
+        let next = device.admission.accept().now_or_never().flatten().unwrap();
+        assert!(device.microvm_profile.is_some());
+        assert!(device.stateful_fs.is_some());
+        drop(admitted);
+        drop(next);
+        device.quiesce_input().await.unwrap();
+        assert!(
+            device
+                .save_device()
+                .unwrap()
+                .unwrap()
+                .parse::<crate::microvm::saved_state::SavedState>()
+                .unwrap()
+                .dormant
+        );
+    }
 
     fn make_device(
         driver: &DefaultDriver,
