@@ -530,7 +530,7 @@ pub struct MicrovmCli {
     #[clap(long, value_enum, value_name = "PROFILE")]
     pub network_profile: Option<MicrovmNetworkProfileCli>,
 
-    /// Linux TAP descriptor inherited at process start; cold microVM only.
+    /// Linux TAP descriptor inherited at process start for the fixed microVM NIC.
     #[clap(long, value_name = "FD", value_parser = parse_microvm_tap_fd)]
     pub net_tap_fd: Option<i32>,
 
@@ -1563,10 +1563,6 @@ impl Options {
             anyhow::ensure!(
                 self.net.is_empty() && self.microvm.net_tap.is_none(),
                 "--network-profile tap conflicts with --net and --net-tap"
-            );
-            anyhow::ensure!(
-                self.microvm.snapshot_destination.is_none() && self.restore_snapshot.is_none(),
-                "microVM TAP networking supports cold boot only; capture and restore are unsupported"
             );
             anyhow::ensure!(
                 self.microvm.network_egress.is_none()

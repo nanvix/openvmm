@@ -305,6 +305,34 @@ impl TestHarness {
         driver: &DefaultDriver,
         wrap: impl FnOnce(Box<dyn Endpoint>) -> Box<dyn Endpoint>,
     ) -> Self {
+        Self::new_with_saved_builder(
+            driver,
+            wrap,
+            Device::builder().save_restore(
+                net_backend_resources::consomme::static_ipv4::StaticIpv4Config {
+                    guest_ipv4: std::net::Ipv4Addr::new(10, 0, 0, 2),
+                    prefix_length: 24,
+                    gateway_ipv4: std::net::Ipv4Addr::new(10, 0, 0, 1),
+                    gateway_mac: MacAddress::new([0x52, 0x54, 0, 0, 0, 1]),
+                },
+                (1 << 5) | (1 << 32),
+            ),
+        )
+    }
+
+    pub(super) fn new_saved_tap(driver: &DefaultDriver) -> Self {
+        Self::new_with_saved_builder(
+            driver,
+            |endpoint| endpoint,
+            Device::builder().save_restore_tap((1 << 5) | (1 << 32)),
+        )
+    }
+
+    fn new_with_saved_builder(
+        driver: &DefaultDriver,
+        wrap: impl FnOnce(Box<dyn Endpoint>) -> Box<dyn Endpoint>,
+        builder: crate::NicBuilder,
+    ) -> Self {
         let mut harness = Self::new(driver);
         let (queue_tx, queue_handle_rx) = mesh::channel();
         let (queue_config_tx, queue_config_rx) = mesh::channel();
@@ -320,16 +348,7 @@ impl TestHarness {
         };
         let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
         let mac = MacAddress::new([0x52, 0x54, 0, 0, 0, 2]);
-        harness.device = Device::builder()
-            .save_restore(
-                net_backend_resources::consomme::static_ipv4::StaticIpv4Config {
-                    guest_ipv4: std::net::Ipv4Addr::new(10, 0, 0, 2),
-                    prefix_length: 24,
-                    gateway_ipv4: std::net::Ipv4Addr::new(10, 0, 0, 1),
-                    gateway_mac: MacAddress::new([0x52, 0x54, 0, 0, 0, 1]),
-                },
-                (1 << 5) | (1 << 32),
-            )
+        harness.device = builder
             .build(&driver_source, wrap(Box::new(endpoint)), mac)
             .unwrap();
         harness.queue_handle_rx = queue_handle_rx;

@@ -131,7 +131,7 @@ impl TestHarness {
         })
     }
 
-    fn rx_queue_resources(&self) -> QueueResources {
+    pub(super) fn rx_queue_resources(&self) -> QueueResources {
         QueueResources {
             params: rx_queue_params(),
             notify: Interrupt::from_event(self.rx_interrupt_event.clone()),
@@ -140,7 +140,7 @@ impl TestHarness {
         }
     }
 
-    fn tx_queue_resources(&self) -> QueueResources {
+    pub(super) fn tx_queue_resources(&self) -> QueueResources {
         QueueResources {
             params: tx_queue_params(),
             notify: Interrupt::from_event(self.tx_interrupt_event.clone()),
@@ -348,4 +348,119 @@ async fn interrupted_queue_stop_restarts_original_descriptor_owners(driver: Defa
     harness.device.stop_queue(0).await.unwrap();
     harness.device.stop_queue(1).await.unwrap();
     harness.device.save_device().unwrap().unwrap();
+}
+
+#[async_test]
+async fn ungated_failed_stop_restart_processes_queues(driver: DefaultDriver) {
+    use std::time::Duration;
+
+    let features = VirtioDeviceFeatures::new();
+    let mut harness = TestHarness::new_save_restore(&driver);
+    let mut handle = harness.enable_and_get_handle().await;
+    handle.tx_avail_behavior.lock().sync = false;
+    harness.post_tx_and_signal(0, 64);
+    handle.wait_for_tx_avail().await;
+    *handle.ext.fail_next_quiesce.lock() = true;
+
+    let rx = harness.device.stop_queue(0).await.unwrap();
+    let tx = harness.device.stop_queue(1).await.unwrap();
+    harness
+        .device
+        .start_queue(0, harness.rx_queue_resources(), &features, Some(rx))
+        .await
+        .unwrap();
+    harness
+        .device
+        .start_queue(1, harness.tx_queue_resources(), &features, Some(tx))
+        .await
+        .unwrap();
+    let running = harness.device.coordinator.is_running();
+
+    handle.complete_tx(vec![net_backend::TxId(0)]);
+    let completed = mesh::CancelContext::new()
+        .with_timeout(Duration::from_secs(2))
+        .until_cancelled(harness.wait_for_used())
+        .await;
+    assert!(running, "ordinary resume left the coordinator stopped");
+    assert!(
+        completed.is_ok(),
+        "queues reported started but did not process after an ungated failed stop"
+    );
+}
+
+#[async_test]
+async fn ungated_failed_stop_resumes_rx_tx_once_and_can_capture_again(driver: DefaultDriver) {
+    let features = VirtioDeviceFeatures::new();
+    let mut harness = TestHarness::new_save_restore(&driver);
+    let mut handle = harness.enable_and_get_handle().await;
+    handle.tx_avail_behavior.lock().sync = false;
+    harness.post_rx_buffer_and_signal(0, 256);
+    handle.wait_for_rx_pending().await;
+    harness.post_tx_and_signal(0, 64);
+    handle.wait_for_tx_avail().await;
+    *handle.ext.fail_next_quiesce.lock() = true;
+    let rx = harness.device.stop_queue(0).await.unwrap();
+    let tx = harness.device.stop_queue(1).await.unwrap();
+    assert!(harness.device.save_device().is_err());
+    harness
+        .device
+        .start_queue(1, harness.tx_queue_resources(), &features, Some(tx))
+        .await
+        .unwrap();
+    assert!(!harness.device.coordinator.is_running());
+    harness
+        .device
+        .start_queue(0, harness.rx_queue_resources(), &features, Some(rx))
+        .await
+        .unwrap();
+    assert!(harness.device.coordinator.is_running());
+    handle.wait_for_rx_pending().await;
+    harness.device.resume_input().await.unwrap();
+    assert_eq!(handle.rx_pending.lock().len(), 1);
+    handle.complete_tx(vec![net_backend::TxId(0)]);
+    assert_eq!(harness.wait_for_used().await.0, 0);
+    handle.inject_rx_packet(&[0x11; 64]);
+    assert_eq!(harness.wait_for_rx_used().await.0, 0);
+    harness.post_rx_buffer_and_signal(1, 256);
+    handle.wait_for_rx_pending().await;
+    handle.inject_rx_packet(&[0x22; 64]);
+    assert_eq!(harness.wait_for_rx_used().await.0, 1);
+    harness.post_tx_and_signal(2, 64);
+    handle.wait_for_tx_avail().await;
+    handle.complete_tx(vec![net_backend::TxId(2)]);
+    assert_eq!(harness.wait_for_used().await.0, 2);
+    assert_eq!(handle.take_tx_avail_log().len(), 2);
+    harness.device.quiesce_input().await.unwrap();
+    assert!(harness.try_read_tx_used().is_none());
+    assert!(harness.try_read_rx_used().is_none());
+    harness.device.stop_queue(0).await.unwrap();
+    harness.device.stop_queue(1).await.unwrap();
+    harness.device.save_device().unwrap().unwrap();
+}
+
+#[async_test]
+async fn ungated_retained_restart_failure_is_terminal(driver: DefaultDriver) {
+    let features = VirtioDeviceFeatures::new();
+    let mut harness = TestHarness::new_save_restore(&driver);
+    let handle = harness.enable_and_get_handle().await;
+    *handle.ext.fail_next_quiesce.lock() = true;
+    let rx = harness.device.stop_queue(0).await.unwrap();
+    let tx = harness.device.stop_queue(1).await.unwrap();
+    *handle.ext.fail_resume.lock() = true;
+    harness
+        .device
+        .start_queue(0, harness.rx_queue_resources(), &features, Some(rx))
+        .await
+        .unwrap();
+    assert!(
+        harness
+            .device
+            .start_queue(1, harness.tx_queue_resources(), &features, Some(tx))
+            .await
+            .is_err()
+    );
+    assert!(!harness.device.coordinator.is_running());
+    assert!(harness.device.lifecycle.input_quiesce_failed);
+    assert!(harness.device.resume_input().await.is_err());
+    assert!(harness.device.save_device().is_err());
 }

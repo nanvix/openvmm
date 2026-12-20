@@ -131,7 +131,7 @@ impl Device {
         Ok(())
     }
 
-    async fn resume_quiesced_input(&mut self) -> anyhow::Result<()> {
+    pub(crate) async fn resume_quiesced_input(&mut self) -> anyhow::Result<()> {
         if !self.coordinator.is_running() && self.coordinator.state().is_none() {
             anyhow::ensure!(
                 !self

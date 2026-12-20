@@ -37,7 +37,7 @@ const SAVED_STATE_VERSION: u32 = 1;
 /// Save and restore configuration of a device built with
 /// [`NicBuilder::save_restore`].
 pub(crate) struct SaveRestoreConfig {
-    static_ipv4: StaticIpv4Config,
+    static_ipv4: Option<StaticIpv4Config>,
     effective_features: u64,
 }
 
@@ -74,7 +74,17 @@ impl NicBuilder {
     /// identity and effective feature contract.
     pub fn save_restore(mut self, static_ipv4: StaticIpv4Config, effective_features: u64) -> Self {
         self.save_restore = Some(SaveRestoreConfig {
-            static_ipv4,
+            static_ipv4: Some(static_ipv4),
+            effective_features,
+        });
+        self
+    }
+
+    /// Enables portable device state on a fixed single-queue inherited TAP.
+    /// The guest owns its addressing; no host endpoint identity is saved.
+    pub fn save_restore_tap(mut self, effective_features: u64) -> Self {
+        self.save_restore = Some(SaveRestoreConfig {
+            static_ipv4: None,
             effective_features,
         });
         self
@@ -85,14 +95,25 @@ impl NicBuilder {
         if !resource.save_restore {
             return Ok(self);
         }
+        let features = resource.effective_features.ok_or_else(|| {
+            anyhow::anyhow!("saved virtio-net requires an effective feature contract")
+        })?;
+        if resource.endpoint.id() == "tap" {
+            anyhow::ensure!(
+                resource.max_queues == Some(1)
+                    && !resource.enable_rx_gso
+                    && resource.egress_policy.is_none()
+                    && resource.static_ipv4.is_none(),
+                "saved TAP requires one fixed queue pair without NAT policy"
+            );
+            return Ok(self.save_restore_tap(features));
+        }
         Ok(self.save_restore(
             resource
                 .static_ipv4
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("saved virtio-net requires static IPv4 identity"))?,
-            resource.effective_features.ok_or_else(|| {
-                anyhow::anyhow!("saved virtio-net requires an effective feature contract")
-            })?,
+            features,
         ))
     }
 }
@@ -212,7 +233,7 @@ impl Device {
 
     /// A failed save never transfers ownership out of the worker. A rollback
     /// reuses its original queues instead of constructing new descriptor owners.
-    pub(crate) fn restart_retained_queue(
+    pub(crate) async fn restart_retained_queue(
         &mut self,
         idx: u16,
         params: &QueueParams,
@@ -254,6 +275,14 @@ impl Device {
         );
         retained.restarted[index] = true;
         if retained.restarted.iter().all(|restarted| *restarted) {
+            // Ordinary PauseVM/ResumeVM has no later ResumeInput boundary.
+            // Keep a snapshot gate closed, but revive an ungated failed stop.
+            if !self.lifecycle.input_quiesced
+                && let Err(error) = self.resume_quiesced_input().await
+            {
+                self.lifecycle.input_quiesce_failed = true;
+                return Err(error.context("failed to resume retained virtio-net queues"));
+            }
             self.lifecycle.retained_stop = None;
             self.lifecycle.stop_error = None;
         }
@@ -346,11 +375,19 @@ impl Device {
         };
         Ok(Some(SavedStateBlob::new(SavedState {
             schema_version: SAVED_STATE_VERSION,
-            guest_ipv4: u32::from(static_ipv4.guest_ipv4),
-            prefix_length: u32::from(static_ipv4.prefix_length),
-            gateway_ipv4: u32::from(static_ipv4.gateway_ipv4),
+            guest_ipv4: static_ipv4
+                .as_ref()
+                .map_or(0, |config| u32::from(config.guest_ipv4)),
+            prefix_length: static_ipv4
+                .as_ref()
+                .map_or(0, |config| u32::from(config.prefix_length)),
+            gateway_ipv4: static_ipv4
+                .as_ref()
+                .map_or(0, |config| u32::from(config.gateway_ipv4)),
             guest_mac: self.adapter.mac_address.to_bytes().to_vec(),
-            gateway_mac: static_ipv4.gateway_mac.to_bytes().to_vec(),
+            gateway_mac: static_ipv4
+                .as_ref()
+                .map_or_else(Vec::new, |config| config.gateway_mac.to_bytes().to_vec()),
             link_up: NetStatus::from(self.registers.status).link_up(),
             effective_feature_bank0: effective_features as u32,
             effective_feature_bank1: (effective_features >> 32) as u32,
@@ -483,36 +520,51 @@ fn validate_saved_state(
         .ok_or_else(|| invalid_saved_state("virtio-net static IPv4 identity is unavailable"))?;
     let static_ipv4 = &config.static_ipv4;
     let effective_features = config.effective_features;
-    if saved.guest_ipv4 != u32::from(static_ipv4.guest_ipv4)
-        || saved.prefix_length != u32::from(static_ipv4.prefix_length)
-        || saved.gateway_ipv4 != u32::from(static_ipv4.gateway_ipv4)
-        || saved.guest_mac != adapter.mac_address.to_bytes()
-        || saved.gateway_mac != static_ipv4.gateway_mac.to_bytes()
-    {
+    if saved.guest_mac != adapter.mac_address.to_bytes() {
         return Err(invalid_saved_state(
-            "virtio-net static identity does not match the destination",
+            "virtio-net MAC does not match the destination",
         ));
     }
-    if saved.guest_mac != derived_mac(static_ipv4.guest_ipv4)
-        || saved.gateway_mac != derived_mac(static_ipv4.gateway_ipv4)
+    if let Some(static_ipv4) = static_ipv4 {
+        if saved.guest_ipv4 != u32::from(static_ipv4.guest_ipv4)
+            || saved.prefix_length != u32::from(static_ipv4.prefix_length)
+            || saved.gateway_ipv4 != u32::from(static_ipv4.gateway_ipv4)
+            || saved.guest_mac != adapter.mac_address.to_bytes()
+            || saved.gateway_mac != static_ipv4.gateway_mac.to_bytes()
+        {
+            return Err(invalid_saved_state(
+                "virtio-net static identity does not match the destination",
+            ));
+        }
+        if saved.guest_mac != derived_mac(static_ipv4.guest_ipv4)
+            || saved.gateway_mac != derived_mac(static_ipv4.gateway_ipv4)
+        {
+            return Err(invalid_saved_state(
+                "virtio-net static identity is not canonical",
+            ));
+        }
+        if !(1..=30).contains(&static_ipv4.prefix_length) {
+            return Err(invalid_saved_state("virtio-net prefix is out of range"));
+        }
+        let mask = u32::MAX << (32 - static_ipv4.prefix_length);
+        let guest = u32::from(static_ipv4.guest_ipv4);
+        let network = guest & mask;
+        if u32::from(static_ipv4.gateway_ipv4) != network + 1
+            || guest == network
+            || guest == (network | !mask)
+            || static_ipv4.guest_ipv4 == static_ipv4.gateway_ipv4
+        {
+            return Err(invalid_saved_state(
+                "virtio-net IPv4 identity is internally inconsistent",
+            ));
+        }
+    } else if saved.guest_ipv4 != 0
+        || saved.prefix_length != 0
+        || saved.gateway_ipv4 != 0
+        || !saved.gateway_mac.is_empty()
     {
         return Err(invalid_saved_state(
-            "virtio-net static identity is not canonical",
-        ));
-    }
-    if !(1..=30).contains(&static_ipv4.prefix_length) {
-        return Err(invalid_saved_state("virtio-net prefix is out of range"));
-    }
-    let mask = u32::MAX << (32 - static_ipv4.prefix_length);
-    let guest = u32::from(static_ipv4.guest_ipv4);
-    let network = guest & mask;
-    if u32::from(static_ipv4.gateway_ipv4) != network + 1
-        || guest == network
-        || guest == (network | !mask)
-        || static_ipv4.guest_ipv4 == static_ipv4.gateway_ipv4
-    {
-        return Err(invalid_saved_state(
-            "virtio-net IPv4 identity is internally inconsistent",
+            "virtio-net TAP state contains a host network identity",
         ));
     }
 

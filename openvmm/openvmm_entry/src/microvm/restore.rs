@@ -20,9 +20,7 @@ use chipset_resources::microvm_time::RestoreMemoryRange;
 use chipset_resources::microvm_time::RestoreNetwork;
 use chipset_resources::microvm_time::RestorePacketBase;
 use chipset_resources::microvm_time::RestoreTimeRecord;
-use net_backend_resources::egress::EgressPolicy;
 use openvmm_defs::config::DeviceVtl;
-use openvmm_defs::microvm::MicrovmNetworkConfig;
 use openvmm_defs::microvm::MicrovmSandboxBlockRole;
 use openvmm_defs::time_abi::RestoreTimeInput;
 use openvmm_defs::time_abi::SnapshotCpuProfile;
@@ -735,11 +733,7 @@ fn plan_sandbox_block_restore<'a>(
 pub(crate) type ExpectedRestoreContract<'a> = (
     &'a str,
     &'a str,
-    Option<(
-        &'a MicrovmNetworkConfig,
-        &'a EgressPolicy,
-        &'a SnapshotAttachment,
-    )>,
+    Option<openvmm_helpers::snapshot::microvm::MicrovmNetworkSource<'a>>,
     Option<MicrovmFilesystemSource<'a>>,
     Option<&'a SnapshotAttachment>,
     Option<&'a SnapshotAttachment>,
@@ -813,7 +807,6 @@ pub(crate) fn validate_restore_contract(
     ) else {
         unreachable!("the time ABI preflight requires both records");
     };
-    let network = network.map(|(config, policy, attachment)| (config, policy, attachment.clone()));
     validate_microvm_filesystem_slot(saved_contract)?;
     // A dormant-slot snapshot captured no filesystem, so a filesystem that the
     // restore attaches to the slot is not part of the snapshot's contract.

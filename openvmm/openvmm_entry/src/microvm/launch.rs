@@ -91,6 +91,7 @@ pub(crate) struct MicrovmLaunch {
     effective_command_line: Option<String>,
     resources: MicrovmResources,
     network: Option<MicrovmNetworkConfig>,
+    tap_network: Option<openvmm_defs::microvm::MicrovmTapNetworkConfig>,
     filesystems: Vec<MicrovmFilesystemConfig>,
     snapshot_destination: Option<PathBuf>,
     snapshot_tier: Option<crate::cli_args::microvm::SnapshotTierCli>,
@@ -245,6 +246,7 @@ impl MicrovmLaunch {
             effective_command_line,
             resources,
             network: vm_config.microvm.network.clone(),
+            tap_network: vm_config.microvm.tap_network.clone(),
             filesystems: vm_config.microvm.filesystems.clone(),
             snapshot_destination,
             snapshot_tier,
@@ -450,7 +452,18 @@ impl MicrovmLaunch {
                 .as_ref()
                 .zip(resources.egress_policy.as_ref())
                 .zip(resources.network_attachment.as_ref())
-                .map(|((network, policy), attachment)| (network, policy, attachment)),
+                .map(|((network, policy), attachment)| (network, policy, attachment.clone()).into())
+                .or_else(|| {
+                    self.tap_network
+                        .as_ref()
+                        .zip(resources.network_attachment.as_ref())
+                        .map(|(config, attachment)| {
+                            openvmm_helpers::snapshot::microvm::MicrovmNetworkSource::Tap {
+                                config,
+                                attachment: attachment.clone(),
+                            }
+                        })
+                }),
             self.filesystems
                 .first()
                 .zip(resources.filesystem.as_ref())
@@ -524,6 +537,7 @@ impl MicrovmLaunch {
             effective_command_line: self.effective_command_line,
             resources: self.resources,
             network: self.network,
+            tap_network: self.tap_network,
             filesystems: self.filesystems,
             _private_scratch_dir: self.restore.private_scratch_dir,
             claimed_snapshot: self.claimed_snapshot,

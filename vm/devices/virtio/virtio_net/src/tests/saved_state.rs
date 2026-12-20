@@ -26,6 +26,64 @@ use vmcore::line_interrupt::LineInterrupt;
 use vmcore::save_restore::AsyncSaveRestore;
 
 #[async_test]
+async fn tap_state_restores_on_a_new_endpoint_and_rejects_changed_identity(driver: DefaultDriver) {
+    let mut source = TestHarness::new_saved_tap(&driver);
+    let source_handle = source.enable_and_get_handle().await;
+    source.post_tx_and_signal(0, 64);
+    assert_eq!(source.wait_for_used().await.0, 0);
+    source_handle.take_tx_avail_log();
+    source.device.quiesce_input().await.unwrap();
+    let rx = source.device.stop_queue(0).await.unwrap();
+    let tx = source.device.stop_queue(1).await.unwrap();
+    let saved = source.device.save_device().unwrap().unwrap();
+    let state = saved.parse::<crate::saved_state::SavedState>().unwrap();
+    assert_eq!(state.guest_ipv4, 0);
+    assert_eq!(state.prefix_length, 0);
+    assert_eq!(state.gateway_ipv4, 0);
+    assert!(state.gateway_mac.is_empty());
+    for mutation in 0..3 {
+        let mut state = saved.parse::<crate::saved_state::SavedState>().unwrap();
+        match mutation {
+            0 => state.guest_mac[5] ^= 1,
+            1 => state.prefix_length = 24,
+            2 => state.gateway_mac = vec![0; 6],
+            _ => unreachable!(),
+        }
+        let mut destination = TestHarness::new_saved_tap(&driver);
+        assert!(
+            destination
+                .device
+                .restore_device(Some(vmcore::save_restore::SavedStateBlob::new(state)))
+                .is_err()
+        );
+    }
+    let mut portable = TestHarness::new_save_restore(&driver);
+    assert!(portable.device.restore_device(Some(saved.clone())).is_err());
+    let mut destination = TestHarness::new_saved_tap(&driver);
+    destination.device.restore_device(Some(saved)).unwrap();
+    let features = VirtioDeviceFeatures::new();
+    destination
+        .device
+        .start_queue(0, destination.rx_queue_resources(), &features, Some(rx))
+        .await
+        .unwrap();
+    destination
+        .device
+        .start_queue(1, destination.tx_queue_resources(), &features, Some(tx))
+        .await
+        .unwrap();
+    let mut handle = destination.wait_for_recreated_queue().await;
+    destination.post_rx_buffer_and_signal(0, 256);
+    handle.wait_for_rx_pending().await;
+    handle.inject_rx_packet(&[0x44; 64]);
+    assert_eq!(destination.wait_for_rx_used().await.0, 0);
+    destination.post_tx_and_signal(1, 64);
+    assert_eq!(destination.wait_for_used().await.0, 1);
+    assert_eq!(handle.take_tx_avail_log().len(), 1);
+    assert!(source_handle.take_tx_avail_log().is_empty());
+}
+
+#[async_test]
 async fn save_restore_rewinds_unused_rx_and_validates_private_state(driver: DefaultDriver) {
     let mut harness = TestHarness::new_save_restore(&driver);
     let mut handle = harness.enable_and_get_handle().await;
