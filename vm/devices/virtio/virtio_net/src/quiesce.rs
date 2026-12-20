@@ -76,6 +76,11 @@ impl Device {
             !self.lifecycle.input_quiesce_failed,
             "virtio-net input quiesce rollback failed; device cannot resume"
         );
+        // The snapshot boundary also resumes every unit after a failed gate.
+        // A successful device-local rollback must not re-admit RX a second time.
+        if !self.lifecycle.input_quiesced {
+            return Ok(());
+        }
         self.resume_quiesced_input().await?;
         self.lifecycle.input_quiesced = false;
         Ok(())

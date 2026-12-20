@@ -184,3 +184,63 @@ async fn fatal_tx_error_cannot_be_cleared_by_quiesce_or_resume(driver: DefaultDr
     assert_eq!(queue.inner.rx_ready.len(), 1);
     assert!(queue.tx.pending.is_some());
 }
+
+// ---- P1M-1-REV (280098) review-only reproducer; not part of the PR. ----
+
+/// The real TAP queue admits every `rx_avail` ID without deduplication. Replays
+/// the endpoint calls of a failed gate (quiesce, the device's own rollback
+/// resume + re-admission) followed by the boundary's second resume +
+/// re-admission, then shows a third packet filling an RX buffer that was
+/// already completed.
+#[async_test]
+async fn review_second_resume_admission_refills_a_completed_rx_buffer(driver: DefaultDriver) {
+    let (mut queue, peer, mut pool) = queue(&driver);
+    queue.rx_avail(&mut pool, &[RxId(1), RxId(2)]);
+    queue.quiesce(&mut pool).await.unwrap();
+    queue.resume().unwrap();
+    queue.rx_avail(&mut pool, &[RxId(1), RxId(2)]);
+    queue.resume().unwrap();
+    queue.rx_avail(&mut pool, &[RxId(1), RxId(2)]);
+    let mut packet = VirtioNetHdr::default().as_bytes().to_vec();
+    packet.extend_from_slice(&[0x11; 64]);
+    for _ in 0..3 {
+        peer.send(&packet).unwrap();
+    }
+    let mut ready = [RxId(0); 4];
+    let mut completed = Vec::new();
+    while completed.len() < 2 {
+        poll_fn(|cx| queue.poll_ready(cx, &mut pool)).await;
+        let n = queue.rx_poll(&mut pool, &mut ready).unwrap();
+        completed.extend(ready[..n].iter().map(|id| id.0));
+    }
+    let still_free: Vec<u32> = queue.inner.rx_free.iter().map(|id| id.0).collect();
+    eprintln!("REVIEW TAP completions {completed:?}; RX IDs still admitted {still_free:?}");
+    assert_eq!(completed[..2], [1, 2]);
+    assert!(
+        still_free.is_empty() && completed.len() == 2,
+        "TAP queue still admits completed RX buffers {still_free:?} (completions {completed:?})"
+    );
+}
+
+#[async_test]
+async fn repeated_rx_admission_preserves_ready_buffers_and_allows_reuse(driver: DefaultDriver) {
+    let (mut queue, peer, mut pool) = queue(&driver);
+    queue.rx_avail(&mut pool, &[RxId(1), RxId(2)]);
+    let mut packet = VirtioNetHdr::default().as_bytes().to_vec();
+    packet.extend_from_slice(&[0x11; 64]);
+    peer.send(&packet).unwrap();
+    poll_fn(|cx| queue.poll_ready(cx, &mut pool)).await;
+    queue.rx_avail(&mut pool, &[RxId(1), RxId(2), RxId(2)]);
+    let mut ready = [RxId(0); 4];
+    assert_eq!(queue.rx_poll(&mut pool, &mut ready).unwrap(), 1);
+    assert_eq!(ready[0].0, 1);
+
+    queue.rx_avail(&mut pool, &[RxId(1)]);
+    peer.send(&packet).unwrap();
+    peer.send(&packet).unwrap();
+    poll_fn(|cx| queue.poll_ready(cx, &mut pool)).await;
+    assert_eq!(queue.rx_poll(&mut pool, &mut ready).unwrap(), 2);
+    assert_eq!([ready[0].0, ready[1].0], [2, 1]);
+    assert!(queue.inner.rx_free.is_empty());
+    assert!(queue.inner.rx_ready.is_empty());
+}

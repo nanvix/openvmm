@@ -394,7 +394,19 @@ impl Queue for TapQueue {
         if self.input_quiesced {
             return;
         }
-        self.inner.rx_free.extend(done);
+        for &id in done {
+            // A replayed admission must not create another owner of a buffer
+            // still held by the queue, including an undelivered completion.
+            if !self
+                .inner
+                .rx_free
+                .iter()
+                .chain(&self.inner.rx_ready)
+                .any(|owned| owned.0 == id.0)
+            {
+                self.inner.rx_free.push_back(id);
+            }
+        }
     }
 
     fn rx_poll(
