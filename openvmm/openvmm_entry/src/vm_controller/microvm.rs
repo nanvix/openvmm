@@ -55,6 +55,7 @@ pub(crate) struct MicrovmController {
     pub(crate) resources: MicrovmResources,
     /// Static identity of the microVM virtio-net device.
     pub(crate) network: Option<openvmm_defs::microvm::MicrovmNetworkConfig>,
+    pub(crate) tap_network: Option<openvmm_defs::microvm::MicrovmTapNetworkConfig>,
     /// Guest-visible policies of the active microVM filesystems, in virtio-fs
     /// slot order.
     pub(crate) filesystems: Vec<openvmm_defs::microvm::MicrovmFilesystemConfig>,
@@ -357,7 +358,10 @@ impl SnapshotBoundaryController<'_> {
                 .as_ref()
                 .zip(self.microvm.resources.egress_policy.as_ref())
                 .zip(self.microvm.resources.network_attachment.clone())
-                .map(|((network, policy), attachment)| (network, policy, attachment));
+                .map(|((network, policy), attachment)| (network, policy, attachment).into())
+                .or_else(|| self.microvm.tap_network.as_ref()
+                    .zip(self.microvm.resources.network_attachment.clone())
+                    .map(|(config, attachment)| openvmm_helpers::snapshot::microvm::MicrovmNetworkSource::Tap { config, attachment }));
             let filesystem = self
                 .microvm
                 .filesystems

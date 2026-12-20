@@ -307,8 +307,15 @@ describes the source definitions.
   reuse clones the retained owned descriptor instead of claiming the
   inherited descriptor again.
 
+  Capture with `--snapshot-destination`; restore with the same TAP profile
+  and captured MAC, but a fresh inherited descriptor created on the destination.
+  The snapshot saves portable NIC progress, not the source TAP descriptor or
+  host addressing. Missing descriptors, changed MACs and incompatible queues
+  are refused before the restored VM runs. A retired aggregate share restores
+  with neither `--mount` nor `--mount-aggregate`.
+
   This profile has one queue, the fixed MAC/version-1 virtio feature mask,
-  no receive GSO, and no snapshot capture or restore support. It emits no
+  and no receive GSO. It emits no
   `virtnet_*` address, DNS, or ingress tokens: configure the guest network and
   host routing externally. `--net`, named `--net-tap`, and the Consomme
   egress, ingress, host-loopback, proxy, and restore-policy flags conflict

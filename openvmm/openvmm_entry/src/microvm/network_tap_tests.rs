@@ -103,7 +103,7 @@ mod linux {
     }
 
     #[test]
-    fn tap_cli_rejects_portable_policy_named_tap_capture_and_restore() {
+    fn tap_cli_rejects_portable_policy_and_named_tap() {
         for extra in [
             vec!["--net", "10.0.0.2/24"],
             vec!["--net-tap", "tap0"],
@@ -128,8 +128,6 @@ mod linux {
                 "--host-loopback-forward",
                 "tcp:8080:80",
             ],
-            vec!["--snapshot-destination", "snapshot"],
-            vec!["--restore-snapshot", "snapshot"],
             vec!["--restore-snapshot", "snapshot", "--restore-network-policy"],
         ] {
             let result =
@@ -143,12 +141,12 @@ mod linux {
             effective_microvm_network(&tap_options(), Some(&saved))
                 .unwrap_err()
                 .to_string()
-                .contains("cold boot only")
+                .contains("unsupported network policy or addressing")
         );
     }
 
     #[test]
-    fn tap_device_and_attachment_are_the_cold_only_contract() {
+    fn tap_device_and_attachment_are_portable_without_host_addressing() {
         let network = EffectiveMicrovmNetwork::from_owned_tap(
             identity(),
             File::open("/dev/null").unwrap().into(),
@@ -167,11 +165,83 @@ mod linux {
         assert_eq!(device.mac_address, identity().guest_mac);
         assert_eq!(device.max_queues, Some(1));
         assert!(!device.enable_rx_gso);
-        assert!(!device.save_restore);
+        assert!(device.save_restore);
         assert!(device.egress_policy.is_none());
         assert!(device.static_ipv4.is_none());
         assert_eq!(device.effective_features, Some(MICROVM_VIRTIO_NET_FEATURES));
         assert_eq!(device.endpoint.id(), "tap");
+    }
+
+    fn tap_contract() -> openvmm_helpers::snapshot::microvm::SnapshotMachineContract {
+        let mut contract = crate::microvm::network::tests::network_contract();
+        contract.microvm_network =
+            Some(openvmm_helpers::snapshot::microvm::SnapshotMicrovmNetwork::tap(&identity()));
+        contract
+            .attachments
+            .retain(|attachment| attachment.stable_id != "net:microvm0");
+        contract
+            .attachments
+            .push(openvmm_helpers::snapshot::microvm::microvm_tap_network_attachment());
+        contract
+    }
+
+    #[test]
+    fn tap_restore_checks_identity_before_claiming_the_descriptor() {
+        use crate::microvm::network::validate_tap_restore;
+        let contract = tap_contract();
+        validate_tap_restore(&identity(), &contract).unwrap();
+        let changed = MicrovmTapNetworkConfig {
+            guest_mac: "02:00:00:00:00:03".parse().unwrap(),
+        };
+        assert!(validate_tap_restore(&changed, &contract).is_err());
+        for mutation in 0..6 {
+            let mut contract = contract.clone();
+            match mutation {
+                0 => contract.microvm_network = None,
+                1 => contract
+                    .devices
+                    .retain(|device| device.stable_id != "net:microvm0"),
+                2 => contract.devices.push(
+                    contract
+                        .devices
+                        .iter()
+                        .find(|device| device.stable_id == "net:microvm0")
+                        .unwrap()
+                        .clone(),
+                ),
+                3 => {
+                    contract
+                        .devices
+                        .iter_mut()
+                        .find(|device| device.stable_id == "net:microvm0")
+                        .unwrap()
+                        .queue_count = 4
+                }
+                4 => contract
+                    .attachments
+                    .push(contract.attachments.last().unwrap().clone()),
+                5 => contract.attachments.last_mut().unwrap().identity.push(0),
+                _ => unreachable!(),
+            }
+            assert!(
+                validate_tap_restore(&identity(), &contract).is_err(),
+                "{mutation}"
+            );
+        }
+        for extra in [
+            vec!["--snapshot-destination", "snapshot"],
+            vec!["--restore-snapshot", "snapshot"],
+        ] {
+            let options = Options::try_parse_from(TAP_ARGS.iter().copied().chain(extra)).unwrap();
+            options.validate_microvm_options().unwrap();
+        }
+        assert!(
+            format!(
+                "{:#}",
+                effective_microvm_network(&tap_options(), Some(&contract)).unwrap_err()
+            )
+            .contains("failed to duplicate inherited")
+        );
     }
 
     #[test]

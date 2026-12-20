@@ -60,16 +60,7 @@ impl EffectiveMicrovmNetwork {
         Self::Tap {
             config,
             fd: Some(fd),
-            attachment: openvmm_helpers::snapshot::microvm::SnapshotAttachment {
-                stable_id: MICROVM_NETWORK_STABLE_ID.to_owned(),
-                kind: "virtio-net".to_owned(),
-                required: true,
-                reconnect_policy: "require-inherited-attachment".to_owned(),
-                identity_kind: "tap-fd".to_owned(),
-                identity: b"linux-tap-vnet-hdr-1q".to_vec(),
-                length: 0,
-                reconnect_timeout_ms: 0,
-            },
+            attachment: openvmm_helpers::snapshot::microvm::microvm_tap_network_attachment(),
         }
     }
 }
@@ -111,10 +102,6 @@ pub(super) fn effective_microvm_network(
 ) -> anyhow::Result<Option<EffectiveMicrovmNetwork>> {
     #[cfg(target_os = "linux")]
     if opt.microvm.network_profile == Some(cli_args::microvm::MicrovmNetworkProfileCli::Tap) {
-        anyhow::ensure!(
-            restore.is_none(),
-            "microVM TAP networking supports cold boot only; restore is unsupported"
-        );
         opt.validate_microvm_options()?;
         let config = openvmm_defs::microvm::MicrovmTapNetworkConfig {
             guest_mac: opt
@@ -122,6 +109,9 @@ pub(super) fn effective_microvm_network(
                 .net_mac
                 .context("TAP networking requires --net-mac")?,
         };
+        if let Some(restore) = restore {
+            validate_tap_restore(&config, restore)?;
+        }
         let fd = net_tap::tap::duplicate_inherited_microvm_tap_fd(
             opt.microvm
                 .net_tap_fd
@@ -135,6 +125,55 @@ pub(super) fn effective_microvm_network(
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn validate_tap_restore(
+    requested: &openvmm_defs::microvm::MicrovmTapNetworkConfig,
+    restore: &openvmm_helpers::snapshot::microvm::SnapshotMachineContract,
+) -> anyhow::Result<()> {
+    let saved = restore
+        .microvm_network
+        .as_ref()
+        .context("snapshot has no TAP NIC")?;
+    let saved = openvmm_helpers::snapshot::microvm::microvm_tap_config_from_snapshot(saved)?;
+    anyhow::ensure!(
+        *requested == saved,
+        "restore TAP MAC does not match the captured NIC"
+    );
+    anyhow::ensure!(
+        restore.source_hypervisor == "kvm"
+            && restore
+                .devices
+                .iter()
+                .filter(|device| device.stable_id == MICROVM_NETWORK_STABLE_ID)
+                .count()
+                == 1
+            && restore
+                .devices
+                .iter()
+                .find(|device| device.stable_id == MICROVM_NETWORK_STABLE_ID)
+                .is_some_and(|device| device.kind == "virtio-net"
+                    && device.queue_count == 2
+                    && device.queue_max_sizes == [256, 256])
+            && restore
+                .attachments
+                .iter()
+                .filter(|attachment| attachment.stable_id == MICROVM_NETWORK_STABLE_ID)
+                .count()
+                == 1,
+        "snapshot TAP device and attachment inventories disagree"
+    );
+    let attachment = restore
+        .attachments
+        .iter()
+        .find(|attachment| attachment.stable_id == MICROVM_NETWORK_STABLE_ID)
+        .context("snapshot TAP attachment is missing")?;
+    anyhow::ensure!(
+        *attachment == openvmm_helpers::snapshot::microvm::microvm_tap_network_attachment(),
+        "snapshot TAP attachment policy is unsupported"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn microvm_tap_network_device(
     network: &openvmm_defs::microvm::MicrovmTapNetworkConfig,
     fd: std::os::fd::OwnedFd,
@@ -145,7 +184,7 @@ pub(super) fn microvm_tap_network_device(
         mac_address: network.guest_mac,
         endpoint: net_backend_resources::tap::TapHandle { fd }.into_resource(),
         egress_policy: None,
-        save_restore: false,
+        save_restore: true,
         static_ipv4: None,
         effective_features: Some(openvmm_defs::microvm::MICROVM_VIRTIO_NET_FEATURES),
     }
@@ -404,7 +443,7 @@ pub(crate) mod tests {
             source_hypervisor,
             openvmm_helpers::snapshot::microvm::MICROVM_BOOT_LAYOUT_VERSION,
             command_line,
-            Some((network, policy, microvm_network_attachment())),
+            Some((network, policy, microvm_network_attachment()).into()),
             None,
             None,
             None,

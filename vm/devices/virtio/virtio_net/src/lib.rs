@@ -358,7 +358,10 @@ impl VirtioDevice for Device {
         let pair_idx = (idx / 2) as usize;
         let is_rx = idx.is_multiple_of(2);
 
-        if self.restart_retained_queue(idx, &resources.params, features, initial_state)? {
+        if self
+            .restart_retained_queue(idx, &resources.params, features, initial_state)
+            .await?
+        {
             return Ok(());
         }
         self.prepare_queue_start(pair_idx, is_rx, features)?;

@@ -1750,8 +1750,7 @@ mod tests {
             .unwrap();
             let mesh = crate::VmmMesh::new(&driver, true).unwrap();
             let result =
-                crate::vm_config_from_command_line(driver, &mesh, &options, &restore).await;
-            mesh.shutdown().await;
+                crate::vm_config_from_command_line(driver.clone(), &mesh, &options, &restore).await;
             let (config, resources) = result.unwrap();
             assert!(config.microvm.filesystems.is_empty());
             assert!(resources.microvm.filesystem.is_none());
@@ -1761,6 +1760,39 @@ mod tests {
                     .iter()
                     .any(|(_, device)| device.id() == "virtiofs")
             );
+            let destination_share = tempfile::tempdir().unwrap();
+            let mount = format!("/run/nvx/shares,{},ro", destination_share.path().display());
+            let child = format!("rootfs,{},ro", destination_share.path().display());
+            for extra in [
+                vec!["--mount", mount.as_str()],
+                vec![
+                    "--mount-aggregate",
+                    "/run/nvx/shares",
+                    "--mount-child",
+                    child.as_str(),
+                ],
+            ] {
+                let requested = Options::try_parse_from(
+                    [
+                        "openvmm",
+                        "--machine",
+                        "microvm",
+                        "--single-process",
+                        "--kernel",
+                        kernel.path().to_str().unwrap(),
+                    ]
+                    .into_iter()
+                    .chain(extra),
+                )
+                .unwrap();
+                let error =
+                    crate::vm_config_from_command_line(driver.clone(), &mesh, &requested, &restore)
+                        .await
+                        .err()
+                        .expect("retired continuation must refuse a host share");
+                assert!(format!("{error:#}").contains("virtfs_dir="));
+            }
+            mesh.shutdown().await;
         });
     }
 

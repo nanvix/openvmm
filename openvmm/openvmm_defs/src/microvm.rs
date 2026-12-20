@@ -389,7 +389,7 @@ impl MicrovmIpv6Config {
 pub enum MicrovmNetworkProfile {
     /// User-mode Consomme NAT on every supported host backend.
     Portable,
-    /// Cold-only inherited TAP networking on Linux/KVM.
+    /// Fixed inherited TAP networking on Linux/KVM.
     Tap,
 }
 
@@ -1436,7 +1436,8 @@ pub fn append_microvm_virtio_discovery(
     check_microvm_command_line(cmdline)
 }
 
-fn validate_microvm_tap_command_line(cmdline: &str) -> anyhow::Result<()> {
+/// Rejects host-injected guest addressing on an externally configured TAP.
+pub fn validate_microvm_tap_command_line(cmdline: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         !cmdline.split_ascii_whitespace().any(|token| {
             let name = token.split_once('=').map_or(token, |(name, _)| name);

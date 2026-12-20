@@ -523,6 +523,25 @@ pub fn snapshot_microvm_filesystem_limits(
 }
 
 impl SnapshotMicrovmNetwork {
+    /// Records only the fixed guest identity of an inherited TAP.
+    pub fn tap(config: &openvmm_defs::microvm::MicrovmTapNetworkConfig) -> Self {
+        Self {
+            profile: "tap".to_owned(),
+            guest_ipv4: 0,
+            prefix_length: 0,
+            gateway_ipv4: 0,
+            guest_mac: config.guest_mac.to_bytes().to_vec(),
+            gateway_mac: Vec::new(),
+            egress_policy_mode: String::new(),
+            egress_policy_sha256: Vec::new(),
+            egress_policy_required: false,
+            egress_policy_encoding_version: 0,
+            guest_ipv6: Vec::new(),
+            ipv6_prefix_length: 0,
+            gateway_ipv6: Vec::new(),
+        }
+    }
+
     fn new(
         config: &openvmm_defs::microvm::MicrovmNetworkConfig,
         egress_policy: &net_backend_resources::egress::EgressPolicy,
@@ -543,6 +562,82 @@ impl SnapshotMicrovmNetwork {
             guest_ipv6,
             ipv6_prefix_length,
             gateway_ipv6,
+        }
+    }
+}
+
+/// Returns the fixed, descriptor-free inherited TAP attachment contract.
+pub fn microvm_tap_network_attachment() -> SnapshotAttachment {
+    SnapshotAttachment {
+        stable_id: "net:microvm0".to_owned(),
+        kind: "virtio-net".to_owned(),
+        required: true,
+        reconnect_policy: "require-inherited-attachment".to_owned(),
+        identity_kind: "tap-fd".to_owned(),
+        identity: b"linux-tap-vnet-hdr-1q".to_vec(),
+        length: 0,
+        reconnect_timeout_ms: 0,
+    }
+}
+
+/// Validates a TAP snapshot's fixed MAC and absence of host network state.
+pub fn microvm_tap_config_from_snapshot(
+    saved: &SnapshotMicrovmNetwork,
+) -> anyhow::Result<openvmm_defs::microvm::MicrovmTapNetworkConfig> {
+    let bytes: [u8; 6] = saved
+        .guest_mac
+        .as_slice()
+        .try_into()
+        .context("snapshot TAP MAC must contain six bytes")?;
+    let config = openvmm_defs::microvm::MicrovmTapNetworkConfig {
+        guest_mac: bytes.into(),
+    };
+    config.validate()?;
+    anyhow::ensure!(
+        *saved == SnapshotMicrovmNetwork::tap(&config),
+        "snapshot TAP identity contains unsupported network policy or addressing"
+    );
+    Ok(config)
+}
+
+/// Guest identity and independently owned endpoint policy used by a capture.
+pub enum MicrovmNetworkSource<'a> {
+    /// User-mode NAT with an explicit static identity and egress policy.
+    Portable {
+        /// Guest-visible addressing.
+        config: &'a openvmm_defs::microvm::MicrovmNetworkConfig,
+        /// Capture-authoritative egress policy.
+        policy: &'a net_backend_resources::egress::EgressPolicy,
+        /// Endpoint reconnection policy.
+        attachment: SnapshotAttachment,
+    },
+    /// A fresh inherited single-queue TAP with the captured guest MAC.
+    Tap {
+        /// Fixed guest identity.
+        config: &'a openvmm_defs::microvm::MicrovmTapNetworkConfig,
+        /// Descriptor-free endpoint reconnection policy.
+        attachment: SnapshotAttachment,
+    },
+}
+
+impl<'a>
+    From<(
+        &'a openvmm_defs::microvm::MicrovmNetworkConfig,
+        &'a net_backend_resources::egress::EgressPolicy,
+        SnapshotAttachment,
+    )> for MicrovmNetworkSource<'a>
+{
+    fn from(
+        (config, policy, attachment): (
+            &'a openvmm_defs::microvm::MicrovmNetworkConfig,
+            &'a net_backend_resources::egress::EgressPolicy,
+            SnapshotAttachment,
+        ),
+    ) -> Self {
+        Self::Portable {
+            config,
+            policy,
+            attachment,
         }
     }
 }
@@ -1108,11 +1203,7 @@ pub fn microvm_machine_contract(
     source_hypervisor: &str,
     boot_layout_version: u32,
     effective_command_line: String,
-    network: Option<(
-        &openvmm_defs::microvm::MicrovmNetworkConfig,
-        &net_backend_resources::egress::EgressPolicy,
-        SnapshotAttachment,
-    )>,
+    network: Option<MicrovmNetworkSource<'_>>,
     filesystem: Option<MicrovmFilesystemSource<'_>>,
     console_attachment: Option<SnapshotAttachment>,
     control_console_attachment: Option<SnapshotAttachment>,
@@ -1241,22 +1332,48 @@ pub fn microvm_machine_contract(
         ),
     ];
     let mut attachments = Vec::new();
-    let microvm_network = if let Some((network, egress_policy, attachment)) = network {
-        let policy_is_valid = matches!(source_hypervisor, "kvm" | "mshv" | "whp")
-            && attachment.reconnect_policy == "recreate-endpoint"
-            && !attachment.required
-            && attachment.identity_kind == "user-mode-nat"
-            && attachment.identity == b"consomme";
-        anyhow::ensure!(
-            attachment.stable_id == "net:microvm0"
-                && attachment.kind == "virtio-net"
-                && policy_is_valid
-                && !attachment.identity.is_empty()
-                && attachment.identity.len() <= MAX_ATTACHMENT_IDENTITY_BYTES
-                && attachment.length == 0
-                && attachment.reconnect_timeout_ms == 0,
-            "microVM network attachment has an unsupported endpoint policy"
-        );
+    let microvm_network = if let Some(network) = network {
+        let (saved, attachment, required_tokens) = match network {
+            MicrovmNetworkSource::Portable {
+                config,
+                policy,
+                attachment,
+            } => {
+                let policy_is_valid = matches!(source_hypervisor, "kvm" | "mshv" | "whp")
+                    && attachment.reconnect_policy == "recreate-endpoint"
+                    && !attachment.required
+                    && attachment.identity_kind == "user-mode-nat"
+                    && attachment.identity == b"consomme";
+                anyhow::ensure!(
+                    attachment.stable_id == "net:microvm0"
+                        && attachment.kind == "virtio-net"
+                        && policy_is_valid
+                        && !attachment.identity.is_empty()
+                        && attachment.identity.len() <= MAX_ATTACHMENT_IDENTITY_BYTES
+                        && attachment.length == 0
+                        && attachment.reconnect_timeout_ms == 0,
+                    "microVM network attachment has an unsupported endpoint policy"
+                );
+                (
+                    SnapshotMicrovmNetwork::new(config, policy),
+                    attachment,
+                    config.command_line_fragment(),
+                )
+            }
+            MicrovmNetworkSource::Tap { config, attachment } => {
+                config.validate()?;
+                openvmm_defs::microvm::validate_microvm_tap_command_line(&effective_command_line)?;
+                anyhow::ensure!(
+                    source_hypervisor == "kvm" && attachment == microvm_tap_network_attachment(),
+                    "microVM TAP attachment has an unsupported endpoint policy"
+                );
+                (
+                    SnapshotMicrovmNetwork::tap(config),
+                    attachment,
+                    String::new(),
+                )
+            }
+        };
         let discovery = format!(
             "virtio_mmio.device={:#x}@{:#x}:{}",
             openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
@@ -1268,8 +1385,7 @@ pub fn microvm_machine_contract(
             .collect::<HashSet<_>>();
         anyhow::ensure!(
             tokens.contains(discovery.as_str())
-                && network
-                    .command_line_fragment()
+                && required_tokens
                     .split_ascii_whitespace()
                     .all(|token| tokens.contains(token)),
             "microVM network command line does not match its saved identity"
@@ -1293,7 +1409,7 @@ pub fn microvm_machine_contract(
             queue_max_sizes: vec![256, 256],
         });
         attachments.push(attachment);
-        Some(SnapshotMicrovmNetwork::new(network, egress_policy))
+        Some(saved)
     } else {
         None
     };
@@ -1871,29 +1987,45 @@ pub(super) fn validate_machine_contract_shape(
     );
 
     if let Some(network) = &contract.microvm_network {
-        anyhow::ensure!(
-            network.profile == openvmm_defs::microvm::MicrovmNetworkProfile::Portable.as_str(),
-            "snapshot microVM network profile '{}' is unsupported",
-            network.profile
-        );
-        microvm_network_config_from_snapshot(network)?;
-        let valid_policy_requirement = match network.egress_policy_mode.as_str() {
-            "allow-all" => !network.egress_policy_required,
-            "deny-all" | "allow-list" | "block-list" | "endpoint" => network.egress_policy_required,
-            "rules" => true,
-            _ => false,
-        };
-        anyhow::ensure!(
-            valid_policy_requirement,
-            "snapshot egress policy requirement is invalid"
-        );
-        anyhow::ensure!(
-            network.egress_policy_encoding_version
-                == net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION,
-            "snapshot egress policy encoding version {} is unsupported",
-            network.egress_policy_encoding_version
-        );
-        validate_sha256(&network.egress_policy_sha256, "egress policy")?;
+        if network.profile == "tap" {
+            microvm_tap_config_from_snapshot(network)?;
+            openvmm_defs::microvm::validate_microvm_tap_command_line(
+                &contract.effective_command_line,
+            )?;
+            anyhow::ensure!(
+                contract.source_hypervisor == "kvm"
+                    && contract
+                        .attachments
+                        .contains(&microvm_tap_network_attachment()),
+                "snapshot TAP attachment policy is invalid"
+            );
+        } else {
+            anyhow::ensure!(
+                network.profile == openvmm_defs::microvm::MicrovmNetworkProfile::Portable.as_str(),
+                "snapshot microVM network profile '{}' is unsupported",
+                network.profile
+            );
+            microvm_network_config_from_snapshot(network)?;
+            let valid_policy_requirement = match network.egress_policy_mode.as_str() {
+                "allow-all" => !network.egress_policy_required,
+                "deny-all" | "allow-list" | "block-list" | "endpoint" => {
+                    network.egress_policy_required
+                }
+                "rules" => true,
+                _ => false,
+            };
+            anyhow::ensure!(
+                valid_policy_requirement,
+                "snapshot egress policy requirement is invalid"
+            );
+            anyhow::ensure!(
+                network.egress_policy_encoding_version
+                    == net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION,
+                "snapshot egress policy encoding version {} is unsupported",
+                network.egress_policy_encoding_version
+            );
+            validate_sha256(&network.egress_policy_sha256, "egress policy")?;
+        }
     }
     let slot = &openvmm_defs::microvm::MICROVM_FILESYSTEM_SLOTS[0];
     anyhow::ensure!(
@@ -2745,6 +2877,68 @@ mod tests {
         )
     }
 
+    #[test]
+    fn tap_capture_contract_is_portable_and_requires_the_fixed_guest_identity() {
+        let reference = generated_network_contract("kvm");
+        let tap = openvmm_defs::microvm::MicrovmTapNetworkConfig {
+            guest_mac: "02:a8:1e:00:00:02".parse().unwrap(),
+        };
+        let contract = microvm_machine_contract(
+            "kvm",
+            MICROVM_BOOT_LAYOUT_VERSION,
+            "earlycon=xe9 console=hvc0 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0000000:16 virtio_mmio.device=0x1000@0xd0001000:17".to_owned(),
+            Some(MicrovmNetworkSource::Tap { config: &tap, attachment: microvm_tap_network_attachment() }),
+            None, None, None, Vec::new(), 1, 1024, None,
+            reference.state_unit_names,
+            reference.time.unwrap(),
+            reference.cpu_profile.unwrap(),
+        ).unwrap();
+        let saved = contract.microvm_network.as_ref().unwrap();
+        assert_eq!(microvm_tap_config_from_snapshot(saved).unwrap(), tap);
+        assert_eq!(
+            contract
+                .devices
+                .iter()
+                .filter(|device| device.kind == "virtio-net")
+                .count(),
+            1
+        );
+        assert!(contract.microvm_filesystem.is_none());
+        let mut manifest = test_manifest();
+        manifest.memory_size_bytes = 1024;
+        manifest.vp_count = 1;
+        manifest.machine_contract = Some(contract.clone());
+        validate_microvm_machine_contract(&manifest, &contract).unwrap();
+        let mut changed = contract.clone();
+        changed.microvm_network.as_mut().unwrap().guest_mac[5] ^= 1;
+        assert!(validate_microvm_machine_contract(&manifest, &changed).is_err());
+        for mutation in 0..4 {
+            let mut manifest = manifest.clone();
+            let modified = manifest.machine_contract.as_mut().unwrap();
+            match mutation {
+                0 => modified.microvm_network.as_mut().unwrap().gateway_ipv4 = 1,
+                1 => {
+                    modified
+                        .microvm_network
+                        .as_mut()
+                        .unwrap()
+                        .egress_policy_mode = "allow-all".to_owned()
+                }
+                2 => modified.attachments[0].identity = b"source-host-path".to_vec(),
+                3 => {
+                    modified
+                        .devices
+                        .iter_mut()
+                        .find(|device| device.kind == "virtio-net")
+                        .unwrap()
+                        .queue_count = 4
+                }
+                _ => unreachable!(),
+            }
+            assert!(validate_microvm_machine_contract(&manifest, &contract).is_err());
+        }
+    }
+
     fn generated_network_contract_with_mode(
         source_hypervisor: &str,
         mode: net_backend_resources::egress::EgressPolicyMode,
@@ -2767,11 +2961,14 @@ mod tests {
             source_hypervisor,
             MICROVM_BOOT_LAYOUT_VERSION,
             command_line,
-            Some((
-                network,
-                &egress_policy,
-                microvm_network_attachment(source_hypervisor),
-            )),
+            Some(
+                (
+                    network,
+                    &egress_policy,
+                    microvm_network_attachment(source_hypervisor),
+                )
+                    .into(),
+            ),
             None,
             None,
             None,
