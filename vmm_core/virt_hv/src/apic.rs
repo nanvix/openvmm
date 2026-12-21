@@ -7,6 +7,21 @@
 //! hv for an interrupt or NMI window for each event that it leaves pending. hv checks the event
 //! against the VP's live state when it enters the VP, and keeps it pending until the VP can take
 //! it, so a stale register page only delays an event.
+//!
+//! A fixed interrupt that only RFLAGS.IF or the interrupt shadow holds back goes in the run page
+//! too, rather than wait for its window's exit, while nothing is in service and CR8 is below its
+//! class (nanvix/hv#2374): hv holds it and injects it once the VP can take it, without an exit.
+//! The APIC acknowledges it as it's posted, so it's in service before the guest takes it. With
+//! nothing else in service, no EOI that the guest sends meanwhile can end another interrupt, and
+//! the priority that it raises holds back only interrupts of its class or below, which would go
+//! after it anyway. A posted interrupt keeps an `STI; HLT` from halting the VP, whose next entry
+//! then delivers it.
+//!
+//! Two departures from a real APIC remain, for the stretch that IF or the shadow holds the posted
+//! interrupt back. An interrupt that arrives meanwhile, even of a higher class, waits for its
+//! window, so hv delivers the posted one first. And the guest sees the posted interrupt in service
+//! before it takes it: an EOI that the guest sends then, as Linux's `setup_local_APIC` does for
+//! stale ISR bits, ends it early, so the scan takes it as delivered, while hv may still hold it.
 
 #[cfg(test)]
 mod tests;
@@ -93,6 +108,10 @@ pub(crate) struct ApicState {
     vmtime: VmTimeAccess,
     /// HLT halted the VP, which waits for an event.
     halted: bool,
+    /// A fixed interrupt that the scan posted while RFLAGS.IF or the interrupt shadow held it
+    /// back, which hv holds until the VP can take it: whether the APIC has it in service, as it
+    /// has an interrupt without auto-EOI.
+    posted: Option<bool>,
     /// The VP waits for a SIPI, as an AP does from reset.
     startup_suspend: bool,
     nmi_pending: bool,
@@ -174,6 +193,7 @@ impl ApicState {
             vp_info: *vp,
             vmtime,
             halted: false,
+            posted: None,
             startup_suspend: !stage_b && !vp.base.is_bsp(),
             nmi_pending: false,
             extint_pending: false,
@@ -184,9 +204,13 @@ impl ApicState {
         })
     }
 
-    /// Halts the VP, as HLT does, until it has an event.
-    pub(crate) fn halt(&mut self) {
-        self.halted = true;
+    /// Halts the VP, as HLT does, until it has an event, unless interrupts are on and the scan
+    /// posted an interrupt that hv may still hold: the VP's next entry delivers it, as the CPU
+    /// would wake from the HLT at once for an interrupt that an `STI`'s shadow held back.
+    pub(crate) fn halt(&mut self, interrupts_on: bool) {
+        if !(interrupts_on && self.posted.is_some()) {
+            self.halted = true;
+        }
     }
 
     /// Notes that hv's interrupt window opened, which in stage B lets the PIC's interrupt in.
@@ -370,6 +394,7 @@ impl VpAccess<'_> {
                 // INIT drops a pending NMI or ExtINT, as a reset does, the event that waits in the
                 // run page, and those that hv would deliver at the VP's next entry.
                 (state.nmi_pending, state.extint_pending) = (false, false);
+                state.posted = None;
                 self.vp.run_page().control.injection = PendingInterruption::default();
                 if let Err(error) = self.vp.set_registers(&HV_EVENTS, &[0; HV_EVENTS.len()]) {
                     return Poll::Ready(Err(dev.fatal_error(Error::Hv(error).into())));
@@ -390,12 +415,21 @@ impl VpAccess<'_> {
             let state = &mut *self.apic;
             let page = self.vp.run_page();
             let registers = &page.registers;
-            let can_interrupt = !registers.pending_interruption.is_pending()
-                && registers.interrupt_state.0 & InterruptState::INTERRUPT_SHADOW == 0;
+            let interrupted = registers.pending_interruption.is_pending();
+            let can_interrupt =
+                !interrupted && registers.interrupt_state.0 & InterruptState::INTERRUPT_SHADOW == 0;
             let can_take_nmi =
                 can_interrupt && registers.interrupt_state.0 & InterruptState::NMI_MASKED == 0;
             let interrupts_on = RFlags::from(registers.rflags).interrupt_enable();
             let cr8 = registers.cr8;
+            // hv injected a posted interrupt once the VP could take it, or does at the VP's next
+            // entry, which takes the VP's events first; one in service is also delivered once the
+            // guest's EOI has ended it.
+            if (can_interrupt && interrupts_on)
+                || (state.posted == Some(true) && state.apic.in_service().is_none())
+            {
+                state.posted = None;
+            }
             let control = &mut page.control;
             control.interrupt_window = 0;
             control.nmi_window = 0;
@@ -460,12 +494,26 @@ impl VpAccess<'_> {
                 }
                 if let Some(vector) = work.interrupt {
                     let class = vector >> 4;
-                    if free && can_interrupt && interrupts_on && cr8 < u64::from(class) {
+                    let can_take = can_interrupt && interrupts_on;
+                    // An interrupt that only RFLAGS.IF or the interrupt shadow holds back is
+                    // posted, for hv to inject once the VP can take it, while nothing is in
+                    // service and no interrupt is posted yet (the module's doc). A halted VP keeps
+                    // waiting, as `CLI; HLT` does; in stage B, the run page's interrupt is the
+                    // PIC's.
+                    let can_post = !self.partition.stage_b
+                        && !state.halted
+                        && !interrupted
+                        && state.posted.is_none()
+                        && state.apic.in_service().is_none();
+                    if free && (can_take || can_post) && cr8 < u64::from(class) {
                         // A fixed interrupt is an external interrupt, in VMX's event types.
                         let kind = PendingInterruption::EXTERNAL_INTERRUPT;
                         control.injection = PendingInterruption::new(kind, vector);
                         state.apic.acknowledge_interrupt(vector);
                         state.halted = false;
+                        if !can_take {
+                            state.posted = Some(state.apic.in_service() == Some(vector));
+                        }
                     } else if control.interrupt_window == 0 {
                         // An ExtINT's window, which skips the CR8 check, opens first.
                         control.interrupt_window = 1;
@@ -677,15 +725,16 @@ impl VpAccess<'_> {
     }
 
     /// The VP's activity: the VMM keeps its run state and pending NMI with its APIC, and hv its
-    /// interrupt state. Saving an event that waits for its delivery, in the run page's injection
-    /// or in hv ([`HV_EVENTS`]), needs hv's VP state, which comes with save and restore, so the
-    /// activity of a VP that holds one can't be saved yet.
+    /// interrupt state. Saving an event that waits for its delivery, in the run page's injection,
+    /// in hv ([`HV_EVENTS`]), or posted for hv to hold, needs hv's VP state, which comes with save
+    /// and restore, so the activity of a VP that holds one can't be saved yet.
     pub(crate) fn save_activity(&mut self) -> Result<vp::Activity, Error> {
         let mut events = [0; HV_EVENTS.len()];
         self.vp.get_registers(&HV_EVENTS, &mut events)?;
         let [interruption, exception, debug] = events;
         let page = self.vp.run_page();
         if page.control.injection.is_pending()
+            || self.apic.posted.is_some()
             || PendingInterruption(interruption as u64).is_pending()
             || exception & PendingException::PENDING != 0
             || debug != 0
@@ -760,6 +809,7 @@ impl VpAccess<'_> {
         let state = &mut *self.apic;
         (state.startup_suspend, state.halted) = (startup_suspend, halted);
         state.nmi_pending = value.nmi_pending;
+        state.posted = None;
         Ok(())
     }
 
