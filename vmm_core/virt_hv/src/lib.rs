@@ -51,6 +51,7 @@ use virt::PartitionConfig;
 use virt::ProtoPartitionConfig;
 use virt::VpIndex;
 use virt::irqcon::MsiRequest;
+use virt::state::StateElement;
 use vmcore::reference_time::ReferenceTimeSource;
 use vp::HvVpInner;
 
@@ -366,6 +367,16 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
                 vp.set_registers(&[RegisterName::INITIAL_APIC_ID], &[apic_id])?;
             }
             vp.set_cpuid(&cpuid::vp_entries(&cpuid, &vp_info))?;
+            // hv's APIC powers up in xAPIC mode (hv's `docs/abi.md`, `ApicBase`), so in stage B a
+            // topology that enables x2APIC at reset sets it, as `apic::ApicState::new` sets the
+            // VMM's own APIC in stage A: the transition that the guest's WRMSR makes, which the
+            // VP's CPUID, set above, allows. Firmware that finds xAPIC mode programs the APIC
+            // through its page, which hv doesn't serve yet. A reset of the VPs, which the backend
+            // doesn't support, must set it again.
+            if self.stage_b && caps.x2apic_enabled {
+                let base = virt::x86::vp::Apic::at_reset(&caps, &vp_info).apic_base;
+                vp.set_registers(&[RegisterName::APIC_BASE], &[base.into()])?;
+            }
             let vmtime = self.config.vmtime.access(format!("vp-{index}"));
             let vp_hv = hv.as_ref().map(|hv| hv.add_vp(vp_info.base.vp_index));
             let apic = apic::ApicState::new(&apics, &vp_info, vmtime, &caps, vp_hv, self.stage_b)?;
