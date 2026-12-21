@@ -374,6 +374,60 @@ async fn an_eoi_ends_a_post(driver: DefaultDriver) {
     );
 }
 
+// Test: Halt a VP with interrupts off, as `CLI; HLT` does, with nothing in service and nothing
+//       posted; then send it an MSI and scan.
+// Expected: the scan posts nothing and waits, so the VP stays halted, as the CPU does; it asks hv
+//       for an interrupt window with the vector's class.
+#[async_test]
+async fn a_vp_halted_with_interrupts_off_stays_halted(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.access();
+    processor.vp.run_page().registers.rflags = IF_OFF;
+    processor.apic.halt(false);
+
+    partition.request_msi(Vtl::Vtl0, msi(0x30));
+    assert!(scan(&mut processor, &Pic::default()).is_pending());
+    let control = processor.vp.run_page().control;
+    assert!(!control.injection.is_pending());
+    assert_eq!(
+        (control.interrupt_window, control.interrupt_priority),
+        (1, 3)
+    );
+    assert_eq!(isr(&mut processor, 1), 0);
+}
+
+// Test: Send a SINT's interrupt with auto-EOI to a VP with interrupts off, and scan; let hv take
+//       it, as a dispatch does; then, with interrupts still off, send a higher MSI and scan again.
+// Expected: the first scan posts the interrupt, which auto-EOI keeps out of service. hv may still
+//       hold it, so the second scan posts nothing, and asks hv for an interrupt window with the
+//       MSI's class.
+#[async_test]
+async fn an_auto_eoi_post_holds_back_the_next_interrupt(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp(&driver).await;
+    let mut processor = binder.access();
+    processor.vp.run_page().registers.rflags = IF_OFF;
+    partition.inner.synic_interrupt(VpIndex::BSP, 0x30, true);
+    assert!(matches!(
+        scan(&mut processor, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(processor.vp.run_page().control.injection, interrupt(0x30));
+    assert_eq!(isr(&mut processor, 1), 0);
+    processor.vp.run_page().control.injection = PendingInterruption::default();
+
+    partition.request_msi(Vtl::Vtl0, msi(0x40));
+    assert!(matches!(
+        scan(&mut processor, &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+    let control = processor.vp.run_page().control;
+    assert!(!control.injection.is_pending());
+    assert_eq!(
+        (control.interrupt_window, control.interrupt_priority),
+        (1, 4)
+    );
+}
+
 // Test: Halt the VP, as its HLT exit does, scan, then send it an MSI and scan again.
 // Expected: the first scan waits, without dispatching the VP, and the second injects the
 //       interrupt and dispatches it.
