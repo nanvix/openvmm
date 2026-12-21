@@ -15,6 +15,7 @@ use libhv::hv_abi::event::InterruptControl;
 use libhv::hv_abi::event::InterruptType;
 use libhv::hv_abi::hypercall::Status;
 use libhv::hv_abi::policy::CpuidEntry;
+use libhv::hv_abi::register::RegisterName;
 use libhv_fake::FakeHv;
 use libhv_fake::VirtualInterruptCall;
 use pal_async::DefaultDriver;
@@ -466,6 +467,41 @@ async fn keeps_stage_a_by_default(driver: DefaultDriver) {
     interrupt(&partition);
     assert!(fake.virtual_interrupts(id).is_empty());
     assert!(fake.interrupts(id, 0).is_empty());
+}
+
+// Test: Build two-VP partitions on a fake hv that offers stage B: in stage B with a topology that
+//       enables x2APIC at reset, in stage B with one that only supports x2APIC, and in stage A with
+//       one that enables it.
+// Expected: in stage B with x2APIC enabled at reset, hv's APIC of each VP starts in x2APIC mode, as
+//       the VMM's own APIC does in stage A: the BSP's ApicBase is FEE0_0D00h and the AP's
+//       FEE0_0C00h. Otherwise the backend leaves hv's ApicBase alone, which the fake reads as 0.
+#[async_test]
+async fn starts_hvs_apics_in_x2apic_mode_where_the_topology_does(driver: DefaultDriver) {
+    let cases = [
+        (false, X2ApicState::Enabled, [0xfee0_0d00, 0xfee0_0c00]),
+        (false, X2ApicState::Supported, [0, 0]),
+        (true, X2ApicState::Enabled, [0, 0]),
+    ];
+    for (keep_stage_a, x2apic, bases) in cases {
+        let fake = fake_hv_with_stage_b();
+        let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+        let vmtime = keeper.builder().build(&driver).await.unwrap();
+        let topology = TopologyBuilder::new_x86().x2apic(x2apic).build(2).unwrap();
+        let mut hv = test_hv(&fake);
+        hv.set_keep_stage_a(keep_stage_a);
+        let (partition, _vps) = build_from(hv, &vmtime, &topology, &[], None).unwrap();
+        assert_eq!(partition.inner.stage_b, !keep_stage_a);
+        let [id] = fake.partitions()[..] else {
+            panic!("one partition expected");
+        };
+        for (vp, base) in [0, 1].into_iter().zip(bases) {
+            let apic_base = fake.register(id, vp, RegisterName::APIC_BASE.0);
+            assert_eq!(
+                apic_base, base,
+                "{x2apic:?}, keep_stage_a {keep_stage_a}, VP {vp}"
+            );
+        }
+    }
 }
 
 // Test: Ask for stage B from a fake hv that offers it, with hvdrv refusing stage B's flag, as an
