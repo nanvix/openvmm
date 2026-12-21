@@ -16,6 +16,12 @@
 //! the priority that it raises holds back only interrupts of its class or below, which would go
 //! after it anyway. A posted interrupt keeps an `STI; HLT` from halting the VP, whose next entry
 //! then delivers it.
+//!
+//! Two departures from a real APIC remain, for the stretch that IF or the shadow holds the posted
+//! interrupt back. An interrupt that arrives meanwhile, even of a higher class, waits for its
+//! window, so hv delivers the posted one first. And the guest sees the posted interrupt in service
+//! before it takes it: an EOI that the guest sends then, as Linux's `setup_local_APIC` does for
+//! stale ISR bits, ends it early, so the scan takes it as delivered, while hv may still hold it.
 
 #[cfg(test)]
 mod tests;
