@@ -9,7 +9,9 @@ use crate::HvPartition;
 use crate::HvProcessorBinder;
 use crate::kick;
 use crate::tests::build;
+use crate::tests::build_two_vps;
 use crate::tests::fake_hv;
+use crate::tests::fake_hv_with_stage_b;
 use crate::vp::HvVpInner;
 use crate::vp::KICK_ATTEMPTS;
 use hvdef::Vtl;
@@ -32,6 +34,7 @@ use libhv_fake::message;
 use pal::unix::pthread::Pthread;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use parking_lot::Mutex;
 use sparse_mmap::SparseMapping;
 use std::cell::RefCell;
 use std::io;
@@ -860,4 +863,161 @@ async fn raises_the_emulators_exceptions(driver: DefaultDriver) {
     assert_eq!(event, u128::from(gp));
     assert!(dev.mmio.borrow().is_empty());
     assert!(dev.errors.borrow().is_empty());
+}
+
+/// A tracing subscriber that records each warning's fields, as `name=value` pairs, but for the
+/// message and the rate limiter's count.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Vec::new();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                if !matches!(field.name(), "message" | "dropped_ratelimited") {
+                    fields.push(format!("{}={value:?}", field.name()));
+                }
+            },
+        );
+        self.0.lock().push(fields.join(" "));
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// The VP's 1-byte write of AL to the TPR, in the APIC page at FEE0_0000h (`mov [ebx], al`) at
+/// 1000h, with AL 50h.
+fn tpr_byte_write(run: libhv_fake::RunView<'_>) {
+    flat(run.registers, false);
+    run.registers.rip = 0x1000;
+    run.registers.gp[Gp::RAX as usize] = 0x50;
+    run.registers.gp[Gp::RBX as usize] = 0xfee0_0080;
+    *run.message = memory(AccessType::WRITE, 0x1000, 0xfee0_0080, &[0x88, 0x03]);
+}
+
+// Test: In a stage B partition, with hv's APIC of VP 0 in xAPIC mode at FEE0_0000h, run VP 0 in
+//       32-bit protected mode, which hv leaves the VMM three accesses to the page: a byte written
+//       to the TPR (`mov [ebx], al`), a byte read from the version register (`mov al, [ebx]`), and
+//       a compare-exchange of the TPR (`lock cmpxchg [ebx], ecx`), with EAX all ones; then the VP
+//       triple faults.
+// Expected: Each access warns, with the VP, the address, its length, and its direction, and
+//       reaches neither the devices nor OpenVMM's idle APIC, whose TPR would set hv's CR8: the
+//       read gives all ones, so the compare-exchange writes too, which warns as well. Each
+//       instruction completes.
+#[async_test]
+async fn drops_and_warns_of_the_xapic_page_accesses_that_reach_it_in_stage_b(
+    driver: DefaultDriver,
+) {
+    let fake = fake_hv_with_stage_b();
+    let (id, _partition, mut binders) = build_two_vps(&driver, &fake, false).await;
+    let binder = &mut binders[0];
+    let base = [RegisterName::APIC_BASE];
+    binder
+        .access()
+        .vp
+        .set_registers(&base, &[0xfee0_0900])
+        .unwrap();
+    fake.on_run(id, 0, tpr_byte_write);
+    let read = memory(AccessType::READ, 0x1002, 0xfee0_0030, &[0x8a, 0x03]);
+    fake.on_run(id, 0, move |run| {
+        assert_eq!(run.registers.rip, 0x1002);
+        run.registers.gp[Gp::RBX as usize] = 0xfee0_0030;
+        *run.message = read;
+    });
+    let cmpxchg = memory(
+        AccessType::WRITE,
+        0x1004,
+        0xfee0_0080,
+        &[0xf0, 0x0f, 0xb1, 0x0b],
+    );
+    fake.on_run(id, 0, move |run| {
+        assert_eq!(run.registers.rip, 0x1004);
+        assert_eq!(run.registers.gp[Gp::RAX as usize], 0xff);
+        run.registers.gp[Gp::RAX as usize] = 0xffff_ffff;
+        run.registers.gp[Gp::RBX as usize] = 0xfee0_0080;
+        run.registers.gp[Gp::RCX as usize] = 0x60;
+        *run.message = cmpxchg;
+    });
+    fake.on_run(id, 0, |run| {
+        assert_eq!(run.registers.rip, 0x1008);
+        *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
+    });
+    let dev = Devices::default();
+    let warnings = Warnings::default();
+    let reason = {
+        let _default = tracing::subscriber::set_default(warnings.clone());
+        run(binder, &dev).await
+    };
+    assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
+    let access = |address: u64, len, direction| {
+        format!("vp=0 address={address} len={len} direction=\"{direction}\"")
+    };
+    let expected = [
+        access(0xfee0_0080, 1, "write"),
+        access(0xfee0_0030, 1, "read"),
+        access(0xfee0_0080, 4, "read"),
+        access(0xfee0_0080, 4, "write"),
+    ];
+    assert_eq!(*warnings.0.lock(), expected);
+    assert!(dev.mmio.borrow().is_empty());
+    assert_eq!(fake.register(id, 0, RegisterName::CR8.0), 0);
+    assert!(dev.errors.borrow().is_empty());
+}
+
+// Test: Run VP 0 of a stage A partition, and VP 0 of a stage B partition whose hv's APIC is in
+//       x2APIC mode, in 32-bit protected mode, each writing a byte to FEE0_0080h, the TPR in the
+//       xAPIC page (`mov [ebx], al`), and then triple faulting.
+// Expected: Neither warns. In stage A, OpenVMM's APIC takes the write, which sets hv's CR8 to the
+//       TPR's class. In stage B, the page is no APIC's, as on hardware in x2APIC mode, so the
+//       write goes to the devices.
+#[async_test]
+async fn sends_the_xapic_page_to_the_apic_that_owns_it(driver: DefaultDriver) {
+    let (fake, id, _partition, mut binder) = one_vp(&driver).await;
+    let stage_b = fake_hv_with_stage_b();
+    let (stage_b_id, _stage_b, mut binders) = build_two_vps(&driver, &stage_b, false).await;
+    let base = [RegisterName::APIC_BASE];
+    let x2apic = binders[0].access().vp.set_registers(&base, &[0xfee0_0d00]);
+    x2apic.unwrap();
+    for (fake, id, binder, cr8, mmio) in [
+        (&fake, id, &mut binder, 5, vec![]),
+        (
+            &stage_b,
+            stage_b_id,
+            &mut binders[0],
+            0,
+            vec![(0xfee0_0080, vec![0x50])],
+        ),
+    ] {
+        fake.on_run(id, 0, tpr_byte_write);
+        fake.on_run(id, 0, |run| {
+            assert_eq!(run.registers.rip, 0x1002);
+            *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
+        });
+        let dev = Devices::default();
+        let warnings = Warnings::default();
+        let reason = {
+            let _default = tracing::subscriber::set_default(warnings.clone());
+            run(binder, &dev).await
+        };
+        assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
+        assert!(warnings.0.lock().is_empty());
+        assert_eq!(*dev.mmio.borrow(), mmio);
+        assert_eq!(fake.register(id, 0, RegisterName::CR8.0), cr8);
+        assert!(dev.errors.borrow().is_empty());
+    }
 }

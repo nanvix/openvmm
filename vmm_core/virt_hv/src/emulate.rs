@@ -11,6 +11,12 @@
 //! address unmapped, or ends, so that a concurrent map or unmap call comes before both the check
 //! and the access, or after both. Every call that reaches a device first drops the emulator's
 //! view of the mappings, since a device may map or unmap memory, which waits for the view.
+//!
+//! In stage B, hv's APIC is the VP's, and OpenVMM's own stays idle, so the emulator sends it no
+//! access. hv completes a VP's 4-byte MOVs at its xAPIC page's registers, and leaves every other
+//! access to the page to the VMM (hv's `docs/abi.md`, "The xAPIC page"). The emulator drops such
+//! an access, where no APIC and no device sees it: a read gives all ones, as from an address that
+//! nothing decodes. It warns of each, since a guest whose access is lost misbehaves later.
 
 use crate::memory::MappingsView;
 use crate::vp::VpAccess;
@@ -24,6 +30,7 @@ use libhv::hv_abi::message::MemoryIntercept;
 use libhv::hv_abi::message::MessageType;
 use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::run_page::RegisterPage;
+use std::cell::OnceCell;
 use std::cell::RefCell;
 use virt::VpHaltReason;
 use virt::VpIndex;
@@ -82,13 +89,19 @@ impl VpAccess<'_> {
             ux_gm: &partition.gm,
         };
         let held = RefCell::new(None);
-        let dev = Devices { dev, held: &held };
+        let xapic_page = OnceCell::new();
+        let dev = Devices {
+            dev,
+            held: &held,
+            xapic_page: &xapic_page,
+        };
         let mut emulation = Emulation {
             vp_index: self.vp_index(),
             processor: self,
             dev: &dev,
             intercept,
             held: &held,
+            xapic_page: &xapic_page,
         };
         virt_support_x86emu::emulate::emulate(&mut emulation, &memory, &dev).await
     }
@@ -104,6 +117,9 @@ struct Emulation<'a, 'b, D> {
     /// a call to the devices, a check that finds its address unmapped, or the emulation's end: the
     /// guest-memory accesses that follow the checks come before any change of them.
     held: &'a RefCell<Option<MappingsView<'b>>>,
+    /// Stage B: the page of hv's APIC, if it's in xAPIC mode, which hv reads once the emulator
+    /// first asks for it.
+    xapic_page: &'a OnceCell<Option<u64>>,
 }
 
 /// The devices, for the emulator: each call that reaches a device first drops the emulator's view
@@ -111,12 +127,26 @@ struct Emulation<'a, 'b, D> {
 struct Devices<'a, 'b, D> {
     dev: &'a D,
     held: &'a RefCell<Option<MappingsView<'b>>>,
+    /// [`Emulation::xapic_page`].
+    xapic_page: &'a OnceCell<Option<u64>>,
 }
 
 impl<D> Devices<'_, '_, D> {
     fn release(&self) {
         self.held.borrow_mut().take();
     }
+}
+
+/// Stage B: warns that the VMM drops VP `vp`'s access of `len` bytes at `address`, in hv's xAPIC
+/// page, in `direction`.
+fn drop_xapic_access(vp: VpIndex, address: u64, len: usize, direction: &str) {
+    tracelimit::warn_ratelimited!(
+        vp = vp.index(),
+        address,
+        len,
+        direction,
+        "dropped an access to hv's xAPIC page that hv left to the VMM"
+    );
 }
 
 impl<D: CpuIo> CpuIo for Devices<'_, '_, D> {
@@ -140,7 +170,13 @@ impl<D: CpuIo> CpuIo for Devices<'_, '_, D> {
         self.dev.read_mmio(vp, address, data).await;
     }
 
+    // A compare-exchange writes here without the emulator's check for the APIC's page, after its
+    // read found the page.
     async fn write_mmio(&self, vp: VpIndex, address: u64, data: &[u8]) {
+        if self.xapic_page.get().copied().flatten() == Some(address & !(HV_PAGE_SIZE - 1)) {
+            drop_xapic_access(vp, address, data.len(), "write");
+            return;
+        }
         self.release();
         self.dev.write_mmio(vp, address, data).await;
     }
@@ -366,14 +402,28 @@ impl<D: CpuIo> EmulatorSupport for Emulation<'_, '_, D> {
     }
 
     fn lapic_base_address(&self) -> Option<u64> {
+        if self.processor.partition.stage_b {
+            return *self
+                .xapic_page
+                .get_or_init(|| self.processor.hv_xapic_page());
+        }
         self.processor.apic_base()
     }
 
     fn lapic_read(&mut self, address: u64, data: &mut [u8]) {
+        if self.processor.partition.stage_b {
+            drop_xapic_access(self.vp_index, address, data.len(), "read");
+            data.fill(!0);
+            return;
+        }
         self.processor.apic_read(self.dev, address, data);
     }
 
     fn lapic_write(&mut self, address: u64, data: &[u8]) {
+        if self.processor.partition.stage_b {
+            drop_xapic_access(self.vp_index, address, data.len(), "write");
+            return;
+        }
         self.processor.apic_write(self.dev, address, data);
     }
 }

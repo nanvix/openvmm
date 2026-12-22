@@ -19,10 +19,14 @@ use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::vp::InterruptControllerState;
 use virt::x86::vp;
 use virt::x86::vp::ApicRegisters;
+use x86defs::apic::ApicBase;
 
 /// The internal activity register's bits: waiting for a SIPI, and halted.
 const STARTUP_SUSPEND: u128 = 1 << 0;
 const HALT_SUSPEND: u128 = 1 << 1;
+
+/// `ApicBase`'s bits that hold the APIC page's address: 12 to 51.
+const XAPIC_PAGE: u64 = 0x000f_ffff_ffff_f000;
 
 /// Copies an APIC state between hv-abi's layout and hvdef's, which are both the TLFS's.
 macro_rules! convert {
@@ -80,6 +84,18 @@ impl VpAccess<'_> {
         let mut registers = self.hv_apic_registers()?;
         registers.set_hv_apic_nmi_pending(false);
         Ok(vp::Apic::new((base[0] as u64).into(), registers, [0; 8]))
+    }
+
+    /// Stage B: the page of hv's APIC for the VP, while that APIC is enabled in xAPIC mode, as
+    /// `ApicBase` says.
+    pub(crate) fn hv_xapic_page(&self) -> Option<u64> {
+        let mut base = [0];
+        self.vp
+            .get_registers(&[RegisterName::APIC_BASE], &mut base)
+            .expect("hv reads a stage B VP's APIC base");
+        let base = base[0] as u64;
+        let flags = ApicBase::from(base);
+        (flags.enable() && !flags.x2apic()).then_some(base & XAPIC_PAGE)
     }
 
     /// Stage B: sets the VP's APIC, keeping its pending NMI. hv takes `ApicBase` first, whose mode
