@@ -371,11 +371,20 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             // topology that enables x2APIC at reset sets it, as `apic::ApicState::new` sets the
             // VMM's own APIC in stage A: the transition that the guest's WRMSR makes, which the
             // VP's CPUID, set above, allows. Firmware that finds xAPIC mode programs the APIC
-            // through its page, which hv doesn't serve yet. A reset of the VPs, which the backend
-            // doesn't support, must set it again.
+            // through its page, where hv completes only aligned 4-byte MOVs (hv's `docs/abi.md`,
+            // "The xAPIC page").
             if self.stage_b && caps.x2apic_enabled {
                 let base = virt::x86::vp::Apic::at_reset(&caps, &vp_info).apic_base;
                 vp.set_registers(&[RegisterName::APIC_BASE], &[base.into()])?;
+            }
+            // hv creates every VP active (hv's `docs/abi.md`, "VPs"). In stage A,
+            // `apic::ApicState` holds an AP back until its SIPI. In stage B, hv does, but only once
+            // this write has the AP wait for one: without it, the AP would run from its reset
+            // vector at its first dispatch. No other call in setup changes the activity. A reset
+            // of the VPs, which the backend doesn't support, must set `ApicBase` and this again.
+            if self.stage_b && !vp_info.base.is_bsp() {
+                let waits = stage_b::activity_value(virt::x86::vp::MpState::WaitForSipi)?;
+                vp.set_registers(&[RegisterName::INTERNAL_ACTIVITY_STATE], &[waits])?;
             }
             let vmtime = self.config.vmtime.access(format!("vp-{index}"));
             let vp_hv = hv.as_ref().map(|hv| hv.add_vp(vp_info.base.vp_index));
