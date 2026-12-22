@@ -8,8 +8,9 @@
 //! `docs/openvmm-integration.md` gives the contracts that this backend relies on: the hypercalls
 //! behind libhv, the run page, the exit messages, and the kick protocol. In stage A, the local
 //! APIC is the VMM's (`virt_support_apic`), as in WHP's user-mode APIC mode: the VMM picks the
-//! events, and hv injects them when it dispatches the VP. In stage B, where hv offers it, the APIC
-//! is hv's, which takes the VMM's interrupts (hv's `docs/architecture/openvmm.md`, "Interrupts").
+//! events, and hv injects them when it dispatches the VP. In stage B, the default where hv offers
+//! it, the APIC is hv's, which takes the VMM's interrupts (hv's `docs/architecture/openvmm.md`,
+//! "Interrupts").
 
 #![cfg(all(target_os = "linux", guest_arch = "x86_64", guest_is_native))]
 
@@ -135,10 +136,10 @@ pub struct Hv {
 /// the floor: a non-zero one applies to the partitions created after it, and zero clears it.
 pub const DEFAULT_PERIODIC_TIMER_FLOOR: Duration = Duration::ZERO;
 
-/// Whether children keep stage A by default where hv offers stage B: they do, until the backend
-/// takes all of stage B, so a partition gets stage B only after `Hv::set_keep_stage_a(false)`,
-/// which OpenVMM's `--hypervisor hv:stage=b` calls.
-pub const DEFAULT_KEEP_STAGE_A: bool = true;
+/// Whether children keep stage A by default where hv offers stage B: they don't, so a partition
+/// gets stage B there, unless `Hv::set_keep_stage_a(true)`, which OpenVMM's `--hypervisor
+/// hv:stage=a` calls, keeps stage A for it.
+pub const DEFAULT_KEEP_STAGE_A: bool = false;
 
 impl Hv {
     /// Opens `/dev/hv`, which exists while hv runs with hvdrv loaded, and which only root may
@@ -165,8 +166,9 @@ impl Hv {
     }
 
     /// Sets whether the partitions created from now on keep stage A, the VMM's APIC, even where hv
-    /// offers stage B, its own APIC for children (hv's `docs/abi.md`, "Stage B"): for bring-up,
-    /// and for comparisons. The default is [`DEFAULT_KEEP_STAGE_A`].
+    /// offers stage B, its own APIC for children (hv's `docs/abi.md`, "Stage B"): for comparisons,
+    /// and for guests that need what hv's APIC lacks, such as its timer's one-shot and periodic
+    /// modes (nanvix/hv#2803). The default is [`DEFAULT_KEEP_STAGE_A`].
     pub fn set_keep_stage_a(&mut self, keep: bool) {
         self.keep_stage_a = keep;
     }
@@ -250,8 +252,10 @@ enum Stage {
     Refused,
 }
 
-// nanvix/hv's stage B scenarios match "the partition runs in stage B" in the partition's journal
-// (`Hv::create_partition`'s line), so that prefix must stay, and stay stage B's alone.
+// nanvix/hv's scenarios match `Hv::create_partition`'s line in the partition's journal: the stage B
+// ones its start, "the partition runs in stage B", and the stage A ones the whole of `Kept`'s line,
+// "the partition runs in stage A, the VMM's APICs, which the backend keeps", so that a partition that
+// fell back to stage A doesn't pass for one that asked for it.
 impl std::fmt::Display for Stage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
