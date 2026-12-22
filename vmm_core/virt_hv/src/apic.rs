@@ -666,8 +666,8 @@ impl VpAccess<'_> {
         }
     }
 
-    /// The APIC page's base, while the APIC is enabled in xAPIC mode: the instruction emulator
-    /// sends the VP's accesses to it to the APIC.
+    /// The APIC page's base, while the APIC is enabled in xAPIC mode: in stage A, the instruction
+    /// emulator sends the VP's accesses to it to the APIC.
     pub(crate) fn apic_base(&self) -> Option<u64> {
         self.apic.apic.base_address()
     }
