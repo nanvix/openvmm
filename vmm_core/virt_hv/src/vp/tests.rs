@@ -911,14 +911,14 @@ fn tpr_byte_write(run: libhv_fake::RunView<'_>) {
 }
 
 // Test: In a stage B partition, with hv's APIC of VP 0 in xAPIC mode at FEE0_0000h, run VP 0 in
-//       32-bit protected mode, which hv leaves the VMM three accesses to the page: a byte written
-//       to the TPR (`mov [ebx], al`), a byte read from the version register (`mov al, [ebx]`), and
-//       a compare-exchange of the TPR (`lock cmpxchg [ebx], ecx`), with EAX all ones; then the VP
-//       triple faults.
+//       32-bit protected mode, which hv leaves the VMM four accesses to the page: a byte written
+//       to the TPR (`mov [ebx], al`), a byte read from the version register (`mov al, [ebx]`), a
+//       poll of the ICR's delivery status (`test dword [ebx], 1000h`), and a compare-exchange of
+//       the TPR (`lock cmpxchg [ebx], ecx`), with EAX 0; then the VP triple faults.
 // Expected: Each access warns, with the VP, the address, its length, and its direction, and
-//       reaches neither the devices nor OpenVMM's idle APIC, whose TPR would set hv's CR8: the
-//       read gives all ones, so the compare-exchange writes too, which warns as well. Each
-//       instruction completes.
+//       reaches neither the devices nor OpenVMM's idle APIC, whose TPR would set hv's CR8. Each
+//       read gives zeros: the byte read clears AL, the poll sets ZF, as for an idle ICR, and the
+//       compare-exchange writes too, which warns as well. Each instruction completes.
 #[async_test]
 async fn drops_and_warns_of_the_xapic_page_accesses_that_reach_it_in_stage_b(
     driver: DefaultDriver,
@@ -939,22 +939,33 @@ async fn drops_and_warns_of_the_xapic_page_accesses_that_reach_it_in_stage_b(
         run.registers.gp[Gp::RBX as usize] = 0xfee0_0030;
         *run.message = read;
     });
+    let poll = memory(
+        AccessType::READ,
+        0x1004,
+        0xfee0_0300,
+        &[0xf7, 0x03, 0x00, 0x10, 0x00, 0x00],
+    );
+    fake.on_run(id, 0, move |run| {
+        assert_eq!(run.registers.rip, 0x1004);
+        assert_eq!(run.registers.gp[Gp::RAX as usize], 0);
+        run.registers.gp[Gp::RBX as usize] = 0xfee0_0300;
+        *run.message = poll;
+    });
     let cmpxchg = memory(
         AccessType::WRITE,
-        0x1004,
+        0x100a,
         0xfee0_0080,
         &[0xf0, 0x0f, 0xb1, 0x0b],
     );
     fake.on_run(id, 0, move |run| {
-        assert_eq!(run.registers.rip, 0x1004);
-        assert_eq!(run.registers.gp[Gp::RAX as usize], 0xff);
-        run.registers.gp[Gp::RAX as usize] = 0xffff_ffff;
+        assert_eq!(run.registers.rip, 0x100a);
+        assert_ne!(run.registers.rflags & 0x40, 0, "ZF");
         run.registers.gp[Gp::RBX as usize] = 0xfee0_0080;
         run.registers.gp[Gp::RCX as usize] = 0x60;
         *run.message = cmpxchg;
     });
     fake.on_run(id, 0, |run| {
-        assert_eq!(run.registers.rip, 0x1008);
+        assert_eq!(run.registers.rip, 0x100e);
         *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
     });
     let dev = Devices::default();
@@ -970,6 +981,7 @@ async fn drops_and_warns_of_the_xapic_page_accesses_that_reach_it_in_stage_b(
     let expected = [
         access(0xfee0_0080, 1, "write"),
         access(0xfee0_0030, 1, "read"),
+        access(0xfee0_0300, 4, "read"),
         access(0xfee0_0080, 4, "read"),
         access(0xfee0_0080, 4, "write"),
     ];

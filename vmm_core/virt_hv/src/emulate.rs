@@ -15,8 +15,9 @@
 //! In stage B, hv's APIC is the VP's, and OpenVMM's own stays idle, so the emulator sends it no
 //! access. hv completes a VP's 4-byte MOVs at its xAPIC page's registers, and leaves every other
 //! access to the page to the VMM (hv's `docs/abi.md`, "The xAPIC page"). The emulator drops such
-//! an access, where no APIC and no device sees it: a read gives all ones, as from an address that
-//! nothing decodes. It warns of each, since a guest whose access is lost misbehaves later.
+//! an access, where no APIC and no device sees it: a read gives zeros, as OpenVMM's idle APIC did,
+//! so a poll of the ICR's delivery status sees it idle, which it is, since hv sends an IPI within
+//! the ICR write's exit. It warns of each, since a guest whose access is lost misbehaves later.
 
 use crate::memory::MappingsView;
 use crate::vp::VpAccess;
@@ -413,7 +414,7 @@ impl<D: CpuIo> EmulatorSupport for Emulation<'_, '_, D> {
     fn lapic_read(&mut self, address: u64, data: &mut [u8]) {
         if self.processor.partition.stage_b {
             drop_xapic_access(self.vp_index, address, data.len(), "read");
-            data.fill(!0);
+            data.fill(0);
             return;
         }
         self.processor.apic_read(self.dev, address, data);
