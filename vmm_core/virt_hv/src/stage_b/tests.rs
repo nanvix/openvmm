@@ -28,6 +28,35 @@ async fn sets_the_apic_ids_in_setup(driver: DefaultDriver) {
     }
 }
 
+// Test: Build a two-VP partition, in stage B and in stage A, and save each VP's activity.
+// Expected: In both, it's the one that a VP has at reset: the BSP runs, and the AP waits for a SIPI.
+//       In stage B, hv holds the AP: its internal activity state has startup suspend, bit 0, set. In
+//       stage A, the VMM does, and hv's stays 0.
+#[async_test]
+async fn holds_the_ap_until_its_sipi(driver: DefaultDriver) {
+    for (keep_stage_a, hv_activities) in [(false, [0, 1]), (true, [0, 0])] {
+        let fake = fake_hv_with_stage_b();
+        let (id, _partition, mut vps) = build_two_vps(&driver, &fake, keep_stage_a).await;
+        let topology = TopologyBuilder::new_x86().build(2).unwrap();
+        for ((info, vp), hv_activity) in topology.vps_arch().zip(&mut vps).zip(hv_activities) {
+            let index = info.base.vp_index.index();
+            assert_eq!(
+                fake.register(id, index, RegisterName::INTERNAL_ACTIVITY_STATE.0),
+                hv_activity,
+                "keep_stage_a {keep_stage_a}, VP {index}"
+            );
+            let mut processor = vp.bind().unwrap();
+            let mut access = processor.access_state(Vtl::Vtl0);
+            let at_reset = vp::Activity::at_reset(access.caps(), &info);
+            assert_eq!(
+                access.activity().unwrap(),
+                at_reset,
+                "keep_stage_a {keep_stage_a}, VP {index}"
+            );
+        }
+    }
+}
+
 // Test: In a stage B partition, set VP 0's CR8, and its activity as halted with an NMI pending.
 //       Then restore its APIC as it is at reset, with an error that the ESR latched, and save the
 //       APIC and the activity.
