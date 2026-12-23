@@ -1370,22 +1370,30 @@ async fn gives_hv_the_pics_extint_whatever_cr8_is(driver: DefaultDriver) {
 }
 
 // Test: Leave hv each exception that it may hold for a halted VP, with CR8 at the class of the PIC's
-//       vector: a single step, as a HLT under RFLAGS.TF leaves it, and an exception that an exit's
-//       handler raised. Have the PIC raise its ExtINT, and scan. Then have hv deliver the exception,
-//       but keep a breakpoint that DR7 doesn't enable; halt the VP with interrupts off, and scan;
-//       and turn interrupts on, and scan again.
-// Expected: with the interrupt as the pending interruption too, hv would lose the single step, and
-//       refuse to run the VP with the other exception. So the first scan leaves the interrupt in
-//       the PIC, asks hv for an interrupt window (class 0), and dispatches the VP, which the
-//       exception wakes. hv delivers nothing for the breakpoint, so the second scan leaves the VP
-//       halted, and the third gives hv the interrupt.
+//       vector: a single step, as a HLT under RFLAGS.TF leaves it, a breakpoint that DR7 enables,
+//       and an exception that an exit's handler raised. Have the PIC raise its ExtINT, and scan.
+//       Then have hv deliver the exception, but keep a breakpoint that DR7 doesn't enable; halt the
+//       VP with interrupts off, and scan; and turn interrupts on, and scan again.
+// Expected: with the interrupt as the pending interruption too, hv would lose the single step or the
+//       enabled breakpoint, and refuse to run the VP with the raised exception. So the first scan
+//       leaves the interrupt in the PIC, asks hv for an interrupt window (class 0), and dispatches
+//       the VP, which the exception wakes. hv delivers nothing for the other breakpoint, so the
+//       second scan leaves the VP halted, and the third gives hv the interrupt.
 #[async_test]
 async fn the_pics_extint_waits_for_an_exception_that_hv_holds(driver: DefaultDriver) {
-    let holds: [fn(&mut VpAccess<'_>); 2] = [
+    let holds: [fn(&mut VpAccess<'_>); 3] = [
         |processor| {
             let name = [RegisterName::PENDING_DEBUG_EXCEPTION];
             let single_step = PendingDebugException::SINGLE_STEP.into();
             processor.vp.set_registers(&name, &[single_step]).unwrap();
+        },
+        |processor| {
+            // Breakpoint 3, with its global enable.
+            let names = [RegisterName::DR7, RegisterName::PENDING_DEBUG_EXCEPTION];
+            processor
+                .vp
+                .set_registers(&names, &[1 << 7, 1 << 3])
+                .unwrap();
         },
         |processor| processor.inject_exception(13, Some(0)).unwrap(),
     ];
