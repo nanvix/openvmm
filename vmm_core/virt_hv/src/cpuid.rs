@@ -16,8 +16,8 @@ mod amd;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use amd::TsaFn;
-pub(crate) use amd::tsa;
+pub(crate) use amd::VulnerabilityFn;
+pub(crate) use amd::vulnerability;
 
 use crate::Error;
 use libhv::hv_abi::policy::CpuidEntry;
@@ -75,9 +75,13 @@ pub(crate) struct Supported {
 }
 
 impl Supported {
-    /// Asks hv what it supports for children at the leaves that a child gets, given the root's
-    /// CPUID, `native`, and what the root's Linux says of TSA, `tsa`.
-    pub(crate) fn query(hv: &libhv::Hv, native: CpuidFn, tsa: TsaFn) -> Result<Self, Error> {
+    /// Asks hv what it supports for children at the leaves that a child gets, given `native`, the
+    /// root's CPUID, and `vulnerability`, what the root's Linux says of one.
+    pub(crate) fn query(
+        hv: &libhv::Hv,
+        native: CpuidFn,
+        vulnerability: VulnerabilityFn,
+    ) -> Result<Self, Error> {
         let root = |leaf, subleaf| root_cpuid(native, leaf, subleaf);
         let keys = keys(&root);
         let queries = keys.iter().map(|&(leaf, subleaf)| CpuidQuery {
@@ -112,7 +116,7 @@ impl Supported {
         });
         let mut base: Vec<_> = base.collect();
         let mut bounds = reported.into_leaves();
-        if let Some(facts) = amd::leaf(native, tsa) {
+        if let Some(facts) = amd::leaf(native, vulnerability) {
             // The leaves between 8000_0008h and this one get no entry, so a child reads them as it
             // would without it: as zeros, but for what the topology fills in at leaf 8000_001Eh.
             let highest = [amd::LEAF, 0, 0, 0];
@@ -129,8 +133,8 @@ impl Supported {
 }
 
 /// The root's CPUID, `native`, at `leaf` and `subleaf`, within what a child gets: its highest
-/// leaves, leaf 07h's highest subleaf, and no hypervisor bit, which tells the root about hv's
-/// leaves, and which the VMM sets for its children with its own.
+/// leaves, leaf 07h's highest subleaf, and no hypervisor bit, which the VMM sets for its children
+/// with its own leaves. hv hides the bit from the root too.
 fn root_cpuid(native: CpuidFn, leaf: u32, subleaf: u32) -> [u32; 4] {
     let mut result = native(leaf, subleaf);
     match CpuidFunction(leaf) {
