@@ -13,9 +13,10 @@ fn linux_tsc_khz([denominator, numerator, crystal_hz, _]: [u32; 4]) -> u32 {
 }
 
 // Test: Give leaf 15h for the TSC that a crystal of 38.4 MHz gives at a ratio of 156/2, and for
-//       those that crystals of 19.2, 24 and 25 MHz give at the ratios of TSCs of 1 to 6 GHz.
-// Expected: a crystal of 200 MHz, at a ratio that keeps the TSC's rate exactly, 1872/125 for the
-//       first, which Linux reads as the same rate in kHz.
+//       those of 1 to 6 GHz that crystals of 19.2, 24, 25 and 38.4 MHz give at ratios whose
+//       denominators are at most 4.
+// Expected: a crystal of 200 MHz, at a ratio that keeps the TSC's rate exactly (1872/125 for the
+//       first), which Linux reads as the same rate in kHz.
 #[test]
 fn keeps_the_tsc_of_real_crystals() {
     assert_eq!(leaf(APIC_HZ, 2_995_200_000), [125, 1872, 200_000_000, 0]);
@@ -25,12 +26,13 @@ fn keeps_the_tsc_of_real_crystals() {
         for (numerator, denominator) in ratios {
             let tsc_hz = crystal_hz * numerator / denominator;
             if crystal_hz * numerator % denominator != 0
-                || !(1..=6).contains(&(tsc_hz / 1_000_000_000))
+                || !(1_000_000_000..=6_000_000_000).contains(&tsc_hz)
             {
                 continue;
             }
             let [eax, ebx, ecx, _] = leaf(APIC_HZ, tsc_hz);
             assert_eq!(u64::from(ecx) * u64::from(ebx), tsc_hz * u64::from(eax));
+            assert_eq!(u64::from(linux_tsc_khz([eax, ebx, ecx, 0])), tsc_hz / 1000);
         }
     }
 }
