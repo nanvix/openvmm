@@ -29,6 +29,7 @@ use libhv::hv_abi::register::PendingException;
 use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::register::SegmentRegister;
 use libhv::hv_abi::run_page::RegisterPage;
+use libhv::hv_abi::vp::InterruptControllerState;
 use libhv_fake::FakeHv;
 use libhv_fake::message;
 use pal::unix::pthread::Pthread;
@@ -911,14 +912,14 @@ fn tpr_byte_write(run: libhv_fake::RunView<'_>) {
 }
 
 // Test: In a stage B partition, with hv's APIC of VP 0 in xAPIC mode at FEE0_0000h, run VP 0 in
-//       32-bit protected mode, which hv leaves the VMM four accesses to the page: a byte written
-//       to the TPR (`mov [ebx], al`), a byte read from the version register (`mov al, [ebx]`), a
-//       poll of the ICR's delivery status (`test dword [ebx], 1000h`), and a compare-exchange of
-//       the TPR (`lock cmpxchg [ebx], ecx`), with EAX 0; then the VP triple faults.
-// Expected: Each access warns, with the VP, the address, its length, and its direction, and
-//       reaches neither the devices nor OpenVMM's idle APIC, whose TPR would set hv's CR8. Each
-//       read gives zeros: the byte read clears AL, the poll sets ZF, as for an idle ICR, and the
-//       compare-exchange writes too, which warns as well. Each instruction completes.
+//       32-bit protected mode, which hv leaves the VMM three accesses to the page: a byte written
+//       to the TPR (`mov [ebx], al`), a read of the version register's bytes 4 to 7
+//       (`mov eax, [ebx]`), and a compare-exchange of the TPR (`lock cmpxchg [ebx], ecx`), with
+//       EAX 0; then the VP triple faults.
+// Expected: The writes and the read past the register's 4 bytes warn, with the VP, the address,
+//       the length, and the direction, and reach neither the devices nor OpenVMM's idle APIC,
+//       whose TPR would set hv's CR8. That read gives zeros. The compare-exchange's read gets hv's
+//       TPR, 0, without a warning, so it writes too. Each instruction completes.
 #[async_test]
 async fn drops_and_warns_of_the_xapic_page_accesses_that_reach_it_in_stage_b(
     driver: DefaultDriver,
@@ -933,39 +934,29 @@ async fn drops_and_warns_of_the_xapic_page_accesses_that_reach_it_in_stage_b(
         .set_registers(&base, &[0xfee0_0900])
         .unwrap();
     fake.on_run(id, 0, tpr_byte_write);
-    let read = memory(AccessType::READ, 0x1002, 0xfee0_0030, &[0x8a, 0x03]);
+    let read = memory(AccessType::READ, 0x1002, 0xfee0_0034, &[0x8b, 0x03]);
     fake.on_run(id, 0, move |run| {
         assert_eq!(run.registers.rip, 0x1002);
-        run.registers.gp[Gp::RBX as usize] = 0xfee0_0030;
+        run.registers.gp[Gp::RAX as usize] = 0xffff_ffff;
+        run.registers.gp[Gp::RBX as usize] = 0xfee0_0034;
         *run.message = read;
-    });
-    let poll = memory(
-        AccessType::READ,
-        0x1004,
-        0xfee0_0300,
-        &[0xf7, 0x03, 0x00, 0x10, 0x00, 0x00],
-    );
-    fake.on_run(id, 0, move |run| {
-        assert_eq!(run.registers.rip, 0x1004);
-        assert_eq!(run.registers.gp[Gp::RAX as usize], 0);
-        run.registers.gp[Gp::RBX as usize] = 0xfee0_0300;
-        *run.message = poll;
     });
     let cmpxchg = memory(
         AccessType::WRITE,
-        0x100a,
+        0x1004,
         0xfee0_0080,
         &[0xf0, 0x0f, 0xb1, 0x0b],
     );
     fake.on_run(id, 0, move |run| {
-        assert_eq!(run.registers.rip, 0x100a);
-        assert_ne!(run.registers.rflags & 0x40, 0, "ZF");
+        assert_eq!(run.registers.rip, 0x1004);
+        assert_eq!(run.registers.gp[Gp::RAX as usize], 0);
         run.registers.gp[Gp::RBX as usize] = 0xfee0_0080;
         run.registers.gp[Gp::RCX as usize] = 0x60;
         *run.message = cmpxchg;
     });
     fake.on_run(id, 0, |run| {
-        assert_eq!(run.registers.rip, 0x100e);
+        assert_eq!(run.registers.rip, 0x1008);
+        assert_ne!(run.registers.rflags & 0x40, 0, "ZF");
         *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
     });
     let dev = Devices::default();
@@ -980,14 +971,108 @@ async fn drops_and_warns_of_the_xapic_page_accesses_that_reach_it_in_stage_b(
     };
     let expected = [
         access(0xfee0_0080, 1, "write"),
-        access(0xfee0_0030, 1, "read"),
-        access(0xfee0_0300, 4, "read"),
-        access(0xfee0_0080, 4, "read"),
+        access(0xfee0_0034, 4, "read"),
         access(0xfee0_0080, 4, "write"),
     ];
     assert_eq!(*warnings.0.lock(), expected);
     assert!(dev.mmio.borrow().is_empty());
     assert_eq!(fake.register(id, 0, RegisterName::CR8.0), 0);
+    assert!(dev.errors.borrow().is_empty());
+}
+
+// Test: In a stage B partition, give hv's APIC of VP 0, in xAPIC mode at FEE0_0000h, a spurious-
+//       interrupt vector register of 1FFh, LVT LINT1 in NMI mode (400h), vectors 31h and 51h in
+//       service, and a pending NMI, which the state holds in IRR bit 2, with CR8 3. Run VP 0 in
+//       32-bit protected mode through reads that hv leaves the VMM: `and ecx, [eax+0F0h]`, with
+//       ECX FFFF_FF0Fh, as UEFI's firmware reads the register; `and ecx, [eax]` at LINT1 and at
+//       IRR bits 31:0, with ECX all ones; byte reads (`mov cl, [eax]`) of the TPR, the PPR, the
+//       PPR again with CR8 6, and the SVR's byte 1, with ECX 0; and a 4-byte read at the SVR's
+//       byte 2 (`mov ecx, [eax]`), with ECX all ones. Then the VP triple faults.
+// Expected: Each read within a register's 4 bytes gets hv's register, as hv's MOV would: the
+//       first `AND` keeps 10Fh of 1FFh, and the others 400h, and 0, since the pending NMI is no
+//       vector; the TPR is CR8's class, 30h; the PPR is the highest in-service vector's class,
+//       50h, while it's above the TPR's, and then the TPR, 60h; and the SVR's byte 1 is 01h. None
+//       of them warns. The read that goes past the SVR's 4 bytes gives zeros, with a warning. No
+//       read reaches a device.
+#[async_test]
+async fn answers_the_xapic_page_reads_from_hvs_apic_in_stage_b(driver: DefaultDriver) {
+    let fake = fake_hv_with_stage_b();
+    let (id, _partition, mut binders) = build_two_vps(&driver, &fake, false).await;
+    let binder = &mut binders[0];
+    {
+        let access = binder.access();
+        let names = [RegisterName::APIC_BASE, RegisterName::CR8];
+        access.vp.set_registers(&names, &[0xfee0_0900, 3]).unwrap();
+        let mut state = InterruptControllerState {
+            apic_spurious: 0x1ff,
+            apic_lvt_lint1: 0x400,
+            ..Default::default()
+        };
+        state.apic_isr[1] = 1 << (0x31 - 32);
+        state.apic_isr[2] = 1 << (0x51 - 64);
+        state.apic_irr[0] = 1 << 2;
+        access.vp.set_apic_state(&state).unwrap();
+    }
+    // Each read: the instruction, the address that it reads, CR8, EAX, ECX before, and ECX after.
+    let reads: [(&[u8], u64, u64, u64, u64, u64); 8] = [
+        (
+            &[0x23, 0x88, 0xf0, 0, 0, 0],
+            0xfee0_00f0,
+            3,
+            0xfee0_0000,
+            0xffff_ff0f,
+            0x10f,
+        ),
+        (
+            &[0x23, 0x08],
+            0xfee0_0360,
+            3,
+            0xfee0_0360,
+            0xffff_ffff,
+            0x400,
+        ),
+        (&[0x23, 0x08], 0xfee0_0200, 3, 0xfee0_0200, 0xffff_ffff, 0),
+        (&[0x8a, 0x08], 0xfee0_0080, 3, 0xfee0_0080, 0, 0x30),
+        (&[0x8a, 0x08], 0xfee0_00a0, 3, 0xfee0_00a0, 0, 0x50),
+        (&[0x8a, 0x08], 0xfee0_00a0, 6, 0xfee0_00a0, 0, 0x60),
+        (&[0x8a, 0x08], 0xfee0_00f1, 6, 0xfee0_00f1, 0, 0x01),
+        (&[0x8b, 0x08], 0xfee0_00f2, 6, 0xfee0_00f2, 0xffff_ffff, 0),
+    ];
+    let mut rip = 0x1000;
+    let mut expected = None;
+    for (bytes, address, cr8, eax, ecx, after) in reads {
+        let read = memory(AccessType::READ, rip, address, bytes);
+        fake.on_run(id, 0, move |run| {
+            if let Some(ecx) = expected {
+                assert_eq!(run.registers.gp[Gp::RCX as usize], ecx);
+            } else {
+                flat(run.registers, false);
+                run.registers.rip = rip;
+            }
+            assert_eq!(run.registers.rip, rip);
+            run.registers.cr8 = cr8;
+            run.registers.gp[Gp::RAX as usize] = eax;
+            run.registers.gp[Gp::RCX as usize] = ecx;
+            *run.message = read;
+        });
+        rip += bytes.len() as u64;
+        expected = Some(after);
+    }
+    fake.on_run(id, 0, move |run| {
+        assert_eq!(run.registers.rip, rip);
+        assert_eq!(Some(run.registers.gp[Gp::RCX as usize]), expected);
+        *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
+    });
+    let dev = Devices::default();
+    let warnings = Warnings::default();
+    let reason = {
+        let _default = tracing::subscriber::set_default(warnings.clone());
+        run(binder, &dev).await
+    };
+    assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
+    let past = "vp=0 address=4276093170 len=4 direction=\"read\"";
+    assert_eq!(*warnings.0.lock(), [past]);
+    assert!(dev.mmio.borrow().is_empty());
     assert!(dev.errors.borrow().is_empty());
 }
 
