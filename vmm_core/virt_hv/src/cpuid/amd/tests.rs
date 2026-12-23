@@ -103,8 +103,8 @@ fn with_leaf(mut table: Vec<CpuidEntry>, [eax, ebx, ecx, edx]: [u32; 4]) -> Vec<
 //       facts that its root reports, and VERW_CLEAR where the root's CPUID or Linux says so.
 //       Everything else in its CPUID stays as without the leaf. Past 8000_0008h, that's only the
 //       topology's leaf 8000_001Eh, with two threads per core. On Zen 6, the child doesn't learn
-//       that TSA-FILL doesn't affect the processor: the reference, from before that attack was
-//       public, reserves the bit.
+//       whether TSA-FILL affects the processor: the reference, from before that attack was public,
+//       reserves the bit.
 #[async_test]
 async fn gives_a_child_the_facts_about_its_roots_processor(driver: DefaultDriver) {
     const ZEN_3: [u32; 4] = [0x4d, 0, 0, 0];
@@ -235,8 +235,8 @@ async fn hides_what_isnt_a_fact_in_a_child(driver: DefaultDriver) {
 //       SRSO_USER_KERNEL_NO, which it clears. Then build one of a Zen 2 root, which doesn't have
 //       the leaf, with a VMM leaf that sets every bit there.
 // Expected: the first child loses SRSO_USER_KERNEL_NO, and gets nothing that its root doesn't
-//       report. The second one's leaf is zeros, past its highest one, which stays 8000_0008h. So the
-//       VMM's leaves can take facts away, not add them.
+//       report. The second one's leaf is zeros, past its highest one, which stays 8000_0008h. So
+//       the VMM's leaves can take facts away, not add them.
 #[async_test]
 async fn lets_the_vmm_hide_facts_but_not_add_them(driver: DefaultDriver) {
     let zen_5: CpuidFn = |leaf, subleaf| root(leaf, subleaf, 0x8000_0028, ZEN_5);

@@ -21,6 +21,11 @@
 //! - PREFETCHI and AVX512_BMM, instructions that have nothing to do with speculative attacks;
 //! - what says nothing that a child acts on, and the reserved bits.
 //!
+//! AMD also asks a hypervisor to set some facts that hold on processors whose CPUID doesn't report
+//! them. This module sets VERW_CLEAR so (`leaf`), but leaves out TSA's three bits before family
+//! 19h, and IBPB_BRTYPE on Zen 1 to Zen 4 (AMD's guidance on SRSO, revision 2.0). No protection
+//! depends on those, only what a child's kernel says of itself.
+//!
 //! The bits are the APM's (AMD's publication 24594, revision 3.39). TSA_FILL_NO is that of AMD's
 //! guidance on TSA (revision 3.0), Upper Address Ignore's second version that of 69207 (revision
 //! 1.00), and the thread's patch level that of the PPR for family 1Ah, model C0h, Zen 6 (58655,
