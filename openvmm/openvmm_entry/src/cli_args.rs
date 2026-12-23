@@ -1080,9 +1080,11 @@ flags:
     ///                          shorter period expires every n ms instead; with 0,
     ///                          every timer keeps the guest's period. Use it on a
     ///                          host whose exits are too slow for UEFI's ticks.
-    ///   stage=<a|b>          - the guest's local APICs: `b` takes stage B, hv's
-    ///                          own APICs, where hv offers them, and `a` keeps
-    ///                          stage A, OpenVMM's (default: stage A).
+    ///   stage=<a|b>          - the guest's local APICs: `b`, the default, takes
+    ///                          stage B, hv's own APICs, where hv offers them, and
+    ///                          `a` keeps stage A, OpenVMM's. Try `a` if a guest
+    ///                          hangs: in stage B, one that uses its APIC timer in
+    ///                          one-shot or periodic mode gets no timer interrupts.
     ///
     /// Examples:
     ///   --hypervisor whp
@@ -1090,7 +1092,7 @@ flags:
     ///   --hypervisor whp:user_mode_apic,no_enlightenments
     ///   --hypervisor kvm
     ///   --hypervisor hv:stimer_floor_ms=20
-    ///   --hypervisor hv:stage=b
+    ///   --hypervisor hv:stage=a
     #[clap(long)]
     pub hypervisor: Option<String>,
 

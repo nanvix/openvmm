@@ -1,7 +1,6 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-use crate::DEFAULT_KEEP_STAGE_A;
 use crate::Error;
 use crate::Hv;
 use crate::HvPartition;
@@ -457,14 +456,14 @@ async fn sends_a_stage_b_partitions_interrupts_to_hv(driver: DefaultDriver) {
     assert_eq!(fake.interrupts(id, 0), [(InterruptType::FIXED, 0x52)]);
 }
 
-// Test: Build a two-VP partition on a fake hv that offers stage B, with the backend's default, and
-//       ask it for the same interrupts.
+// Test: Build a two-VP partition on a fake hv that offers stage B, with the backend keeping stage A,
+//       and ask it for the same interrupts.
 // Expected: it keeps stage A: the VMM's APICs take the interrupts, which never reach hv, and the
 //       VPs' CPUID hides the TSC-deadline timer.
 #[async_test]
-async fn keeps_stage_a_by_default(driver: DefaultDriver) {
+async fn keeps_stage_a_where_asked(driver: DefaultDriver) {
     let fake = fake_hv_with_stage_b();
-    let (id, partition, _vps) = build_two_vps(&driver, &fake, DEFAULT_KEEP_STAGE_A).await;
+    let (id, partition, _vps) = build_two_vps(&driver, &fake, true).await;
     assert!(!partition.inner.stage_b);
     assert_eq!(entry(&fake.cpuid(id, 0), 1, 0).result.ecx & TSC_DEADLINE, 0);
     interrupt(&partition);
@@ -524,22 +523,31 @@ fn falls_back_to_stage_a_where_hvdrv_refuses_stage_b() {
     assert_eq!(error.status(), Some(Status::FEATURE_UNAVAILABLE));
 }
 
-// Test: Create a partition on a fake hv that offers stage B, with the backend asked for it and with
-//       the backend keeping stage A, and on one that doesn't offer it, with the backend asked for
-//       it.
+// Test: Create a partition on a fake hv that offers stage B, with the backend as it is by default,
+//       asked for stage B, and keeping stage A, and on one that doesn't offer it, with the backend
+//       as it is by default.
 // Expected: the backend says which stage each partition got, and why it's stage A where it is:
-//       stage B; stage A, which the backend keeps; and stage A, which hv doesn't offer. Only the
-//       stage B partition takes hv's destination-based call.
+//       stage B, by default too; stage A, which the backend keeps; and stage A, since hv doesn't
+//       offer stage B. Only a stage B partition takes hv's destination-based call. The first two
+//       have the words that nanvix/hv's scenarios match in the log.
 #[test]
 fn says_which_stage_it_chose() {
+    assert!(Stage::B.to_string().starts_with("stage B"));
+    assert_eq!(
+        Stage::Kept.to_string(),
+        "stage A, the VMM's APICs, which the backend keeps"
+    );
     let cases = [
-        (fake_hv_with_stage_b(), false, Stage::B),
-        (fake_hv_with_stage_b(), true, Stage::Kept),
-        (fake_hv(), false, Stage::NotOffered),
+        (fake_hv_with_stage_b(), None, Stage::B),
+        (fake_hv_with_stage_b(), Some(false), Stage::B),
+        (fake_hv_with_stage_b(), Some(true), Stage::Kept),
+        (fake_hv(), None, Stage::NotOffered),
     ];
     for (fake, keep_stage_a, expected) in cases {
         let mut hv = test_hv(&fake);
-        hv.set_keep_stage_a(keep_stage_a);
+        if let Some(keep) = keep_stage_a {
+            hv.set_keep_stage_a(keep);
+        }
         let info = hv.info().unwrap();
         let (child, stage) = hv.create_partition(&info).unwrap();
         assert_eq!(stage, expected);
