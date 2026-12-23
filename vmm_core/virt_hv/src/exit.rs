@@ -183,7 +183,8 @@ impl VpAccess<'_> {
         _dev: &impl CpuIo,
         exit: &InterceptHeader,
     ) -> Result<(), VpHaltReason> {
-        self.apic.halt(RFlags::from(exit.rflags).interrupt_enable());
+        let cr8 = exit.instruction_length_and_cr8 >> 4;
+        (self.apic).halt(RFlags::from(exit.rflags).interrupt_enable(), cr8.into());
         Ok(())
     }
 

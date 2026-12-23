@@ -17,11 +17,22 @@
 //! after it anyway. A posted interrupt keeps an `STI; HLT` from halting the VP, whose next entry
 //! then delivers it.
 //!
-//! Two departures from a real APIC remain, for the stretch that IF or the shadow holds the posted
-//! interrupt back. An interrupt that arrives meanwhile, even of a higher class, waits for its
-//! window, so hv delivers the posted one first. And the guest sees the posted interrupt in service
-//! before it takes it: an EOI that the guest sends then, as Linux's `setup_local_APIC` does for
-//! stale ISR bits, ends it early, so the scan takes it as delivered, while hv may still hold it.
+//! The guest may raise CR8 to the posted interrupt's class or above before it takes it. hv then
+//! holds it back until the guest lowers CR8 again (nanvix/hv#2701; an older hv injects it anyway).
+//! So an exit says that the interrupt is delivered only if CR8 is below its class too, and a HLT
+//! halts the VP if CR8 isn't, as it halts the CPU.
+//!
+//! Two departures from a real APIC remain, for the stretch that hv holds the posted interrupt. An
+//! interrupt that arrives meanwhile, even of a higher class, waits for its window while IF or the
+//! shadow holds both back, so hv delivers the posted one first. And the guest sees the posted
+//! interrupt in service before it takes it: an EOI that the guest sends then, as Linux's
+//! `setup_local_APIC` does for stale ISR bits, ends it early, so the scan takes it as delivered,
+//! while hv may still hold it.
+//!
+//! The TPR doesn't mask the PIC's interrupt, but hv takes the run page's interrupt for a fixed one,
+//! which it may hold back for CR8. So a PIC vector that CR8 would hold back goes to hv as the VP's
+//! pending interruption instead, which the VP's next entry delivers whatever CR8 is (hv's
+//! `docs/abi.md`, "The run page").
 
 #[cfg(test)]
 mod tests;
@@ -109,9 +120,8 @@ pub(crate) struct ApicState {
     /// HLT halted the VP, which waits for an event.
     halted: bool,
     /// A fixed interrupt that the scan posted while RFLAGS.IF or the interrupt shadow held it
-    /// back, which hv holds until the VP can take it: whether the APIC has it in service, as it
-    /// has an interrupt without auto-EOI.
-    posted: Option<bool>,
+    /// back, which hv holds until the VP can take it.
+    posted: Option<Posted>,
     /// The VP waits for a SIPI, as an AP does from reset.
     startup_suspend: bool,
     nmi_pending: bool,
@@ -125,6 +135,30 @@ pub(crate) struct ApicState {
     cr8_error: Option<libhv::Error>,
     /// The VP's HV#1 interface.
     pub(crate) hv: Option<ProcessorVtlHv>,
+}
+
+/// A fixed interrupt that the scan posted for hv to hold.
+#[derive(Clone, Copy)]
+struct Posted {
+    vector: u8,
+    /// The APIC has it in service, as it has an interrupt without auto-EOI.
+    in_service: bool,
+}
+
+/// Whether CR8, the task-priority class, lets a fixed interrupt with `vector` in: it's below the
+/// vector's class, its high 4 bits.
+fn above_cr8(vector: u8, cr8: u64) -> bool {
+    cr8 < u64::from(vector >> 4)
+}
+
+/// Whether hv holds an exception that it delivers at the next entry of `vp`, before any interrupt:
+/// one that an exit's handler raised, or a debug exception that an exit held back.
+fn holds_exception(vp: &libhv::Vp) -> Result<bool, libhv::Error> {
+    let [_, exception, debug] = HV_EVENTS;
+    let mut events = [0; 2];
+    vp.get_registers(&[exception, debug], &mut events)?;
+    let [exception, debug] = events;
+    Ok(exception & PendingException::PENDING != 0 || debug != 0)
 }
 
 /// A PIC interrupt that a scan acknowledged and dropped, with the partition's PICs, which stay
@@ -205,10 +239,12 @@ impl ApicState {
     }
 
     /// Halts the VP, as HLT does, until it has an event, unless interrupts are on and the scan
-    /// posted an interrupt that hv may still hold: the VP's next entry delivers it, as the CPU
-    /// would wake from the HLT at once for an interrupt that an `STI`'s shadow held back.
-    pub(crate) fn halt(&mut self, interrupts_on: bool) {
-        if !(interrupts_on && self.posted.is_some()) {
+    /// posted an interrupt that hv may still hold, whose class is above CR8 `cr8`: the VP's next
+    /// entry delivers it, as the CPU would wake from the HLT at once for an interrupt that an
+    /// `STI`'s shadow held back.
+    pub(crate) fn halt(&mut self, interrupts_on: bool, cr8: u64) {
+        let wakes = self.posted.is_some_and(|p| above_cr8(p.vector, cr8));
+        if !(interrupts_on && wakes) {
             self.halted = true;
         }
     }
@@ -413,6 +449,19 @@ impl VpAccess<'_> {
             }
 
             let state = &mut *self.apic;
+            // With CR8 raised, the PIC's interrupt may have to be the VP's pending interruption, which
+            // hv takes only once no exception waits.
+            let raised = self.vp.run_page().registers.cr8 != 0;
+            let mut exception_waits = false;
+            if state.extint_pending && raised && !self.partition.stage_b {
+                match holds_exception(&self.vp) {
+                    Ok(holds) => exception_waits = holds,
+                    Err(error) => {
+                        return Poll::Ready(Err(dev.fatal_error(Error::Hv(error).into())));
+                    }
+                }
+            }
+            let mut pic_interruption = None;
             let page = self.vp.run_page();
             let registers = &page.registers;
             let interrupted = registers.pending_interruption.is_pending();
@@ -425,9 +474,10 @@ impl VpAccess<'_> {
             // hv injected a posted interrupt once the VP could take it, or does at the VP's next
             // entry, which takes the VP's events first; one in service is also delivered once the
             // guest's EOI has ended it.
-            if (can_interrupt && interrupts_on)
-                || (state.posted == Some(true) && state.apic.in_service().is_none())
-            {
+            if state.posted.is_some_and(|p| {
+                (can_interrupt && interrupts_on && above_cr8(p.vector, cr8))
+                    || (p.in_service && state.apic.in_service().is_none())
+            }) {
                 state.posted = None;
             }
             let control = &mut page.control;
@@ -455,11 +505,12 @@ impl VpAccess<'_> {
                     // it. A PIC with nothing left to deliver gives none, and raises LINT0 again
                     // for its next interrupt, as `virt_whp` expects too.
                     // In stage B, only hv knows whether the VP's APIC accepts the PIC's interrupt,
-                    // so the window's exit tells when the interrupt can go in.
+                    // so the window's exit tells when the interrupt can go in. In stage A, it also
+                    // tells that no exception waits in hv.
                     let can_take = if self.partition.stage_b {
                         state.window_open
                     } else {
-                        can_interrupt && interrupts_on
+                        can_interrupt && interrupts_on && (state.window_open || !exception_waits)
                     };
                     if free && can_take {
                         state.extint_pending = false;
@@ -482,7 +533,12 @@ impl VpAccess<'_> {
                             }
                             Some(vector) => {
                                 let kind = PendingInterruption::EXTERNAL_INTERRUPT;
-                                control.injection = PendingInterruption::new(kind, vector);
+                                let interruption = PendingInterruption::new(kind, vector);
+                                if self.partition.stage_b || above_cr8(vector, cr8) {
+                                    control.injection = interruption;
+                                } else {
+                                    pic_interruption = Some(interruption);
+                                }
                                 state.halted = false;
                                 free = false;
                             }
@@ -490,6 +546,8 @@ impl VpAccess<'_> {
                         }
                     } else {
                         control.interrupt_window = 1;
+                        // The exception that the interrupt waits for wakes the VP too.
+                        state.halted &= !exception_waits;
                     }
                 }
                 if let Some(vector) = work.interrupt {
@@ -505,14 +563,15 @@ impl VpAccess<'_> {
                         && !interrupted
                         && state.posted.is_none()
                         && state.apic.in_service().is_none();
-                    if free && (can_take || can_post) && cr8 < u64::from(class) {
+                    if free && (can_take || can_post) && above_cr8(vector, cr8) {
                         // A fixed interrupt is an external interrupt, in VMX's event types.
                         let kind = PendingInterruption::EXTERNAL_INTERRUPT;
                         control.injection = PendingInterruption::new(kind, vector);
                         state.apic.acknowledge_interrupt(vector);
                         state.halted = false;
                         if !can_take {
-                            state.posted = Some(state.apic.in_service() == Some(vector));
+                            let in_service = state.apic.in_service() == Some(vector);
+                            state.posted = Some(Posted { vector, in_service });
                         }
                     } else if control.interrupt_window == 0 {
                         // An ExtINT's window, which skips the CR8 check, opens first.
@@ -528,6 +587,12 @@ impl VpAccess<'_> {
                 return Poll::Ready(Ok(()));
             }
             let waits = state.startup_suspend || (state.halted && !control.injection.is_pending());
+            if let Some(interruption) = pic_interruption {
+                let name = [RegisterName::PENDING_INTERRUPTION];
+                if let Err(error) = self.vp.set_registers(&name, &[interruption.0.into()]) {
+                    return Poll::Ready(Err(dev.fatal_error(Error::Hv(error).into())));
+                }
+            }
             // Polling the timer also arms its wake, which kicks a running VP. A timer that expired
             // since the APIC's scan takes one more scan, which counts every tick that it missed as
             // one. A timer shorter than a scan has expired again by then. If the VP waits, its
