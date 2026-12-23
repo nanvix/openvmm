@@ -33,6 +33,10 @@
 //!   the posted one back, and that one's handler lowers CR8 below the posted one's class before its
 //!   EOI, hv delivers the posted one inside that handler, rather than after its EOI.
 //!
+//! hv says which events it holds, unless it's an older one (nanvix/hv#2700): a HLT asks whether the
+//! VP can take one, INIT and a restore drop them, and a save gives them back to the APIC, as
+//! pending there again.
+//!
 //! The TPR doesn't mask the PIC's interrupt, but hv takes the run page's interrupt for a fixed one,
 //! which it may hold back for CR8. So a PIC vector that CR8 would hold back goes to hv as the VP's
 //! pending interruption instead, which the VP's next entry delivers whatever CR8 is (hv's
@@ -51,6 +55,7 @@ use hvdef::Vtl;
 use libhv::Interrupt;
 use libhv::VirtualInterrupt;
 use libhv::hv_abi::event::InterruptType;
+use libhv::hv_abi::register::HeldEvents;
 use libhv::hv_abi::register::InterruptState;
 use libhv::hv_abi::register::PendingDebugException;
 use libhv::hv_abi::register::PendingException;
@@ -96,6 +101,10 @@ const HV_EVENTS: [RegisterName; 3] = [
     RegisterName::PENDING_EVENT0,
     RegisterName::PENDING_DEBUG_EXCEPTION,
 ];
+/// The NMI, as vector 2, and the interrupts that hv took from the run page and holds until the VP
+/// can take them, by vector, where hv has these registers ([`HvPartitionInner::held_events`]; hv's
+/// `docs/abi.md`, "Registers").
+const HELD_EVENTS: [RegisterName; 2] = [RegisterName::HELD_EVENTS0, RegisterName::HELD_EVENTS1];
 /// DR7's enable bits, local and global, for the four breakpoints.
 const DR7_ENABLES: u64 = 0xff;
 /// The lowest vector that hv injects as an external interrupt: lower ones are exceptions'.
@@ -132,6 +141,10 @@ pub(crate) struct ApicState {
     /// A fixed interrupt that the scan posted while RFLAGS.IF or the interrupt shadow held it
     /// back, which hv holds until the VP can take it.
     posted: Option<Posted>,
+    /// hv may hold an event: the scan gave it one since the last HLT at which it held none.
+    hv_may_hold: bool,
+    /// The vectors that the scan gave hv for the PIC since then, as [`HELD_EVENTS`] has them.
+    pic_vectors: [u128; 2],
     /// The VP waits for a SIPI, as an AP does from reset.
     startup_suspend: bool,
     nmi_pending: bool,
@@ -160,6 +173,22 @@ struct Posted {
 /// vector's class, its high 4 bits.
 fn above_cr8(vector: u8, cr8: u64) -> bool {
     cr8 < u64::from(vector >> 4)
+}
+
+/// Adds the event with `vector` to `events`, which are as [`HELD_EVENTS`] has them.
+fn add_event(events: &mut [u128; 2], vector: u16) {
+    events[usize::from(vector) / 128] |= 1 << (vector % 128);
+}
+
+/// The vectors of the interrupts in `events`, which are as [`HELD_EVENTS`] has them.
+fn interrupts(events: [u128; 2]) -> impl Iterator<Item = u8> {
+    (MIN_EXTERNAL_VECTOR..=u8::MAX)
+        .filter(move |&vector| events[usize::from(vector) / 128] >> (vector % 128) & 1 != 0)
+}
+
+/// The register and the bit for `vector` in each of the APIC's banks, such as the IRR.
+fn apic_bit(vector: u8) -> (usize, u32) {
+    (usize::from(vector) / 32, 1 << (vector % 32))
 }
 
 /// Whether hv holds an exception that it delivers at the next entry of `vp`, before any interrupt:
@@ -248,6 +277,8 @@ impl ApicState {
             vmtime,
             halted: false,
             posted: None,
+            hv_may_hold: false,
+            pic_vectors: [0; 2],
             startup_suspend: !stage_b && !vp.base.is_bsp(),
             nmi_pending: false,
             extint_pending: false,
@@ -256,6 +287,11 @@ impl ApicState {
             cr8_error: None,
             hv,
         })
+    }
+
+    /// The APIC's registers as of now.
+    fn save(&mut self) -> vp::Apic {
+        self.apic.save(self.vmtime.now())
     }
 
     /// Notes that hv's interrupt window opened, which lets the PIC's interrupt in.
@@ -521,6 +557,7 @@ impl VpAccess<'_> {
                                 });
                             }
                             Some(vector) => {
+                                add_event(&mut state.pic_vectors, vector.into());
                                 let kind = PendingInterruption::EXTERNAL_INTERRUPT;
                                 let interruption = PendingInterruption::new(kind, vector);
                                 if self.partition.stage_b || above_cr8(vector, cr8) {
@@ -570,6 +607,8 @@ impl VpAccess<'_> {
                 }
             }
 
+            // hv may hold the event that it gets now, such as when another goes ahead of it.
+            state.hv_may_hold |= control.injection.is_pending() || pic_interruption.is_some();
             state.window_open = false;
             // The run loop ends a dropped PIC interrupt before the VP runs or waits.
             if state.dropped_pic.is_some() {
@@ -609,19 +648,62 @@ impl VpAccess<'_> {
         }
     }
 
+    /// Drops the events that the VP waits for, in the run page and in hv, as INIT and a restore do.
+    /// An older hv keeps those that it holds until the VP can take them.
+    fn drop_events(&mut self) -> Result<(), libhv::Error> {
+        self.vp.set_registers(&HV_EVENTS, &[0; HV_EVENTS.len()])?;
+        if self.partition.held_events {
+            let none = [0; HELD_EVENTS.len()];
+            self.vp.set_registers(&HELD_EVENTS, &none)?;
+        }
+        self.vp.run_page().control.injection = PendingInterruption::default();
+        let state = &mut *self.apic;
+        (state.posted, state.hv_may_hold, state.pic_vectors) = (None, false, [0; 2]);
+        Ok(())
+    }
+
+    /// The events that hv holds, as [`HELD_EVENTS`] has them, or `None` for an older hv, which
+    /// doesn't say.
+    fn held_events(&self) -> Result<Option<[u128; 2]>, libhv::Error> {
+        if !self.partition.held_events {
+            return Ok(None);
+        }
+        let mut held = [0; HELD_EVENTS.len()];
+        self.vp.get_registers(&HELD_EVENTS, &mut held)?;
+        Ok(Some(held))
+    }
+
     /// Halts the VP, as HLT does, until it has an event, unless hv delivers one at the VP's next
-    /// entry, as the CPU would wake from the HLT at once: with interrupts on in `rflags`, an
-    /// interrupt that the scan posted and an `STI`'s shadow held back, whose class is above CR8
-    /// `cr8`; or a debug exception, such as the single step over the HLT, which hv completed.
+    /// entry, as the CPU would wake from the HLT at once: one that hv holds, as an `STI`'s shadow
+    /// held it back, or a debug exception, such as the single step over the HLT, which hv
+    /// completed. `rflags` and `cr8` are the VP's.
     pub(crate) fn halt(&mut self, rflags: RFlags, cr8: u64) -> Result<(), Error> {
-        let posted = self.apic.posted.is_some_and(|p| above_cr8(p.vector, cr8));
         // Without these, hv has no debug exception to deliver.
         let dr7 = self.vp.run_page().registers.dr7;
         let debugs = rflags.trap() || dr7 & DR7_ENABLES != 0;
-        let wakes =
-            rflags.interrupt_enable() && posted || debugs && holds_exception(&self.vp, dr7)?;
+        let wakes = self.held_event_wakes(rflags.interrupt_enable(), cr8)?
+            || debugs && holds_exception(&self.vp, dr7)?;
         self.apic.halted |= !wakes;
         Ok(())
+    }
+
+    /// Whether hv holds an event that wakes the VP from a HLT: an NMI, unless NMIs are blocked, or
+    /// with `interrupts_on`, an interrupt whose class is above CR8 `cr8`. An older hv may hold the
+    /// interrupt that the scan posted.
+    fn held_event_wakes(&mut self, interrupts_on: bool, cr8: u64) -> Result<bool, Error> {
+        if self.partition.held_events && !self.apic.hv_may_hold {
+            return Ok(false);
+        }
+        let Some(held) = self.held_events()? else {
+            let posted = self.apic.posted.is_some_and(|p| above_cr8(p.vector, cr8));
+            return Ok(interrupts_on && posted);
+        };
+        if held == [0; 2] {
+            (self.apic.hv_may_hold, self.apic.pic_vectors) = (false, [0; 2]);
+        }
+        let blocking = self.vp.run_page().registers.interrupt_state.0;
+        let nmi = held[0] & HeldEvents::NMI != 0 && blocking & InterruptState::NMI_MASKED == 0;
+        Ok(nmi || interrupts_on && interrupts(held).any(|vector| above_cr8(vector, cr8)))
     }
 
     /// Ends the PIC interrupt that the scan dropped, if any, as the guest's EOI would have, so
@@ -691,12 +773,10 @@ impl VpAccess<'_> {
         state.nmi_pending |= work.nmi;
         state.extint_pending |= work.extint;
         if work.init {
-            // INIT drops a pending NMI or ExtINT, as a reset does, the event that waits in the run
-            // page, and those that hv would deliver at the VP's next entry.
+            // INIT drops a pending NMI or ExtINT, as a reset does, and the events that wait in the
+            // run page and in hv.
             (state.nmi_pending, state.extint_pending) = (false, false);
-            state.posted = None;
-            self.vp.run_page().control.injection = PendingInterruption::default();
-            self.vp.set_registers(&HV_EVENTS, &[0; HV_EVENTS.len()])?;
+            self.drop_events()?;
             // `x86_init` resets the VP's registers and APIC, and makes an AP wait for a SIPI
             // through its activity, whether it ran before or not; the BSP runs from the reset
             // vector.
@@ -827,17 +907,45 @@ impl VpAccess<'_> {
         (apic, client)
     }
 
+    /// The events that the scan gave hv and that the VP didn't take yet, as [`HELD_EVENTS`] has
+    /// them: those that hv holds, and the one in the run page, which hv takes as the next dispatch
+    /// starts. `None` for an older hv, which doesn't say what it holds. Fails if one is the PIC's:
+    /// the saved state, for which this is, has no place for it.
+    fn undelivered(&mut self) -> Result<Option<[u128; 2]>, Error> {
+        let Some(mut events) = self.held_events()? else {
+            return Ok(None);
+        };
+        let injection = self.vp.run_page().control.injection;
+        if injection.is_pending() {
+            add_event(&mut events, injection.vector());
+        }
+        // The APIC knows its own interrupt as in service, or as one with auto-EOI. If it doesn't,
+        // the vector tells the PIC's from one that the guest's EOI ended early.
+        let apic = self.apic.save();
+        let known = |vector: u8| {
+            let (bank, mask) = apic_bit(vector);
+            (apic.registers().isr[bank] | apic.auto_eoi[bank]) & mask != 0
+        };
+        let [low, high] = self.apic.pic_vectors;
+        if interrupts([events[0] & low, events[1] & high]).any(|vector| !known(vector)) {
+            return Err(Error::NotSupported);
+        }
+        Ok(Some(events))
+    }
+
     /// The VP's activity: the VMM keeps its run state and pending NMI with its APIC, and hv its
-    /// interrupt state. Saving an event that waits for its delivery, in the run page's injection,
-    /// in hv ([`HV_EVENTS`]), or posted for hv to hold, needs hv's VP state, which comes with save
-    /// and restore, so the activity of a VP that holds one can't be saved yet.
+    /// interrupt state. An NMI that hv holds is pending again. Saving an event that hv delivers at
+    /// the VP's next entry ([`HV_EVENTS`]) needs hv's VP state, which comes with save and restore,
+    /// so the activity of a VP that has one can't be saved yet, nor on an older hv, that of a VP
+    /// whose event waits in the run page or was posted for hv to hold.
     pub(crate) fn save_activity(&mut self) -> Result<vp::Activity, Error> {
         let mut events = [0; HV_EVENTS.len()];
         self.vp.get_registers(&HV_EVENTS, &mut events)?;
         let [interruption, exception, debug] = events;
+        let undelivered = self.undelivered()?;
         let page = self.vp.run_page();
-        if page.control.injection.is_pending()
-            || self.apic.posted.is_some()
+        let waits = page.control.injection.is_pending() || self.apic.posted.is_some();
+        if undelivered.is_none() && waits
             || PendingInterruption(interruption as u64).is_pending()
             || exception & PendingException::PENDING != 0
             || debug != 0
@@ -845,6 +953,7 @@ impl VpAccess<'_> {
             return Err(Error::NotSupported);
         }
         let interrupt_state = page.registers.interrupt_state.0;
+        let [low, _] = undelivered.unwrap_or_default();
         let (mp_state, nmi_pending) = if self.partition.stage_b {
             self.hv_activity()?
         } else {
@@ -856,7 +965,7 @@ impl VpAccess<'_> {
             } else {
                 vp::MpState::Running
             };
-            (mp_state, state.nmi_pending)
+            (mp_state, state.nmi_pending || low & HeldEvents::NMI != 0)
         };
         Ok(vp::Activity {
             mp_state,
@@ -868,9 +977,9 @@ impl VpAccess<'_> {
         })
     }
 
-    /// Sets the VP's activity, which can't hold pending events, as [`Self::save_activity`] says:
-    /// the events that the VP held, in the run page or in hv, are dropped, as the activity
-    /// replaces them.
+    /// Sets the VP's activity, which can't hold the events that hv delivers at the VP's next entry,
+    /// as [`Self::save_activity`] says: the events that the VP waited for, in the run page or in
+    /// hv, are dropped, as the activity and the APIC's registers replace them.
     pub(crate) fn restore_activity(&mut self, value: &vp::Activity) -> Result<(), Error> {
         if value.pending_event.is_some() || value.pending_interruption.is_some() {
             return Err(Error::NotSupported);
@@ -888,12 +997,8 @@ impl VpAccess<'_> {
         if value.interrupt_shadow {
             interrupt_state |= InterruptState::INTERRUPT_SHADOW;
         }
-        let [interruption, exception, debug] = HV_EVENTS;
         let names = [
             RegisterName::INTERRUPT_STATE,
-            interruption,
-            exception,
-            debug,
             RegisterName::INTERNAL_ACTIVITY_STATE,
         ];
         let activity = if self.partition.stage_b {
@@ -901,25 +1006,37 @@ impl VpAccess<'_> {
         } else {
             0
         };
-        let values = [u128::from(interrupt_state), 0, 0, 0, activity];
+        self.drop_events()?;
+        let values = [u128::from(interrupt_state), activity];
         // In stage B, hv keeps the activity, which the VMM's APIC keeps in stage A.
-        let count = if self.partition.stage_b { 5 } else { 4 };
+        let count = if self.partition.stage_b { 2 } else { 1 };
         self.vp.set_registers(&names[..count], &values[..count])?;
-        self.vp.run_page().control.injection = PendingInterruption::default();
         if self.partition.stage_b {
             return self.set_hv_nmi_pending(value.nmi_pending);
         }
         let state = &mut *self.apic;
         (state.startup_suspend, state.halted) = (startup_suspend, halted);
         state.nmi_pending = value.nmi_pending;
-        state.posted = None;
         Ok(())
     }
 
-    /// The APIC's registers.
-    pub(crate) fn save_apic(&mut self) -> vp::Apic {
-        let state = &mut *self.apic;
-        state.apic.save(state.vmtime.now())
+    /// The APIC's registers, where an interrupt that the VP didn't take yet is requested again, and
+    /// not in service: the scan acknowledged it as it gave it to hv. An older hv doesn't say which
+    /// it holds, so [`Self::save_activity`] fails if it may hold one.
+    pub(crate) fn save_apic(&mut self) -> Result<vp::Apic, Error> {
+        let undelivered = self.undelivered()?.unwrap_or_default();
+        let apic = self.apic.save();
+        let mut registers = *apic.registers();
+        for vector in interrupts(undelivered) {
+            let (bank, mask) = apic_bit(vector);
+            registers.isr[bank] &= !mask;
+            registers.irr[bank] |= mask;
+        }
+        Ok(vp::Apic::new(
+            apic.apic_base.into(),
+            registers,
+            apic.auto_eoi,
+        ))
     }
 
     /// Sets the APIC's registers. The PIC is restored before the VPs, so if it pulses the BSP's

@@ -429,6 +429,7 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             fast_paths,
             partition: self.partition,
             stage_b: self.stage_b,
+            held_events: !self.stage_b && self.info.features.0 & Features::HELD_EVENTS.0 != 0,
             apic_ids: topology.vps_arch().map(|vp| vp.apic_id).collect(),
             caps,
             vps: vps.iter().map(|_| Arc::new(HvVpInner::new())).collect(),
@@ -475,6 +476,9 @@ struct HvPartitionInner {
     partition: libhv::Partition,
     /// hv keeps the VPs' APICs (stage B), which take the VMM's interrupts.
     stage_b: bool,
+    /// hv gives the VMM the events that it holds for the VPs, in registers that only stage A has
+    /// (`apic::HELD_EVENTS`). An older hv holds them too, but doesn't say what it holds.
+    held_events: bool,
     /// The VPs' APIC IDs, by VP index.
     #[inspect(skip)]
     apic_ids: Vec<u32>,

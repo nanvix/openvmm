@@ -459,10 +459,20 @@ async fn refuses_more_vps_than_hv_allows(driver: DefaultDriver) {
 
 /// A fake hv as [`fake_hv`]'s that offers stage B, its own APICs for children.
 pub(crate) fn fake_hv_with_stage_b() -> FakeHv {
+    fake_hv_with(Features::APIC)
+}
+
+/// A fake hv as [`fake_hv`]'s that gives the VMM the events that it holds for a stage A VP.
+pub(crate) fn fake_hv_with_held_events() -> FakeHv {
+    fake_hv_with(Features::HELD_EVENTS)
+}
+
+/// A fake hv as [`fake_hv`]'s that has `features`.
+fn fake_hv_with(features: Features) -> FakeHv {
     let fake = fake_hv();
     fake.set_info(libhv::uapi::Info {
         version: libhv::uapi::VERSION,
-        features: Features::APIC.0,
+        features: features.0,
         max_vps: 256,
         gpa_width: 48,
         max_partitions: 256,
