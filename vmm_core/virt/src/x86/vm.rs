@@ -163,8 +163,8 @@ mod tests {
     struct FakeError;
 
     /// A partition that stores its state in memory. `failing` names an
-    /// operation ("get", "set", or "commit") that fails. When time isn't
-    /// frozen, the reference time advances on every read.
+    /// operation ("get", "set", "check", or "commit") that fails. When time
+    /// isn't frozen, the reference time advances on every read.
     struct FakeVm {
         caps: X86PartitionCapabilities,
         hypercall: (u64, u64),

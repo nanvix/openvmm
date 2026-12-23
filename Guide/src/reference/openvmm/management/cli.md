@@ -97,10 +97,27 @@ describes the source definitions.
     are slow enough that UEFI's 10 ms timer ticks would nest until the
     firmware's stack overflows; the firmware measures the time between ticks,
     so its clock stays right.
-  * `stage=<a|b>` — the guest's local APICs. `b` takes stage B, hv's own APICs,
-    where hv offers them, and `a` keeps stage A, OpenVMM's (default: stage A).
+  * `stage=<a|b>` — the guest's local APICs. `b`, the default, takes stage B,
+    hv's own APICs, where hv offers them, and `a` keeps stage A, OpenVMM's.
     Where hv doesn't offer stage B, or its driver refuses it, the guest keeps
     stage A; OpenVMM logs the stage that the partition runs in, and why.
+
+    **If a guest hangs, try `stage=a`.** In stage B, a guest that uses its APIC
+    timer in one-shot or periodic mode gets no timer interrupts, until hv's
+    APICs have those modes (nanvix/hv#2803). Their timer has only TSC-deadline
+    mode, which the guest's CPUID reports, and which Linux uses.
+
+    Stage A also serves guests that need one of these, which stage B doesn't
+    have. OpenVMM warns when a guest tries one:
+    * writes to the APIC's page other than aligned 4-byte `MOV`s, and reads
+      from it that go past a register's 4 bytes. Other reads, such as the two
+      that a UEFI guest's firmware makes in each boot, get the register's
+      value (nanvix/hv#2883);
+    * auto-EOI for a synthetic interrupt, which the Hyper-V enlightenments tell
+      guests not to use;
+    * MSIs that deliver an INIT, a SIPI, or an ExtINT.
+
+    A snapshot restores only in the stage that saved it.
 
   Examples:
   ```bash
@@ -109,7 +126,7 @@ describes the source definitions.
   --hypervisor whp:user_mode_apic,no_enlightenments
   --hypervisor kvm
   --hypervisor hv:stimer_floor_ms=20
-  --hypervisor hv:stage=b
+  --hypervisor hv:stage=a
   ```
 * `--isolation <MODE>`: Enable a confidential or isolated VM mode.
   Supported modes include `vbs` and, for `x86_64` guests on KVM or MSHV,
