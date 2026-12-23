@@ -73,6 +73,7 @@ use virt::state::StateElement;
 use virt::x86::MsrError;
 use virt::x86::vp;
 use virt_support_apic::ApicClient;
+use virt_support_apic::ApicWork;
 use virt_support_apic::LocalApic;
 use virt_support_apic::LocalApicSet;
 use vm_topology::processor::x86::X86VpInfo;
@@ -426,30 +427,10 @@ impl VpAccess<'_> {
             let state = &mut *self.apic;
             let work = state.apic.scan(&mut state.vmtime, scan_irr);
             scan_irr = false;
-            state.nmi_pending |= work.nmi;
             // In stage B, the PIC raises its interrupt through hv's LINT0 instead.
-            state.extint_pending |=
-                work.extint | self.inner.pic.swap(false, atomic::Ordering::Acquire);
-            if work.init {
-                // INIT drops a pending NMI or ExtINT, as a reset does, the event that waits in the
-                // run page, and those that hv would deliver at the VP's next entry.
-                (state.nmi_pending, state.extint_pending) = (false, false);
-                state.posted = None;
-                self.vp.run_page().control.injection = PendingInterruption::default();
-                if let Err(error) = self.vp.set_registers(&HV_EVENTS, &[0; HV_EVENTS.len()]) {
-                    return Poll::Ready(Err(dev.fatal_error(Error::Hv(error).into())));
-                }
-                // `x86_init` resets the VP's registers and APIC, and makes an AP wait for a SIPI
-                // through its activity, whether it ran before or not; the BSP runs from the reset
-                // vector.
-                let vp_info = self.apic.vp_info;
-                if let Err(error) = vp::x86_init(self, &vp_info) {
-                    return Poll::Ready(Err(dev.fatal_error(error.into())));
-                }
-                self.apic.halted = false;
-            }
-            if let Some(vector) = work.sipi {
-                self.sipi(vector);
+            state.extint_pending |= self.inner.pic.swap(false, atomic::Ordering::Acquire);
+            if let Err(error) = self.take_requests(&work) {
+                return Poll::Ready(Err(dev.fatal_error(error.into())));
             }
 
             let state = &mut *self.apic;
@@ -674,6 +655,40 @@ impl VpAccess<'_> {
         // The PICs are released with the dropped interrupt.
         drop(dropped);
         true
+    }
+
+    /// Takes what others asked of the VP's APIC since its last scan, so that a save of the VP's
+    /// state has it. Interrupts are in the APIC's saved state anyway. In stage B, hv's APIC holds
+    /// all of it, and this one has none.
+    pub(crate) fn flush_apic(&mut self) -> Result<(), Error> {
+        let work = self.apic.apic.flush();
+        self.take_requests(&work)
+    }
+
+    /// Takes the NMI, the PIC's interrupt, the INIT, and the SIPI of the APIC's work `work`: the
+    /// first two wait for the VP to take them, and the others apply at once.
+    fn take_requests(&mut self, work: &ApicWork) -> Result<(), Error> {
+        let state = &mut *self.apic;
+        state.nmi_pending |= work.nmi;
+        state.extint_pending |= work.extint;
+        if work.init {
+            // INIT drops a pending NMI or ExtINT, as a reset does, the event that waits in the run
+            // page, and those that hv would deliver at the VP's next entry.
+            (state.nmi_pending, state.extint_pending) = (false, false);
+            state.posted = None;
+            self.vp.run_page().control.injection = PendingInterruption::default();
+            self.vp.set_registers(&HV_EVENTS, &[0; HV_EVENTS.len()])?;
+            // `x86_init` resets the VP's registers and APIC, and makes an AP wait for a SIPI
+            // through its activity, whether it ran before or not; the BSP runs from the reset
+            // vector.
+            let vp_info = self.apic.vp_info;
+            vp::x86_init(self, &vp_info)?;
+            self.apic.halted = false;
+        }
+        if let Some(vector) = work.sipi {
+            self.sipi(vector);
+        }
+        Ok(())
     }
 
     /// Starts a VP that waits for a SIPI in real mode, at the start-up page that `vector` names.
