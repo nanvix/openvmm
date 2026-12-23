@@ -39,7 +39,8 @@ use x86defs::cpuid::VersionAndFeaturesEcx;
 /// topology fills if the root has it.
 const MAX_LEAF: u32 = 0x1f;
 /// The highest extended leaf that a child gets: 8000_0008h, the address widths. On AMD's
-/// processors, a child also gets leaf 8000_0021h (`amd::leaf`), and none of the leaves in between.
+/// processors, a child also gets leaf 8000_0021h (`amd::leaf`). Of the leaves in between, only the
+/// topology's 8000_001Eh has an entry, with or without that leaf.
 const MAX_EXTENDED_LEAF: u32 = 0x8000_0008;
 /// Leaf 16h, the processor's frequencies, which `CpuidFunction` doesn't name.
 const FREQUENCIES: u32 = 0x16;

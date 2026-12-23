@@ -95,6 +95,7 @@ pub(crate) fn amd_host(leaf: u32, subleaf: u32) -> [u32; 4] {
     let [auth, enti, camd] = [*b"Auth", *b"enti", *b"cAMD"].map(u32::from_le_bytes);
     match (leaf, subleaf) {
         (0, _) => [0xd, auth, camd, enti],
+        (0x8000_0000, _) => [0x8000_0008, auth, camd, enti],
         (1, _) => {
             let [_, ebx, ecx, edx] = host(leaf, subleaf);
             [0x00a2_0f10, ebx, ecx & !VMX, edx]

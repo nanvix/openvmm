@@ -10,16 +10,21 @@
 //! hv leaves the leaf to the VMM and checks nothing in it (hv's `docs/abi.md`, "Policy"), so this
 //! module decides what a child sees of it: the facts about the processor that hold in a child as
 //! they do for the root. The rest stays hidden, so that nothing reaches a child unreviewed:
-//! - what a child would turn on through a register bit that it can't set: Upper Address Ignore and
-//!   Automatic IBRS (EFER), SBPB (PRED_CMD), and the features behind HWCR and BP_CFG;
+//! - what a child would turn on through a register bit that it can't set: Automatic IBRS and both
+//!   versions of Upper Address Ignore (EFER), SBPB (PRED_CMD), and the features behind HWCR and
+//!   BP_CFG;
+//! - the thread's patch level, for an MSR that a child doesn't have;
 //! - ERAPS, for which hv would have to set the VMCB's ALLOW_LARGER_RAP, and EBX's size of the
 //!   return address predictor, which goes with it;
 //! - BtbCtxIsolation, which tells contexts apart as host and guest: a child is all guest, with any
 //!   guests of its own;
+//! - PREFETCHI and AVX512_BMM, instructions that have nothing to do with speculative attacks;
 //! - what says nothing that a child acts on, and the reserved bits.
 //!
-//! The bits are the APM's (AMD's publication 24594, revision 3.39), and TSA_FILL_NO is that of AMD's
-//! guidance on TSA (revision 3.0).
+//! The bits are the APM's (AMD's publication 24594, revision 3.39). TSA_FILL_NO is that of AMD's
+//! guidance on TSA (revision 3.0), Upper Address Ignore's second version that of 69207 (revision
+//! 1.00), and the thread's patch level that of the PPR for family 1Ah, model C0h, Zen 6 (58655,
+//! revision 0.47).
 
 #[cfg(test)]
 mod tests;
@@ -68,7 +73,9 @@ const ECX_FACTS: u32 = 1 << 1 | 1 << 2 | 1 << 7;
 /// A function that says what the root's Linux says of TSA, if it says anything.
 pub(crate) type TsaFn = fn() -> Option<String>;
 
-/// What the root's Linux says of TSA. A kernel from before TSA was known has no such file.
+/// What the root's Linux says of TSA. A kernel from before TSA was known has no such file. On
+/// family 19h, Linux looks at the microcode only where CPUID's hypervisor bit is clear, as hv keeps
+/// it for the root. Under a hypervisor that shows the bit, it goes by the leaf alone.
 pub(crate) fn tsa() -> Option<String> {
     std::fs::read_to_string("/sys/devices/system/cpu/vulnerabilities/tsa").ok()
 }
@@ -82,7 +89,7 @@ fn verw_clears(tsa: &str) -> bool {
 
 /// Leaf 8000_0021h for a child, given the root's CPUID, `native`, and what its Linux says of TSA,
 /// `tsa`, or nothing for a root that has nothing to say there: one on another vendor's processor,
-/// or on AMD's from before the leaf, such as Zen 2.
+/// Hygon's among them, or on AMD's without the leaf, such as Zen 2.
 ///
 /// VERW_CLEAR also comes from the root's Linux, which knows the microcode revisions with AMD's fix,
 /// since family 19h (Zen 3 and Zen 4) never reports the bit: AMD's guidance has the hypervisor set
@@ -90,7 +97,7 @@ fn verw_clears(tsa: &str) -> bool {
 /// leaf. One that's told where VERW clears nothing only runs a VERW that doesn't help.
 pub(super) fn leaf(native: CpuidFn, tsa: TsaFn) -> Option<[u32; 4]> {
     let [_, ebx, ecx, edx] = native(CpuidFunction::VendorAndMaxFunction.0, 0);
-    if !Vendor::from_ebx_ecx_edx(ebx, ecx, edx).is_amd_compatible() {
+    if Vendor::from_ebx_ecx_edx(ebx, ecx, edx) != Vendor::AMD {
         return None;
     }
     let reported = native(CpuidFunction::ExtendedMaxFunction.0, 0)[0] >= LEAF;

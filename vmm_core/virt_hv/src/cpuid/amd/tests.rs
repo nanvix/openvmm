@@ -18,6 +18,7 @@ use virt::CpuidLeaf;
 use vm_topology::processor::TopologyBuilder;
 use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeKeeper;
+use x86defs::cpuid::Vendor;
 
 /// Leaf 8000_0021h of a Zen 5 root: what AMD's processor reference (PPR) for family 1Ah, model
 /// 02h, lists, less the bits that hv hides from the root.
@@ -27,19 +28,21 @@ const ZEN_5: [u32; 4] = [0x591d_dfcf, 0x0008_015c, 0, 0];
 /// with `features` at leaf 8000_0021h. Its other leaves past 8000_0008h are all ones, which no
 /// child may see.
 fn root(leaf: u32, subleaf: u32, highest: u32, features: [u32; 4]) -> [u32; 4] {
+    let [eax, ebx, ecx, edx] = amd_host(leaf, subleaf);
     match leaf {
-        0x8000_0000 => [highest, 0, 0, 0],
+        0x8000_0000 => [highest, ebx, ecx, edx],
         LEAF => features,
         0x8000_0009.. => [!0; 4],
-        _ => amd_host(leaf, subleaf),
+        _ => [eax, ebx, ecx, edx],
     }
 }
 
-/// [`root`]'s, with all ones at leaf 8000_0021h too, but with Intel's vendor.
-fn intel_root(leaf: u32, subleaf: u32, highest: u32) -> [u32; 4] {
-    let [genu, inei, ntel] = [*b"Genu", *b"ineI", *b"ntel"].map(u32::from_le_bytes);
+/// [`root`]'s, with all ones at leaf 8000_0021h too, but with another `vendor`.
+fn other_root(leaf: u32, subleaf: u32, highest: u32, vendor: Vendor) -> [u32; 4] {
+    let (ebx, ecx, edx) = vendor.to_ebx_ecx_edx();
     match leaf {
-        0 => [0xd, genu, ntel, inei],
+        0 => [0xd, ebx, ecx, edx],
+        0x8000_0000 => [highest, 0, 0, 0],
         _ => root(leaf, subleaf, highest, [!0; 4]),
     }
 }
@@ -91,31 +94,44 @@ fn with_leaf(mut table: Vec<CpuidEntry>, [eax, ebx, ecx, edx]: [u32; 4]) -> Vec<
 }
 
 // Test: Build a child of a root on each of AMD's families, with the leaf 8000_0021h that AMD's
-//       processor references list for family 19h, models 01h and 11h, and family 1Ah, model 02h,
-//       less the bits that hv hides from the root, before and after AMD's fix for TSA. Then build
-//       children of roots on a processor that neither TSA nor SRSO affects, on one whose extended
+//       processor references list for family 19h, models 01h and 11h, and family 1Ah, models 02h
+//       and C0h, less the bits that hv hides from the root; on Zen 3 to Zen 5, before and after
+//       AMD's fix for TSA. Then build children of roots on Zen 2 under KVM, which gives the leaf as
+//       the highest one, on a processor that neither TSA nor SRSO affects, on one whose extended
 //       leaves end at 8000_0008h, and on one that hides the leaf, though its Linux found the fix.
 // Expected: the child gets the leaf where its root has it, or its root's Linux found the fix: the
 //       facts that its root reports, and VERW_CLEAR where the root's CPUID or Linux says so.
 //       Everything else in its CPUID stays as without the leaf. Past 8000_0008h, that's only the
-//       topology's leaf 8000_001Eh, with two threads per core.
+//       topology's leaf 8000_001Eh, with two threads per core. On Zen 6, the child doesn't learn
+//       that TSA-FILL doesn't affect the processor: the reference, from before that attack was
+//       public, reserves the bit.
 #[async_test]
 async fn gives_a_child_the_facts_about_its_roots_processor(driver: DefaultDriver) {
     const ZEN_3: [u32; 4] = [0x4d, 0, 0, 0];
     const ZEN_4: [u32; 4] = [0x0004_0fcf, 0x15c, 0, 0];
     const ZEN_5_FIXED: [u32; 4] = [ZEN_5[0] | 1 << 5, ZEN_5[1], 0, 0];
+    // With the thread's patch level in ECX (bit 3).
+    const ZEN_6: [u32; 4] = [0x599d_cf5f, 0x0008_0000, 0x10e, 0];
+    // What KVM reports on Zen 2, whose processor has no such leaf.
+    const ZEN_2_UNDER_KVM: [u32; 4] = [0x1000_0244, 0, 0x86, 0];
     const UNAFFECTED: [u32; 4] = [1 << 29 | 0x4d, 0, 0x86, 0];
     const FIXED: TsaFn = || Some("Mitigation: Clear CPU buffers\n".into());
     const NOT_FIXED: TsaFn = || Some("Vulnerable: No microcode\n".into());
     const NOT_AFFECTED: TsaFn = || Some("Not affected\n".into());
 
     type Case = (&'static str, CpuidFn, TsaFn, Option<[u32; 4]>);
-    let cases: [Case; 10] = [
+    let cases: [Case; 12] = [
         (
             "Zen 2, whose highest leaf is 8000_0020h",
             |leaf, subleaf| root(leaf, subleaf, 0x8000_0020, [!0; 4]),
             NOT_AFFECTED,
             None,
+        ),
+        (
+            "Zen 2 under KVM, whose highest leaf is 8000_0021h",
+            |leaf, subleaf| root(leaf, subleaf, LEAF, ZEN_2_UNDER_KVM),
+            NOT_AFFECTED,
+            Some([0x1000_0044, 0, 0x86, 0]),
         ),
         (
             "Zen 3",
@@ -154,6 +170,12 @@ async fn gives_a_child_the_facts_about_its_roots_processor(driver: DefaultDriver
             Some([0x5000_4066, 0, 0, 0]),
         ),
         (
+            "Zen 6",
+            |leaf, subleaf| root(leaf, subleaf, 0x8000_0029, ZEN_6),
+            NOT_AFFECTED,
+            Some([0x5000_4046, 0, 0x6, 0]),
+        ),
+        (
             "a processor that neither attack affects",
             |leaf, subleaf| root(leaf, subleaf, 0x8000_0028, UNAFFECTED),
             NOT_AFFECTED,
@@ -190,7 +212,9 @@ async fn gives_a_child_the_facts_about_its_roots_processor(driver: DefaultDriver
 // Expected: the child sees the facts alone: FsGsBaseWriteNotSerializing, LFenceAlwaysSerializing,
 //       VERW_CLEAR, NullSelectClearsBase, L2TlbSizeX32, IBPB_BRTYPE, SRSO_NO, and
 //       SRSO_USER_KERNEL_NO in EAX, and TSA_SQ_NO, TSA_L1_NO, and TSA_FILL_NO in ECX. So it sees
-//       neither what hv refuses it, such as Automatic IBRS and SBPB, nor a reserved bit.
+//       neither what hv refuses it, which is Automatic IBRS (EAX bit 8), Upper Address Ignore (bit
+//       7) and its second version (bit 26), and SBPB (bit 27), nor the thread's patch level (ECX
+//       bit 3), whose MSR it doesn't have, nor ERAPS (EAX bit 24), nor a reserved bit.
 #[async_test]
 async fn hides_what_isnt_a_fact_in_a_child(driver: DefaultDriver) {
     let cpuid: CpuidFn = |leaf, subleaf| root(leaf, subleaf, 0x8000_0028, [!0; 4]);
@@ -208,38 +232,59 @@ async fn hides_what_isnt_a_fact_in_a_child(driver: DefaultDriver) {
 }
 
 // Test: Build a child of a Zen 5 root with a VMM leaf that sets every bit of leaf 8000_0021h but
-//       SRSO_USER_KERNEL_NO, which it clears.
-// Expected: the child loses SRSO_USER_KERNEL_NO, and gets nothing that its root doesn't report: the
+//       SRSO_USER_KERNEL_NO, which it clears. Then build one of a Zen 2 root, which doesn't have
+//       the leaf, with a VMM leaf that sets every bit there.
+// Expected: the first child loses SRSO_USER_KERNEL_NO, and gets nothing that its root doesn't
+//       report. The second one's leaf is zeros, past its highest one, which stays 8000_0008h. So the
 //       VMM's leaves can take facts away, not add them.
 #[async_test]
 async fn lets_the_vmm_hide_facts_but_not_add_them(driver: DefaultDriver) {
-    let cpuid: CpuidFn = |leaf, subleaf| root(leaf, subleaf, 0x8000_0028, ZEN_5);
+    let zen_5: CpuidFn = |leaf, subleaf| root(leaf, subleaf, 0x8000_0028, ZEN_5);
     let vmm = CpuidLeaf::new(LEAF, [!(1 << 30), !0, !0, !0]);
-    let table = table(&driver, cpuid, || None, &[vmm]).await;
-    let last = table.last().unwrap();
+    let child = table(&driver, zen_5, || None, &[vmm]).await;
+    let last = child.last().unwrap();
     let left = CpuidResult {
         eax: 0x1000_4046,
         ..Default::default()
     };
     assert_eq!((last.leaf, last.result), (LEAF, left));
+
+    let zen_2: CpuidFn = |leaf, subleaf| root(leaf, subleaf, 0x8000_0020, [!0; 4]);
+    let vmm = CpuidLeaf::new(LEAF, [!0; 4]);
+    let child = table(&driver, zen_2, || None, &[vmm]).await;
+    let last = child.last().unwrap();
+    assert_eq!((last.leaf, last.result), (LEAF, CpuidResult::default()));
+    let highest = child.iter().find(|entry| entry.leaf == 0x8000_0000);
+    assert_eq!(highest.unwrap().result.eax, 0x8000_0008);
 }
 
-// Test: Build children of two Intel roots, whose highest extended leaves are 8000_0008h and
-//       8000_0028h, and whose later leaves are all ones.
-// Expected: both get the same CPUID, with no leaf past 8000_0008h, and the backend doesn't ask what
-//       the root's Linux says of TSA.
+// Test: On Intel's processors and on Hygon's, build children of two roots, whose highest extended
+//       leaves are 8000_0008h and 8000_0028h, and whose later leaves are all ones.
+// Expected: both get the same CPUID, without leaf 8000_0021h, and the backend doesn't ask what the
+//       root's Linux says of TSA.
 #[async_test]
-async fn leaves_an_intel_roots_children_alone(driver: DefaultDriver) {
-    let tsa: TsaFn = || panic!("asked an Intel root's Linux about TSA");
-    let ends: CpuidFn = |leaf, subleaf| intel_root(leaf, subleaf, 0x8000_0008);
-    let goes_on: CpuidFn = |leaf, subleaf| intel_root(leaf, subleaf, 0x8000_0028);
-    let without = table(&driver, ends, tsa, &[]).await;
-    assert_eq!(table(&driver, goes_on, tsa, &[]).await, without);
-    assert!(without.iter().all(|entry| entry.leaf <= 0x8000_0008));
+async fn leaves_other_vendors_children_alone(driver: DefaultDriver) {
+    let tsa: TsaFn = || panic!("asked another vendor's root about TSA");
+    let roots: [[CpuidFn; 2]; 2] = [
+        [
+            |leaf, subleaf| other_root(leaf, subleaf, 0x8000_0008, Vendor::INTEL),
+            |leaf, subleaf| other_root(leaf, subleaf, 0x8000_0028, Vendor::INTEL),
+        ],
+        [
+            |leaf, subleaf| other_root(leaf, subleaf, 0x8000_0008, Vendor::HYGON),
+            |leaf, subleaf| other_root(leaf, subleaf, 0x8000_0028, Vendor::HYGON),
+        ],
+    ];
+    for [ends, goes_on] in roots {
+        let without = table(&driver, ends, tsa, &[]).await;
+        assert!(without.iter().all(|entry| entry.leaf != LEAF));
+        assert_eq!(table(&driver, goes_on, tsa, &[]).await, without);
+    }
 }
 
 // Test: Take each state that Linux 6.18 gives for TSA, one with a detail that a later Linux could
-//       add, the one that Linux gives for other attacks where VERW clears nothing, and an empty one.
+//       add, the ones that Linux gives for other attacks, where VERW clears nothing or something
+//       else mitigates, and an empty one.
 // Expected: VERW clears only where Linux mitigates TSA by it.
 #[test]
 fn takes_verw_clear_from_linuxs_mitigations() {
@@ -254,8 +299,9 @@ fn takes_verw_clear_from_linuxs_mitigations() {
         "Vulnerable\n",
         "Vulnerable: No microcode\n",
         "Vulnerable: Clear CPU buffers attempted, no microcode\n",
+        "Mitigation: SMT disabled\n",
         "",
     ];
     assert_eq!(clears.map(verw_clears), [true; 4]);
-    assert_eq!(says_nothing.map(verw_clears), [false; 5]);
+    assert_eq!(says_nothing.map(verw_clears), [false; 6]);
 }
