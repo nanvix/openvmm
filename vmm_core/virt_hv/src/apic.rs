@@ -971,6 +971,17 @@ impl VpAccess<'_> {
             // The save had the VP take an INIT or a SIPI first (`flush_async_requests`).
             (mp_state, nmi_pending, Default::default())
         };
+        let nmi = low & HeldEvents::NMI != 0;
+        let vectors: Vec<u8> = interrupts(undelivered.unwrap_or_default()).collect();
+        if nmi || !vectors.is_empty() || latched != Default::default() {
+            tracing::debug!(
+                vp = self.vp_index().index(),
+                nmi,
+                ?vectors,
+                ?latched,
+                "the VP's saved state has events that waited in hv"
+            );
+        }
         Ok(vp::Activity {
             mp_state,
             nmi_pending,
