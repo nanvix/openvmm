@@ -472,6 +472,8 @@ impl VpAccess<'_> {
             if let Err(error) = self.take_requests(&work) {
                 return Poll::Ready(Err(dev.fatal_error(error.into())));
             }
+            // An INIT has just dropped the interrupt that the APIC's scan found before it.
+            let interrupt = work.interrupt.filter(|_| !work.init);
 
             let state = &mut *self.apic;
             // With CR8 raised, the PIC's interrupt may have to be the VP's pending interruption, which
@@ -576,7 +578,7 @@ impl VpAccess<'_> {
                         state.halted &= !exception_waits;
                     }
                 }
-                if let Some(vector) = work.interrupt {
+                if let Some(vector) = interrupt {
                     let class = vector >> 4;
                     let can_take = can_interrupt && interrupts_on;
                     // An interrupt that only RFLAGS.IF or the interrupt shadow holds back is
