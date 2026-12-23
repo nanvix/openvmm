@@ -180,12 +180,12 @@ impl VpAccess<'_> {
     /// `HLT`, which hv completed.
     async fn handle_halt(
         &mut self,
-        _dev: &impl CpuIo,
+        dev: &impl CpuIo,
         exit: &InterceptHeader,
     ) -> Result<(), VpHaltReason> {
         let cr8 = exit.instruction_length_and_cr8 >> 4;
-        (self.apic).halt(RFlags::from(exit.rflags).interrupt_enable(), cr8.into());
-        Ok(())
+        self.halt(RFlags::from(exit.rflags), cr8.into())
+            .map_err(|e| dev.fatal_error(e.into()))
     }
 
     /// The VP can take the kind of event whose window the run page requested.
@@ -194,9 +194,8 @@ impl VpAccess<'_> {
         _dev: &impl CpuIo,
         _exit: &InterruptionDeliverable,
     ) -> Result<(), VpHaltReason> {
-        // The next scan injects the event that waited for the window. The window also lets the
-        // PIC's interrupt in: in stage B, the VP's APIC, which is hv's, accepts it, and in stage A,
-        // no exception waits in hv.
+        // The next scan injects the event that waited for the window. In stage B, the window also
+        // says that the VP's APIC, which is hv's, accepts the PIC's interrupt.
         self.apic.open_window();
         Ok(())
     }

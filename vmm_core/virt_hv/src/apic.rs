@@ -15,7 +15,8 @@
 //! nothing else in service, no EOI that the guest sends meanwhile can end another interrupt, and
 //! the priority that it raises holds back only interrupts of its class or below, which would go
 //! after it anyway. A posted interrupt keeps an `STI; HLT` from halting the VP, whose next entry
-//! then delivers it.
+//! then delivers it. So does a debug exception that hv delivers there, such as the single step over
+//! the `HLT`.
 //!
 //! The guest may raise CR8 to the posted interrupt's class or above before it takes it. hv then
 //! holds it back until the guest lowers CR8 again (nanvix/hv#2701; an older hv injects it anyway).
@@ -51,6 +52,7 @@ use libhv::Interrupt;
 use libhv::VirtualInterrupt;
 use libhv::hv_abi::event::InterruptType;
 use libhv::hv_abi::register::InterruptState;
+use libhv::hv_abi::register::PendingDebugException;
 use libhv::hv_abi::register::PendingException;
 use libhv::hv_abi::register::PendingInterruption;
 use libhv::hv_abi::register::RegisterName;
@@ -94,6 +96,8 @@ const HV_EVENTS: [RegisterName; 3] = [
     RegisterName::PENDING_EVENT0,
     RegisterName::PENDING_DEBUG_EXCEPTION,
 ];
+/// DR7's enable bits, local and global, for the four breakpoints.
+const DR7_ENABLES: u64 = 0xff;
 /// The lowest vector that hv injects as an external interrupt: lower ones are exceptions'.
 const MIN_EXTERNAL_VECTOR: u8 = 16;
 /// The PICs' command ports, which take their EOIs.
@@ -132,8 +136,8 @@ pub(crate) struct ApicState {
     startup_suspend: bool,
     nmi_pending: bool,
     extint_pending: bool,
-    /// hv reported the interrupt window open, at which the PIC's interrupt can go in: in stage B,
-    /// hv's APIC accepts it, and in stage A, no exception waits in hv.
+    /// hv reported the interrupt window open. In stage B, that says that hv's APIC accepts the PIC's
+    /// interrupt. In stage A, the scan checks for itself what holds one back.
     window_open: bool,
     /// The PIC interrupt that the scan dropped, which the run loop then ends in the PIC.
     dropped_pic: Option<DroppedPicInterrupt>,
@@ -159,13 +163,22 @@ fn above_cr8(vector: u8, cr8: u64) -> bool {
 }
 
 /// Whether hv holds an exception that it delivers at the next entry of `vp`, before any interrupt:
-/// one that an exit's handler raised, or a debug exception that an exit held back.
-fn holds_exception(vp: &libhv::Vp) -> Result<bool, libhv::Error> {
+/// one that an exit's handler raised, or a debug exception that an exit held back, by the VP's DR7,
+/// `dr7` ([`debug_pending`]).
+fn holds_exception(vp: &libhv::Vp, dr7: u64) -> Result<bool, libhv::Error> {
     let [_, exception, debug] = HV_EVENTS;
     let mut events = [0; 2];
     vp.get_registers(&[exception, debug], &mut events)?;
     let [exception, debug] = events;
-    Ok(exception & PendingException::PENDING != 0 || debug != 0)
+    Ok(exception & PendingException::PENDING != 0 || debug_pending(debug as u64, dr7))
+}
+
+/// Whether hv delivers one of the pending debug exceptions `pending`, by the rule of its own
+/// `debug_pending`: a single step, or a breakpoint that DR7 `dr7` enables, locally or globally.
+/// Another breakpoint stays pending, and wakes nothing.
+fn debug_pending(pending: u64, dr7: u64) -> bool {
+    let delivered = |n: u64| pending >> n & 1 != 0 && dr7 >> (2 * n) & 0b11 != 0;
+    pending & PendingDebugException::SINGLE_STEP != 0 || (0..4).any(delivered)
 }
 
 /// A PIC interrupt that a scan acknowledged and dropped, with the partition's PICs, which stay
@@ -243,17 +256,6 @@ impl ApicState {
             cr8_error: None,
             hv,
         })
-    }
-
-    /// Halts the VP, as HLT does, until it has an event, unless interrupts are on and the scan
-    /// posted an interrupt that hv may still hold, whose class is above CR8 `cr8`: the VP's next
-    /// entry delivers it, as the CPU would wake from the HLT at once for an interrupt that an
-    /// `STI`'s shadow held back.
-    pub(crate) fn halt(&mut self, interrupts_on: bool, cr8: u64) {
-        let wakes = self.posted.is_some_and(|p| above_cr8(p.vector, cr8));
-        if !(interrupts_on && wakes) {
-            self.halted = true;
-        }
     }
 
     /// Notes that hv's interrupt window opened, which lets the PIC's interrupt in.
@@ -438,10 +440,11 @@ impl VpAccess<'_> {
             let state = &mut *self.apic;
             // With CR8 raised, the PIC's interrupt may have to be the VP's pending interruption, which
             // hv takes only once no exception waits.
-            let raised = self.vp.run_page().registers.cr8 != 0;
+            let registers = &self.vp.run_page().registers;
+            let (raised, dr7) = (registers.cr8 != 0, registers.dr7);
             let mut exception_waits = false;
             if state.extint_pending && raised && !self.partition.stage_b {
-                match holds_exception(&self.vp) {
+                match holds_exception(&self.vp, dr7) {
                     Ok(holds) => exception_waits = holds,
                     Err(error) => {
                         return Poll::Ready(Err(dev.fatal_error(Error::Hv(error).into())));
@@ -492,12 +495,11 @@ impl VpAccess<'_> {
                     // it. A PIC with nothing left to deliver gives none, and raises LINT0 again
                     // for its next interrupt, as `virt_whp` expects too.
                     // In stage B, only hv knows whether the VP's APIC accepts the PIC's interrupt,
-                    // so the window's exit tells when the interrupt can go in. In stage A, it also
-                    // tells that no exception waits in hv.
+                    // so the window's exit tells when the interrupt can go in.
                     let can_take = if self.partition.stage_b {
                         state.window_open
                     } else {
-                        can_interrupt && interrupts_on && (state.window_open || !exception_waits)
+                        can_interrupt && interrupts_on && !exception_waits
                     };
                     if free && can_take {
                         state.extint_pending = false;
@@ -605,6 +607,21 @@ impl VpAccess<'_> {
                 },
             }
         }
+    }
+
+    /// Halts the VP, as HLT does, until it has an event, unless hv delivers one at the VP's next
+    /// entry, as the CPU would wake from the HLT at once: with interrupts on in `rflags`, an
+    /// interrupt that the scan posted and an `STI`'s shadow held back, whose class is above CR8
+    /// `cr8`; or a debug exception, such as the single step over the HLT, which hv completed.
+    pub(crate) fn halt(&mut self, rflags: RFlags, cr8: u64) -> Result<(), Error> {
+        let posted = self.apic.posted.is_some_and(|p| above_cr8(p.vector, cr8));
+        // Without these, hv has no debug exception to deliver.
+        let dr7 = self.vp.run_page().registers.dr7;
+        let debugs = rflags.trap() || dr7 & DR7_ENABLES != 0;
+        let wakes =
+            rflags.interrupt_enable() && posted || debugs && holds_exception(&self.vp, dr7)?;
+        self.apic.halted |= !wakes;
+        Ok(())
     }
 
     /// Ends the PIC interrupt that the scan dropped, if any, as the guest's EOI would have, so
