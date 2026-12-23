@@ -9,6 +9,7 @@ use crate::apic::HV_EVENTS;
 use crate::apic::PicPorts;
 use crate::apic::Pics;
 use crate::apic::Posted;
+use crate::apic::apic_bit;
 use crate::apic::debug_pending;
 use crate::msr::MsrFault;
 use crate::tests::Pic;
@@ -418,13 +419,14 @@ fn holds(processor: &mut VpAccess<'_>) -> bool {
 async fn a_halt_asks_hv_what_it_holds(driver: DefaultDriver) {
     let masked = InterruptState(InterruptState::NMI_MASKED);
     let open = InterruptState::default();
-    let cases: [(&[u8], u64, InterruptState, u8, bool); 9] = [
+    let cases: [(&[u8], u64, InterruptState, u8, bool); 10] = [
         (&[], IF_ON, open, 0, true),
         (&[0x30], IF_ON, open, 2, false),
         (&[0x30], IF_ON, open, 3, true),
         (&[0x30], IF_OFF, open, 0, true),
         (&[0x30, 0x90], IF_ON, open, 8, false),
         (&[0x30, 0x90], IF_ON, open, 9, true),
+        (&[0xff], IF_ON, open, 14, false),
         (&[0xff], IF_ON, open, 15, true),
         (&[2], IF_OFF, open, 15, false),
         (&[2], IF_OFF, masked, 15, true),
@@ -489,23 +491,24 @@ async fn saves_what_hv_holds_in_the_apic(driver: DefaultDriver) {
     }
 }
 
-// Test: Have the PIC raise an ExtINT with vector 30h to a VP whose CR8 lets the vector in, and to
-//       one whose CR8 doesn't, which hv gets as the pending interruption; scan, and save the VP's
+// Test: Have the PIC raise an ExtINT to a VP whose CR8 lets its vector in, 30h, and to one whose
+//       CR8 doesn't, 90h, which hv gets as the pending interruption; scan, and save the VP's
 //       activity. Then have hv hold the interrupt, as it does once an exception goes ahead of it,
-//       and save again. Do the same with the PIC's next one, 31h, which the VP takes while hv still
-//       holds 30h. Halt the VP with CR8 at 0, and scan. Last, give hv an MSI with vector 30h, as a
-//       guest that moved on to its APIC may have, and save the APIC.
+//       and save again. Do the same with the PIC's next vector, which the VP takes while hv still
+//       holds the first. Halt the VP with CR8 at 0, scan, and save once more. Last, give hv an
+//       interrupt of the APIC's with the first vector, as a guest that moved on to its APIC may
+//       have, an MSI or a SINT's with auto-EOI, and save the APIC.
 // Expected: each save of the activity fails, since the saved state has no place for the PIC's
 //       interrupt. The VP doesn't halt, since hv delivers the interrupt at its next entry. The last
-//       save has the MSI requested.
+//       save has the APIC's interrupt requested.
 #[async_test]
 async fn hv_holds_the_pics_interrupt(driver: DefaultDriver) {
-    for cr8 in [0, 3] {
+    for (cr8, first, auto_eoi) in [(0, 0x30, false), (9, 0x90, true)] {
         let (partition, mut binder) = one_vp_with_held_events(&driver).await;
         let mut processor = binder.access();
         let dev = Pic::default();
         processor.apic_write(&dev, 0xfee0_0350, &0x700_u32.to_le_bytes());
-        for vector in [0x30, 0x31] {
+        for vector in [first, first + 1] {
             let registers = &mut processor.vp.run_page().registers;
             (registers.rflags, registers.cr8) = (IF_ON, cr8);
             partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
@@ -515,7 +518,7 @@ async fn hv_holds_the_pics_interrupt(driver: DefaultDriver) {
             let saved = processor.save_activity();
             assert!(matches!(saved, Err(Error::NotSupported)), "{saved:?}");
 
-            hold(&mut processor, &[0x30]);
+            hold(&mut processor, &[first]);
             let name = [RegisterName::PENDING_INTERRUPTION];
             processor.vp.set_registers(&name, &[0]).unwrap();
             let saved = processor.save_activity();
@@ -527,13 +530,21 @@ async fn hv_holds_the_pics_interrupt(driver: DefaultDriver) {
         page.control.message = hlt(0);
         assert!(processor.handle_exit(&dev).await.is_ok());
         assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
+        let saved = processor.save_activity();
+        assert!(matches!(saved, Err(Error::NotSupported)), "{saved:?}");
 
         hold(&mut processor, &[]);
-        partition.request_msi(Vtl::Vtl0, msi(0x30));
+        if auto_eoi {
+            (partition.inner).synic_interrupt(VpIndex::BSP, first.into(), true);
+        } else {
+            partition.request_msi(Vtl::Vtl0, msi(first.into()));
+        }
         assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
-        hold(&mut processor, &[0x30]);
+        assert_eq!(processor.vp.run_page().control.injection, interrupt(first));
+        hold(&mut processor, &[first]);
         let apic = processor.save_apic().unwrap();
-        assert_eq!(apic.registers().irr[1], 1 << (0x30 % 32));
+        let (bank, mask) = apic_bit(first);
+        assert_eq!(apic.registers().irr[bank], mask);
     }
 }
 
