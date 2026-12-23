@@ -207,7 +207,7 @@ async fn saves_and_restores_an_init_and_a_sipi_that_wait(driver: DefaultDriver) 
             } else {
                 let error = result.unwrap_err();
                 let error = std::error::Error::source(&error).unwrap().to_string();
-                assert!(error.contains("this hv is too old"), "{error}");
+                assert!(error.contains("too old to take it"), "{error}");
                 assert_eq!(rip, before, "{latched:?}");
             }
         }

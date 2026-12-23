@@ -457,10 +457,12 @@ async fn refuses_more_vps_than_hv_allows(driver: DefaultDriver) {
     assert!(fake.partitions().is_empty());
 }
 
-/// A fake hv as [`fake_hv`]'s that offers stage B, its own APICs for children, and gives the VMM
-/// the INIT and the SIPI that wait for a VP there.
+/// A fake hv as [`fake_hv`]'s with all of hv's features: stage B, its own APICs for children, and
+/// the registers of the events that it holds for a stage A VP, and of the INIT and the SIPI that
+/// wait for a stage B one.
 pub(crate) fn fake_hv_with_stage_b() -> FakeHv {
-    fake_hv_with(Features(Features::APIC.0 | Features::LATCHED_INIT_SIPI.0))
+    let registers = Features::HELD_EVENTS.0 | Features::LATCHED_INIT_SIPI.0;
+    fake_hv_with(Features(Features::APIC.0 | registers))
 }
 
 /// A fake hv as [`fake_hv`]'s that gives the VMM the events that it holds for a stage A VP.

@@ -209,6 +209,10 @@ impl WhpProcessor<'_> {
     }
 
     pub(crate) fn restore_activity(&mut self, vtl: Vtl, value: &vp::Activity) -> Result<(), Error> {
+        if value.latched != Default::default() {
+            let what = "restoring a latched INIT or SIPI";
+            return Err(Error::UnsupportedParameter(what));
+        }
         match self.vp.partition.vtlp(vtl).lapic {
             LocalApicKind::Emulated(_) => {
                 let lapic = self.state.vtls[vtl].lapic.as_mut().unwrap();

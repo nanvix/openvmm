@@ -116,8 +116,8 @@ pub enum Error {
     /// The state to restore has an INIT or a SIPI that waits for its VP, which an older hv doesn't
     /// take.
     #[error(
-        "the state was saved while an INIT or a SIPI waited for its VP, and this hv is too old to \
-         take it: restore it on a newer hv"
+        "the state was saved while an INIT or a SIPI waited for its VP, and this hv or its driver \
+         is too old to take it: restore it with newer ones"
     )]
     NoLatchedInitSipi,
 }
