@@ -206,6 +206,14 @@ immediately with a clear error if any active device does not support it.
 - VMs using VPCI or PCIe devices do not currently support save/restore
 - OpenHCL-based VMs do not currently support this snapshot mechanism
 - VMs using PCAT firmware do not support save/restore
+- On nanvix/hv (`--hypervisor hv`), a VM that has the Hyper-V enlightenments
+  can't be saved yet: every UEFI VM, and a VM that boots Linux directly with
+  `--hv`. A snapshot of another VM restores only in the stage that saved it,
+  stage A or stage B: the guest keeps using the APIC timer's modes that it
+  found when it booted, and those differ. In the other stage, the restore
+  fails before the guest runs, and the error names the option to pass,
+  `--hypervisor hv:stage=a` or `--hypervisor hv:stage=b`. The snapshot stays
+  usable.
 - `--memory` and `--processors` must be specified on restore and match the
   snapshot manifest values. A future version may read these from the snapshot
   automatically.

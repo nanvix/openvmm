@@ -84,6 +84,18 @@ impl vp::AccessVpState for VpAccess<'_> {
         Ok(())
     }
 
+    // A state restores only in the stage that saved it: the guest keeps using the APIC timer's
+    // modes that it found when it booted, and each stage's APIC lacks the other's. The TSC deadline
+    // tells which stage that was, since the CPUID policy reports TSC-deadline mode to every stage B
+    // child and to no stage A one (`cpuid::policy`).
+    fn check_restore(&self, state: &vp::VpSavedState) -> Result<(), Error> {
+        match (state.tsc_deadline().is_some(), self.partition.stage_b) {
+            (true, false) => Err(Error::SavedInStageB),
+            (false, true) => Err(Error::SavedInStageA),
+            (true, true) | (false, false) => Ok(()),
+        }
+    }
+
     // The CET registers read as zero and take only zero: hv hides CET from children.
     register_state! {
         registers, set_registers, vp::Registers;

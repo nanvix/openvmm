@@ -73,8 +73,10 @@ fn hides_the_tsc_deadline_timer() {
 }
 
 // Test: Make the CPUID policy of a stage B partition from an AMD root and an hv that report x2APIC
-//       but not the TSC-deadline timer, as hv's supported CPUID never does.
-// Expected: the policy reports the TSC-deadline timer, which hv's APIC has on every host.
+//       but not the TSC-deadline timer, as hv's supported CPUID never does: without VMM leaves, and
+//       with one that clears the timer's bit.
+// Expected: both times, the policy reports the TSC-deadline timer, which hv's APIC has on every
+//       host. A saved state tells its stage by it (`VpAccess::check_restore`).
 #[test]
 fn reports_the_tsc_deadline_timer_in_stage_b() {
     let [x2apic, tsc_deadline] = [1 << 21, 1 << 24];
@@ -85,9 +87,13 @@ fn reports_the_tsc_deadline_timer_in_stage_b() {
         hv: CpuidLeafSet::new(vec![features]),
     };
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    let cleared = CpuidLeaf::new(1, [0; 4]).masked([0, 0, tsc_deadline, 0]);
 
-    let policy = policy(&supported, &[], &topology, true).unwrap();
-    assert_eq!(policy.result(1, 0, &[0; 4])[2], x2apic | tsc_deadline);
+    let vmm_leaves: [&[CpuidLeaf]; 2] = [&[], &[cleared]];
+    for vmm in vmm_leaves {
+        let policy = policy(&supported, vmm, &topology, true).unwrap();
+        assert_eq!(policy.result(1, 0, &[0; 4])[2], x2apic | tsc_deadline);
+    }
 }
 
 // Test: Make the CPUID policy from an AMD root whose highest leaf is 10h, with a VMM leaf 00h that

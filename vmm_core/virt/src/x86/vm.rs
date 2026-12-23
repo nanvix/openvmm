@@ -212,6 +212,10 @@ mod tests {
             Ok(())
         }
 
+        fn check_restore(&self, _state: &VmSavedState) -> Result<(), FakeError> {
+            self.check("check")
+        }
+
         fn hypercall(&mut self) -> Result<HypercallMsrs, FakeError> {
             self.check("get")?;
             Ok(HypercallMsrs {
@@ -334,9 +338,11 @@ mod tests {
     }
 
     // Test: Save, restore, and reset when reading state, writing state, or
-    //       committing fails.
+    //       committing fails, and restore when the partition refuses the saved
+    //       state.
     // Expected: Each failure is returned as an error naming the phase and the
-    //       element (or the commit) that failed.
+    //       element (or the commit or the check) that failed. A refused state
+    //       leaves the partition as it was.
     #[test]
     fn state_errors_name_the_failing_phase() {
         let phase = |failing, op: fn(&mut FakeVm) -> Result<(), StateError<FakeError>>| {
@@ -364,6 +370,13 @@ mod tests {
             phase("commit", |vm| vm.restore_all(&VmSavedState::default())),
             "commit restore"
         );
+
+        let saved = FakeVm::new(true, false, true).save_all().unwrap();
+        let mut vm = FakeVm::new(true, false, true);
+        vm.hypercall = (0, 0);
+        vm.failing = Some("check");
+        assert_eq!(vm.restore_all(&saved).unwrap_err().phase, "check restore");
+        assert_eq!((vm.hypercall, vm.commits), ((0, 0), 0));
     }
 
     // Test: Write a distinct value to each register of the hypercall MSRs,

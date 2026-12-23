@@ -100,6 +100,18 @@ pub enum Error {
     /// hv didn't take the CR8 that a write of the APIC's task priority set.
     #[error("failed to set CR8 to the APIC's task priority")]
     SetCr8(#[source] libhv::Error),
+    /// The state to restore is a stage A VP's, and the partition runs in stage B.
+    #[error(
+        "the state was saved in stage A, with the VMM's APICs, and the partition runs in stage B, \
+         with hv's: restore it with `--hypervisor hv:stage=a`"
+    )]
+    SavedInStageA,
+    /// The state to restore is a stage B VP's, and the partition runs in stage A.
+    #[error(
+        "the state was saved in stage B, with hv's APICs, and the partition runs in stage A, with \
+         the VMM's: restore it with `--hypervisor hv:stage=b`, where hv offers stage B"
+    )]
+    SavedInStageB,
 }
 
 /// The hv backend: an open `/dev/hv`, through which the VMM creates and runs its child

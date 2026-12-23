@@ -13,7 +13,9 @@ use virt::VpIndex;
 use virt::state::StateElement;
 use virt::x86::vp;
 use virt::x86::vp::AccessVpState;
+use virt::x86::vp::VpSavedState;
 use vm_topology::processor::TopologyBuilder;
+use vmcore::save_restore::SavedStateBlob;
 
 // Test: Build a two-VP stage B partition.
 // Expected: hv gets each VP's APIC ID from the topology, in setup.
@@ -96,6 +98,57 @@ async fn saves_and_restores_hvs_apic_and_activity(driver: DefaultDriver) {
         fake.register(id, 0, RegisterName::INTERNAL_ACTIVITY_STATE.0),
         2
     );
+}
+
+// Test: Save the state of a stage A VP and of a stage B one, neither with an armed timer, in the
+//       encoding that a snapshot has, and restore each in both stages.
+// Expected: Only the stage B state has a TSC deadline, which is 0. A state restores in its own
+//       stage. In the other one, the restore fails before it sets anything, and the error says which
+//       stage saved the state: `rip`, which every state has, stays as it was.
+#[async_test]
+async fn restores_a_state_only_in_the_stage_that_saved_it(driver: DefaultDriver) {
+    const SAVED_RIP: u64 = 0x1234;
+    let mut states = Vec::new();
+    for keep_stage_a in [true, false] {
+        let fake = fake_hv_with_stage_b();
+        let (_id, _partition, mut vps) = build_two_vps(&driver, &fake, keep_stage_a).await;
+        let mut processor = vps[0].bind().unwrap();
+        let mut access = processor.access_state(Vtl::Vtl0);
+        let mut registers = access.registers().unwrap();
+        registers.rip = SAVED_RIP;
+        access.set_registers(&registers).unwrap();
+        let encoded = SavedStateBlob::new(access.save_all().unwrap());
+        states.push(encoded.parse::<VpSavedState>().unwrap());
+    }
+    assert_eq!(states[0].tsc_deadline(), None);
+    assert_eq!(
+        states[1].tsc_deadline(),
+        Some(&vp::TscDeadline { value: 0 })
+    );
+
+    for (saved, state) in ["stage A", "stage B"].into_iter().zip(&states) {
+        for (stage, keep_stage_a) in [("stage A", true), ("stage B", false)] {
+            let fake = fake_hv_with_stage_b();
+            let (id, _partition, mut vps) = build_two_vps(&driver, &fake, keep_stage_a).await;
+            let mut processor = vps[0].bind().unwrap();
+            let before = fake.register(id, 0, RegisterName::RIP.0);
+            assert_ne!(before, SAVED_RIP.into());
+            let result = processor.access_state(Vtl::Vtl0).restore_all(state);
+            let rip = fake.register(id, 0, RegisterName::RIP.0);
+            if saved == stage {
+                result.unwrap();
+                assert_eq!(rip, SAVED_RIP.into(), "{saved}'s state in {stage}");
+            } else {
+                let error = result.unwrap_err();
+                let error = std::error::Error::source(&error).unwrap().to_string();
+                assert!(
+                    error.contains(&format!("saved in {saved}")),
+                    "{saved}'s state in {stage}: {error}"
+                );
+                assert_eq!(rip, before, "{saved}'s state in {stage}");
+            }
+        }
+    }
 }
 
 // Test: In a stage B partition, set VP 1's TSC deadline, and read it back.

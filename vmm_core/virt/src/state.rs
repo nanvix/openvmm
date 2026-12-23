@@ -93,9 +93,17 @@ mod macros {
                     Ok(save_state)
                 }
 
+                /// Checks whether the partition can take `state`, before
+                /// `restore_all` sets any of it. A backend whose partitions
+                /// can't all take each other's state overrides it.
+                fn check_restore(&self, _state: &$save_state) -> Result<(), Self::Error> {
+                    Ok(())
+                }
+
                 /// Restore state elements saved in save state.
                 #[allow(unused_variables)]
                 fn restore_all(&mut self, state: &$save_state) -> Result<(), $crate::state::StateError<Self::Error>> {
+                    self.check_restore(state).map_err(|err| $crate::state::StateError{phase: "check restore", err})?;
                     $(
                         if let Some(value) = state.$get.as_ref() {
                             // TODO: assert good or not?
@@ -156,6 +164,15 @@ mod macros {
                 $(
                     #[mesh($field_num)]
                     $get: Option<$ty>,
+                )*
+            }
+
+            impl $save_state {
+                $(
+                    /// Gets the specified state, if the saved state has it.
+                    pub fn $get(&self) -> Option<&$ty> {
+                        self.$get.as_ref()
+                    }
                 )*
             }
         };
