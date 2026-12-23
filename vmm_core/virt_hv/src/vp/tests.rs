@@ -981,18 +981,19 @@ async fn drops_and_warns_of_the_xapic_page_accesses_that_reach_it_in_stage_b(
 }
 
 // Test: In a stage B partition, give hv's APIC of VP 0, in xAPIC mode at FEE0_0000h, a spurious-
-//       interrupt vector register of 1FFh, LVT LINT1 in NMI mode (400h), vector 51h in service,
-//       and a pending NMI, which the state holds in IRR bit 2, with CR8 3. Run VP 0 in 32-bit
-//       protected mode through reads that hv leaves the VMM: `and ecx, [eax+0F0h]`, with ECX
-//       FFFF_FF0Fh, as UEFI's firmware reads the register; `and ecx, [eax]` at LINT1 and at IRR
-//       bits 31:0, with ECX all ones; byte reads (`mov cl, [eax]`) of the TPR, the PPR, and the
-//       SVR's byte 1, with ECX 0; and a 4-byte read at the SVR's byte 2 (`mov ecx, [eax]`), with
-//       ECX all ones. Then the VP triple faults.
+//       interrupt vector register of 1FFh, LVT LINT1 in NMI mode (400h), vectors 31h and 51h in
+//       service, and a pending NMI, which the state holds in IRR bit 2, with CR8 3. Run VP 0 in
+//       32-bit protected mode through reads that hv leaves the VMM: `and ecx, [eax+0F0h]`, with
+//       ECX FFFF_FF0Fh, as UEFI's firmware reads the register; `and ecx, [eax]` at LINT1 and at
+//       IRR bits 31:0, with ECX all ones; byte reads (`mov cl, [eax]`) of the TPR, the PPR, the
+//       PPR again with CR8 6, and the SVR's byte 1, with ECX 0; and a 4-byte read at the SVR's
+//       byte 2 (`mov ecx, [eax]`), with ECX all ones. Then the VP triple faults.
 // Expected: Each read within a register's 4 bytes gets hv's register, as hv's MOV would: the
 //       first `AND` keeps 10Fh of 1FFh, and the others 400h, and 0, since the pending NMI is no
-//       vector; the TPR is CR8's class, 30h, the PPR the in-service vector's class, 50h, which is
-//       higher, and the SVR's byte 1 is 01h. None of them warns. The read that goes past the SVR's
-//       4 bytes gives zeros, with a warning. No read reaches a device.
+//       vector; the TPR is CR8's class, 30h; the PPR is the highest in-service vector's class,
+//       50h, while it's above the TPR's, and then the TPR, 60h; and the SVR's byte 1 is 01h. None
+//       of them warns. The read that goes past the SVR's 4 bytes gives zeros, with a warning. No
+//       read reaches a device.
 #[async_test]
 async fn answers_the_xapic_page_reads_from_hvs_apic_in_stage_b(driver: DefaultDriver) {
     let fake = fake_hv_with_stage_b();
@@ -1007,29 +1008,39 @@ async fn answers_the_xapic_page_reads_from_hvs_apic_in_stage_b(driver: DefaultDr
             apic_lvt_lint1: 0x400,
             ..Default::default()
         };
+        state.apic_isr[1] = 1 << (0x31 - 32);
         state.apic_isr[2] = 1 << (0x51 - 64);
         state.apic_irr[0] = 1 << 2;
         access.vp.set_apic_state(&state).unwrap();
     }
-    // Each read: the instruction, the address that it reads, EAX, ECX before, and ECX after.
-    let reads: [(&[u8], u64, u64, u64, u64); 7] = [
+    // Each read: the instruction, the address that it reads, CR8, EAX, ECX before, and ECX after.
+    let reads: [(&[u8], u64, u64, u64, u64, u64); 8] = [
         (
             &[0x23, 0x88, 0xf0, 0, 0, 0],
             0xfee0_00f0,
+            3,
             0xfee0_0000,
             0xffff_ff0f,
             0x10f,
         ),
-        (&[0x23, 0x08], 0xfee0_0360, 0xfee0_0360, 0xffff_ffff, 0x400),
-        (&[0x23, 0x08], 0xfee0_0200, 0xfee0_0200, 0xffff_ffff, 0),
-        (&[0x8a, 0x08], 0xfee0_0080, 0xfee0_0080, 0, 0x30),
-        (&[0x8a, 0x08], 0xfee0_00a0, 0xfee0_00a0, 0, 0x50),
-        (&[0x8a, 0x08], 0xfee0_00f1, 0xfee0_00f1, 0, 0x01),
-        (&[0x8b, 0x08], 0xfee0_00f2, 0xfee0_00f2, 0xffff_ffff, 0),
+        (
+            &[0x23, 0x08],
+            0xfee0_0360,
+            3,
+            0xfee0_0360,
+            0xffff_ffff,
+            0x400,
+        ),
+        (&[0x23, 0x08], 0xfee0_0200, 3, 0xfee0_0200, 0xffff_ffff, 0),
+        (&[0x8a, 0x08], 0xfee0_0080, 3, 0xfee0_0080, 0, 0x30),
+        (&[0x8a, 0x08], 0xfee0_00a0, 3, 0xfee0_00a0, 0, 0x50),
+        (&[0x8a, 0x08], 0xfee0_00a0, 6, 0xfee0_00a0, 0, 0x60),
+        (&[0x8a, 0x08], 0xfee0_00f1, 6, 0xfee0_00f1, 0, 0x01),
+        (&[0x8b, 0x08], 0xfee0_00f2, 6, 0xfee0_00f2, 0xffff_ffff, 0),
     ];
     let mut rip = 0x1000;
     let mut expected = None;
-    for (bytes, address, eax, ecx, after) in reads {
+    for (bytes, address, cr8, eax, ecx, after) in reads {
         let read = memory(AccessType::READ, rip, address, bytes);
         fake.on_run(id, 0, move |run| {
             if let Some(ecx) = expected {
@@ -1039,6 +1050,7 @@ async fn answers_the_xapic_page_reads_from_hvs_apic_in_stage_b(driver: DefaultDr
                 run.registers.rip = rip;
             }
             assert_eq!(run.registers.rip, rip);
+            run.registers.cr8 = cr8;
             run.registers.gp[Gp::RAX as usize] = eax;
             run.registers.gp[Gp::RCX as usize] = ecx;
             *run.message = read;
