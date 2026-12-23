@@ -884,14 +884,16 @@ impl VpAccess<'_> {
 
     /// The APIC's registers.
     pub(crate) fn save_apic(&mut self) -> vp::Apic {
-        self.apic.apic.save()
+        let state = &mut *self.apic;
+        state.apic.save(state.vmtime.now())
     }
 
     /// Sets the APIC's registers.
     pub(crate) fn restore_apic(&mut self, value: &vp::Apic) -> Result<(), Error> {
-        self.apic
+        let state = &mut *self.apic;
+        state
             .apic
-            .restore(value)
+            .restore(value, state.vmtime.now())
             .map_err(Error::InvalidApicBase)
     }
 }
