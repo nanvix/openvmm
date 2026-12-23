@@ -8,6 +8,7 @@ use crate::apic::HV_EVENTS;
 use crate::apic::PicPorts;
 use crate::apic::Pics;
 use crate::apic::Posted;
+use crate::apic::debug_pending;
 use crate::msr::MsrFault;
 use crate::tests::Pic;
 use crate::tests::build;
@@ -370,6 +371,25 @@ fn hlt_with(rflags: u64, cr8: u8) -> Message {
     message(MessageType::X64_HALT, header)
 }
 
+// Test: Ask for each breakpoint with each of DR7's enable bits set on its own, and for a single step
+//       with none of them set.
+// Expected: hv delivers breakpoint n only with bit 2n or 2n + 1, its local and its global enable,
+//       and the single step always.
+#[test]
+fn hv_delivers_a_single_step_and_the_breakpoints_that_dr7_enables() {
+    for enable in 0..8 {
+        for breakpoint in 0..4 {
+            let delivered = debug_pending(1 << breakpoint, 1 << enable);
+            assert_eq!(
+                delivered,
+                enable / 2 == breakpoint,
+                "breakpoint {breakpoint}, DR7's bit {enable}"
+            );
+        }
+    }
+    assert!(debug_pending(PendingDebugException::SINGLE_STEP, 0));
+}
+
 // Test: Halt a VP with interrupts off while a debug exception is pending in hv: the single step
 //       over the HLT, with RFLAGS.TF set, a breakpoint that DR7 enables, or one that it doesn't,
 //       with another enabled. Then scan.
@@ -378,12 +398,12 @@ fn hlt_with(rflags: u64, cr8: u8) -> Message {
 #[async_test]
 async fn a_debug_exception_keeps_hlt_from_halting(driver: DefaultDriver) {
     const TF: u64 = 1 << 8;
-    // Breakpoint 1's local enable.
-    const L1: u64 = 1 << 2;
+    // Breakpoint 3's global enable, the last of the enable bits.
+    const G3: u64 = 1 << 7;
     let cases = [
         (IF_OFF | TF, 0, PendingDebugException::SINGLE_STEP, false),
-        (IF_OFF, L1, 1 << 1, false),
-        (IF_OFF, L1, 1 << 0, true),
+        (IF_OFF, G3, 1 << 3, false),
+        (IF_OFF, G3, 1 << 0, true),
     ];
     for (rflags, dr7, debug, waits) in cases {
         let (_partition, mut binder) = one_vp(&driver).await;
@@ -1132,13 +1152,13 @@ async fn gives_hv_the_pics_extint_whatever_cr8_is(driver: DefaultDriver) {
 // Test: Leave hv each exception that it may hold for a halted VP, with CR8 at the class of the PIC's
 //       vector: a single step, as a HLT under RFLAGS.TF leaves it, and an exception that an exit's
 //       handler raised. Have the PIC raise its ExtINT, and scan. Then have hv deliver the exception,
-//       but keep a breakpoint that DR7 doesn't enable, and open the interrupt window, as the next
-//       exit shows, and scan again.
+//       but keep a breakpoint that DR7 doesn't enable; halt the VP with interrupts off, and scan;
+//       and turn interrupts on, and scan again.
 // Expected: with the interrupt as the pending interruption too, hv would lose the single step, and
 //       refuse to run the VP with the other exception. So the first scan leaves the interrupt in
 //       the PIC, asks hv for an interrupt window (class 0), and dispatches the VP, which the
-//       exception wakes. The second scan gives hv the interrupt, since the window says that hv
-//       won't deliver what's still pending.
+//       exception wakes. hv delivers nothing for the breakpoint, so the second scan leaves the VP
+//       halted, and the third gives hv the interrupt.
 #[async_test]
 async fn the_pics_extint_waits_for_an_exception_that_hv_holds(driver: DefaultDriver) {
     let holds: [fn(&mut VpAccess<'_>); 2] = [
@@ -1176,8 +1196,10 @@ async fn the_pics_extint_waits_for_an_exception_that_hv_holds(driver: DefaultDri
             .set_registers(&[exception, debug], &[0, breakpoint_0])
             .unwrap();
         let registers = &mut processor.vp.run_page().registers;
-        (registers.rflags, registers.cr8) = (IF_ON, 3);
-        processor.apic.open_window();
+        (registers.rflags, registers.cr8) = (IF_OFF, 3);
+        processor.halt(IF_OFF.into(), 3).unwrap();
+        assert!(scan(&mut processor, &pic).is_pending());
+        processor.vp.run_page().registers.rflags = IF_ON;
         assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
         assert_eq!(pending_interruption(&mut processor), interrupt(0x30));
     }
