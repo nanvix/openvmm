@@ -674,11 +674,11 @@ fn save(binder: &mut HvProcessorBinder) -> VpSavedState {
 }
 
 // Test: In stage A, start VP 1 with INIT and SIPI. Then send it an NMI, and have VP 0 send it an
-//       INIT, and then a SIPI for page 10h, and save VP 1 after each. VP 1 never scans its APIC for
-//       them, as when the VM stops just before.
-// Expected: Each saved state has the effect of what was asked: the NMI pending; VP 1 waiting for a
-//       SIPI with INIT's CS, without the NMI, which the INIT drops; and VP 1 running at the SIPI's
-//       page, 1000:0000.
+//       INIT, and then a SIPI for page 10h, and save VP 1 after each, twice after the NMI. VP 1
+//       never scans its APIC for them, as when the VM stops just before.
+// Expected: Each saved state has the effect of what was asked: the NMI pending, both times; VP 1
+//       waiting for a SIPI with INIT's CS, without the NMI, which the INIT drops; and VP 1 running
+//       at the SIPI's page, 1000:0000.
 #[async_test]
 async fn a_saved_state_has_what_the_vp_hasnt_scanned(driver: DefaultDriver) {
     let (partition, mut binders) = vps(&driver, 2).await;
@@ -698,22 +698,62 @@ async fn a_saved_state_has_what_the_vp_hasnt_scanned(driver: DefaultDriver) {
         data: 0x400,
     };
     partition.request_msi(Vtl::Vtl0, nmi);
-    let after_nmi = save(ap);
-    send_ipi(&mut bsp.access(), apic_id, init());
-    let after_init = save(ap);
-    send_ipi(&mut bsp.access(), apic_id, sipi(0x10));
-    let after_sipi = save(ap);
-    let saved = [after_nmi, after_init, after_sipi].map(|state| {
+    let mut states = vec![save(ap), save(ap)];
+    for ipi in [init(), sipi(0x10)] {
+        send_ipi(&mut bsp.access(), apic_id, ipi);
+        states.push(save(ap));
+    }
+    let saved = states.iter().map(|state| {
         let activity = state.activity().unwrap();
         let cs = state.registers().unwrap().cs.selector;
         (activity.mp_state, activity.nmi_pending, cs)
     });
+    let nmi_waits = (vp::MpState::Running, true, 0x9a00);
     let expected = [
-        (vp::MpState::Running, true, 0x9a00),
+        nmi_waits,
+        nmi_waits,
         (vp::MpState::WaitForSipi, false, 0xf000),
         (vp::MpState::Running, false, 0x1000),
     ];
-    assert_eq!(saved, expected);
+    assert_eq!(saved.collect::<Vec<_>>(), expected);
+}
+
+// Test: In stage A, save a VP: VP 0 with LINT0 in ExtINT mode, then with that masked, then with it in
+//       fixed mode, and VP 1 in ExtINT mode. Restore each in another partition. As in a VM's
+//       restore, the PIC comes first, and pulses VP 0's LINT0, which is still masked then.
+// Expected: only VP 0 in ExtINT mode, unmasked, asks the PIC for its interrupt afterwards, and its
+//       scan injects it: the PIC's line goes to VP 0 only.
+#[async_test]
+async fn asks_a_restored_pic_for_its_interrupt(driver: DefaultDriver) {
+    let cases = [
+        (0, 0x700, true),
+        (0, 0x1_0700, false),
+        (0, 0x30, false),
+        (1, 0x700, false),
+    ];
+    for (vp, lint0, asks) in cases {
+        let (_partition, mut binders) = vps(&driver, 2).await;
+        let mut processor = binders[vp].access();
+        for (offset, value) in [(0xf0, 0x1ff_u32), (0x350, lint0)] {
+            processor.apic_write(&Pic::default(), 0xfee0_0000 + offset, &value.to_le_bytes());
+        }
+        drop(processor);
+        let state = save(&mut binders[vp]);
+
+        let (partition, mut binders) = vps(&driver, 2).await;
+        partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
+        let mut processor = binders[vp].access();
+        processor.restore_all(&state).unwrap();
+        let asked = processor.apic.extint_pending;
+        assert_eq!(asked, asks, "VP {vp}, LINT0 {lint0:#x}");
+        if asks {
+            processor.vp.run_page().registers.rflags = IF_ON;
+            let pic = Pic::with_vector(0x20);
+            assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
+            let injection = processor.vp.run_page().control.injection;
+            assert_eq!(injection, interrupt(0x20));
+        }
+    }
 }
 
 // Test: Read VP 0's spurious-interrupt register and APIC base MSR, switch the APIC to x2APIC mode

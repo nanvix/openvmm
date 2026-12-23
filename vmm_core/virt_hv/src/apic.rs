@@ -81,6 +81,8 @@ use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeAccess;
 use x86defs::RFlags;
 use x86defs::apic::ApicRegister;
+use x86defs::apic::DeliveryMode;
+use x86defs::apic::Lvt;
 
 /// CS's index in the register page's segments.
 const CS: usize = 1;
@@ -903,13 +905,19 @@ impl VpAccess<'_> {
         state.apic.save(state.vmtime.now())
     }
 
-    /// Sets the APIC's registers.
+    /// Sets the APIC's registers. The PIC is restored before the VPs, so if it pulses the BSP's
+    /// LINT0 for an interrupt that waits there, that entry is still masked, and the pulse is lost.
+    /// So if the restored entry takes the PIC's interrupts, the next scan asks the PIC for one,
+    /// which gives none if none waits.
     pub(crate) fn restore_apic(&mut self, value: &vp::Apic) -> Result<(), Error> {
         let state = &mut *self.apic;
-        state
-            .apic
-            .restore(value, state.vmtime.now())
-            .map_err(Error::InvalidApicBase)
+        let restored = state.apic.restore(value, state.vmtime.now());
+        restored.map_err(Error::InvalidApicBase)?;
+        let lint0 = Lvt::from(value.registers().lvt_lint0);
+        state.extint_pending |= state.vp_info.base.is_bsp()
+            && !lint0.masked()
+            && lint0.delivery_mode() == DeliveryMode::EXTINT.0;
+        Ok(())
     }
 }
 
