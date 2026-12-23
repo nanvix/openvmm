@@ -862,6 +862,43 @@ async fn starts_an_ap_with_init_and_sipi(driver: DefaultDriver) {
     assert!(!page.control.injection.is_pending());
 }
 
+// Test: In stage A, start VP 1, and have it enable its APIC. Send it an interrupt, and before its next
+//       scan, have VP 0 send it an INIT and a SIPI for page 10h. Then send VP 0 an interrupt and an
+//       INIT, which starts it without a SIPI, before its next scan.
+// Expected: neither scan gives its VP the interrupt, which the INIT drops with the rest of the APIC's
+//       state, and VP 1 starts at 1000:0000.
+#[async_test]
+async fn an_init_drops_the_interrupt_that_the_same_scan_found(driver: DefaultDriver) {
+    let (partition, mut binders) = vps(&driver, 2).await;
+    let [bsp, ap] = &mut binders[..] else {
+        panic!("two VPs expected");
+    };
+    let (mut bsp, mut ap) = (bsp.access(), ap.access());
+    let apic_id = ap.apic.vp_info.apic_id;
+    send_ipi(&mut bsp, apic_id, init());
+    send_ipi(&mut bsp, apic_id, sipi(0x9a));
+    let started = scan(&mut ap, &Pic::default());
+    assert!(matches!(started, Poll::Ready(Ok(()))));
+    ap.apic_write(&Pic::default(), 0xfee0_00f0, &0x1ff_u32.to_le_bytes());
+
+    let mut to_ap = msi(0x30);
+    to_ap.address |= u64::from(apic_id) << 12;
+    partition.request_msi(Vtl::Vtl0, to_ap);
+    send_ipi(&mut bsp, apic_id, init());
+    send_ipi(&mut bsp, apic_id, sipi(0x10));
+    let started = scan(&mut ap, &Pic::default());
+    assert!(matches!(started, Poll::Ready(Ok(()))));
+    let page = ap.vp.run_page();
+    assert_eq!(page.registers.segments[1].selector, 0x1000);
+    assert!(!page.control.injection.is_pending());
+
+    partition.request_msi(Vtl::Vtl0, msi(0x30));
+    send_ipi(&mut ap, 0, init());
+    let started = scan(&mut bsp, &Pic::default());
+    assert!(matches!(started, Poll::Ready(Ok(()))));
+    assert!(!bsp.vp.run_page().control.injection.is_pending());
+}
+
 /// A segment register.
 fn segment(base: u64, limit: u32, selector: u16, attributes: u16) -> SegmentRegister {
     SegmentRegister {

@@ -472,6 +472,8 @@ impl VpAccess<'_> {
             if let Err(error) = self.take_requests(&work) {
                 return Poll::Ready(Err(dev.fatal_error(error.into())));
             }
+            // An INIT has just dropped the interrupt that the APIC's scan found before it.
+            let interrupt = work.interrupt.filter(|_| !work.init);
 
             let state = &mut *self.apic;
             // With CR8 raised, the PIC's interrupt may have to be the VP's pending interruption, which
@@ -576,7 +578,7 @@ impl VpAccess<'_> {
                         state.halted &= !exception_waits;
                     }
                 }
-                if let Some(vector) = work.interrupt {
+                if let Some(vector) = interrupt {
                     let class = vector >> 4;
                     let can_take = can_interrupt && interrupts_on;
                     // An interrupt that only RFLAGS.IF or the interrupt shadow holds back is
@@ -969,6 +971,17 @@ impl VpAccess<'_> {
             // The save had the VP take an INIT or a SIPI first (`flush_async_requests`).
             (mp_state, nmi_pending, Default::default())
         };
+        let nmi = low & HeldEvents::NMI != 0;
+        let vectors: Vec<u8> = interrupts(undelivered.unwrap_or_default()).collect();
+        if nmi || !vectors.is_empty() || latched != Default::default() {
+            tracing::debug!(
+                vp = self.vp_index().index(),
+                nmi,
+                ?vectors,
+                ?latched,
+                "the VP's saved state has events that waited in hv"
+            );
+        }
         Ok(vp::Activity {
             mp_state,
             nmi_pending,
