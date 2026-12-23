@@ -106,12 +106,12 @@ fn verw_clears(tsa: &str) -> bool {
 }
 
 /// Whether the root's Linux says, in `srso`, that IBPB also drops the predicted types of branches.
-/// On a processor with AMD's fix, it names its default mitigation, the safe returns, and nothing
-/// more. Without the fix, it takes them too, but adds "no microcode", in words that differ between
-/// versions, so only the exact line counts. A root whose administrator asked for another mitigation
-/// doesn't say.
+/// With AMD's fix, it takes the safe returns by default, or IBPB at each entry to the kernel if its
+/// command line asks for that, and says so in one of these lines. Without the fix, it takes the
+/// safe returns too, but adds "no microcode", in words that differ between versions, so only the
+/// exact lines count. The rarer mitigations that need the fix don't.
 fn ibpb_drops_types(srso: &str) -> bool {
-    srso.trim_end() == "Mitigation: Safe RET"
+    matches!(srso.trim_end(), "Mitigation: Safe RET" | "Mitigation: IBPB")
 }
 
 /// Leaf 8000_0021h for a child, given `native`, the root's CPUID, and `vulnerability`, what its

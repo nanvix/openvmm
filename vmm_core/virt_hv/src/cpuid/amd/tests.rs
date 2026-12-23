@@ -126,19 +126,20 @@ fn with_leaf(mut table: Vec<CpuidEntry>, [eax, ecx]: [u32; 2]) -> Vec<CpuidEntry
 // Test: Build a child of a root on each of AMD's families. Zen 3 to Zen 6 have the leaf 8000_0021h
 //       that AMD's processor references list for family 19h, models 01h and 11h, and family 1Ah,
 //       models 02h and C0h, less the bits that hv hides from the root, before and after AMD's fixes
-//       for TSA and SRSO. Zen 1 and Zen 2 don't have the leaf: take a model of each and Zen 2's
-//       A0h, all on AMD's list of those whose IBPB drops the predicted types of branches, its 90h,
-//       which isn't, one without IBPB, and one under an older KVM, which gives the leaf without a
-//       word on either attack. Then take a processor that neither attack affects, and roots that
-//       hide the leaf, on Zen 3 and Zen 5.
+//       for TSA and SRSO. The older ones don't have the leaf: take family 16h, model 30h, a model
+//       each of Zen 1 and Zen 2, and Zen 2's A0h, the last three on AMD's list of those whose IBPB
+//       drops the predicted types of branches, Zen 2's 90h, which isn't, one without IBPB, and one
+//       under an older KVM, which gives the leaf without a word on either attack. Then take a
+//       processor that neither attack affects, and roots that hide the leaf, on Zen 3 and Zen 5.
 // Expected: the child gets the facts that its root's CPUID reports. It also gets VERW_CLEAR and
 //       IBPB_BRTYPE on Zen 3 and Zen 4 where its root's Linux found the fixes, and what AMD's lists
-//       say on Zen 1 and Zen 2 without the leaf. Everything else in its CPUID stays as without the
+//       say on the older ones without the leaf. Everything else in its CPUID stays as without the
 //       leaf. Past 8000_0008h, that's only the topology's leaf 8000_001Eh, with two threads per
 //       core. On Zen 6, the child doesn't learn whether TSA-FILL affects the processor: the
 //       reference, from before that attack was public, reserves the bit.
 #[async_test]
 async fn gives_a_child_the_facts_about_its_roots_processor(driver: DefaultDriver) {
+    const FAMILY_16H: CpuidFn = root::<0x0073_0f01, 0x8000_001e, ALL, ALL>;
     const ZEN_1: CpuidFn = root::<0x0080_0f12, 0x8000_001f, ALL, ALL>;
     const ZEN_2: CpuidFn = root::<0x0083_0f10, 0x8000_0020, ALL, ALL>;
     const ZEN_2_A0H: CpuidFn = root::<0x008a_0f00, 0x8000_0020, ALL, ALL>;
@@ -169,7 +170,8 @@ async fn gives_a_child_the_facts_about_its_roots_processor(driver: DefaultDriver
     };
 
     type Case = (CpuidFn, VulnerabilityFn, Option<[u32; 2]>);
-    let cases: [Case; 18] = [
+    let cases: [Case; 19] = [
+        (FAMILY_16H, |_| None, Some([0, 0x86])),
         (ZEN_1, NO_TSA, Some([0x1000_0000, 0x86])),
         (ZEN_2, NO_TSA, Some([0x1000_0000, 0x86])),
         (ZEN_2_A0H, NO_TSA, Some([0x1000_0000, 0x86])),
@@ -303,12 +305,13 @@ fn takes_verw_clear_from_linuxs_mitigations() {
 }
 
 // Test: Take each state that Linux 6.18 gives for SRSO, those that Linux 6.6 gives for the safe
-//       returns, with and without AMD's fix, two with a detail that a later Linux could add, and an
-//       empty one.
-// Expected: the root has the fix only where Linux 6.18 mitigates SRSO by the safe returns, and says
-//       nothing more.
+//       returns, with and without AMD's fix, three with a detail that a later Linux could add, and
+//       an empty one.
+// Expected: the root has the fix only where Linux 6.18 mitigates SRSO by the safe returns or by
+//       IBPB at each entry to the kernel, and says nothing more.
 #[test]
-fn takes_ibpb_brtype_from_linuxs_safe_returns() {
+fn takes_ibpb_brtype_from_linuxs_mitigations() {
+    let fixed = ["Mitigation: Safe RET\n", "Mitigation: IBPB\n"];
     let says_nothing = [
         "Not affected\n",
         "Vulnerable\n",
@@ -316,7 +319,6 @@ fn takes_ibpb_brtype_from_linuxs_safe_returns() {
         "Vulnerable: Safe RET, no microcode\n",
         "Vulnerable: Microcode, no safe RET\n",
         "Mitigation: SMT disabled\n",
-        "Mitigation: IBPB\n",
         "Mitigation: IBPB on VMEXIT only\n",
         "Mitigation: IBPB on context switch\n",
         "Mitigation: Reduced Speculation\n",
@@ -324,8 +326,9 @@ fn takes_ibpb_brtype_from_linuxs_safe_returns() {
         "Mitigation: safe RET, no microcode\n",
         "Mitigation: Safe RET, no microcode\n",
         "Mitigation: Safe RET; no microcode\n",
+        "Mitigation: IBPB, no microcode\n",
         "",
     ];
-    assert!(ibpb_drops_types("Mitigation: Safe RET\n"));
+    assert_eq!(fixed.map(ibpb_drops_types), [true; 2]);
     assert_eq!(says_nothing.map(ibpb_drops_types), [false; 15]);
 }
