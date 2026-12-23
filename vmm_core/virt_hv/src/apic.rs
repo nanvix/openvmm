@@ -22,12 +22,15 @@
 //! So an exit says that the interrupt is delivered only if CR8 is below its class too, and a HLT
 //! halts the VP if CR8 isn't, as it halts the CPU.
 //!
-//! Two departures from a real APIC remain, for the stretch that hv holds the posted interrupt. An
-//! interrupt that arrives meanwhile, even of a higher class, waits for its window while IF or the
-//! shadow holds both back, so hv delivers the posted one first. And the guest sees the posted
-//! interrupt in service before it takes it: an EOI that the guest sends then, as Linux's
-//! `setup_local_APIC` does for stale ISR bits, ends it early, so the scan takes it as delivered,
-//! while hv may still hold it.
+//! Three departures from a real APIC remain, for the stretch that hv holds the posted interrupt:
+//! - An interrupt that arrives meanwhile, even of a higher class, waits for its window while IF,
+//!   the shadow or CR8 holds both back, so hv delivers the posted one first.
+//! - The guest sees the posted interrupt in service before it takes it: an EOI that the guest sends
+//!   then, as Linux's `setup_local_APIC` does for stale ISR bits, ends it early, so the scan takes
+//!   it as delivered, while hv may still hold it.
+//! - hv knows CR8, but not what's in service. If the guest takes a higher interrupt while CR8 holds
+//!   the posted one back, and that one's handler lowers CR8 below the posted one's class before its
+//!   EOI, hv delivers the posted one inside that handler, rather than after its EOI.
 //!
 //! The TPR doesn't mask the PIC's interrupt, but hv takes the run page's interrupt for a fixed one,
 //! which it may hold back for CR8. So a PIC vector that CR8 would hold back goes to hv as the VP's
@@ -126,7 +129,8 @@ pub(crate) struct ApicState {
     startup_suspend: bool,
     nmi_pending: bool,
     extint_pending: bool,
-    /// Stage B: hv reported the interrupt window open, at which the PIC's interrupt can go in.
+    /// hv reported the interrupt window open, at which the PIC's interrupt can go in: in stage B,
+    /// hv's APIC accepts it, and in stage A, no exception waits in hv.
     window_open: bool,
     /// The PIC interrupt that the scan dropped, which the run loop then ends in the PIC.
     dropped_pic: Option<DroppedPicInterrupt>,
@@ -249,7 +253,7 @@ impl ApicState {
         }
     }
 
-    /// Notes that hv's interrupt window opened, which in stage B lets the PIC's interrupt in.
+    /// Notes that hv's interrupt window opened, which lets the PIC's interrupt in.
     pub(crate) fn open_window(&mut self) {
         self.window_open = true;
     }

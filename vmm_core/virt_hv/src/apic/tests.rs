@@ -4,6 +4,7 @@
 use crate::Error;
 use crate::HvPartition;
 use crate::HvProcessorBinder;
+use crate::apic::HV_EVENTS;
 use crate::apic::PicPorts;
 use crate::apic::Pics;
 use crate::apic::Posted;
@@ -995,42 +996,55 @@ async fn gives_hv_the_pics_extint_whatever_cr8_is(driver: DefaultDriver) {
     }
 }
 
-// Test: Halt a VP with CR8 at the class of the PIC's vector and a single step pending in hv, as a
-//       HLT under RFLAGS.TF leaves it; have the PIC raise its ExtINT, and scan. Then have hv
-//       deliver the trap and open the interrupt window, as the next exit shows, and scan again.
-// Expected: the pending interruption would lose the trap, so the first scan leaves the interrupt in
-//       the PIC, asks hv for an interrupt window (class 0), and dispatches the VP, which the trap
-//       wakes. The second scan gives hv the interrupt.
+// Test: Leave hv each exception that it may hold for a halted VP, with CR8 at the class of the PIC's
+//       vector: a single step, as a HLT under RFLAGS.TF leaves it, and an exception that an exit's
+//       handler raised. Have the PIC raise its ExtINT, and scan. Then have hv deliver the exception
+//       and open the interrupt window, as the next exit shows, and scan again.
+// Expected: with the interrupt as the pending interruption too, hv would lose the single step, and
+//       refuse to run the VP with the other exception. So the first scan leaves the interrupt in
+//       the PIC, asks hv for an interrupt window (class 0), and dispatches the VP, which the
+//       exception wakes. The second scan gives hv the interrupt.
 #[async_test]
-async fn the_pics_extint_waits_for_a_trap_that_hv_holds(driver: DefaultDriver) {
-    let (partition, mut binder) = one_vp(&driver).await;
-    let mut processor = binder.access();
-    let lint0 = 0x700_u32.to_le_bytes();
-    processor.apic_write(&Pic::default(), 0xfee0_0350, &lint0);
-    let pic = Pic::with_vector(0x30);
-    let debug = [RegisterName::PENDING_DEBUG_EXCEPTION];
-    let single_step = PendingDebugException::SINGLE_STEP.into();
+async fn the_pics_extint_waits_for_an_exception_that_hv_holds(driver: DefaultDriver) {
+    let holds: [fn(&mut VpAccess<'_>); 2] = [
+        |processor| {
+            let name = [RegisterName::PENDING_DEBUG_EXCEPTION];
+            let single_step = PendingDebugException::SINGLE_STEP.into();
+            processor.vp.set_registers(&name, &[single_step]).unwrap();
+        },
+        |processor| processor.inject_exception(13, Some(0)).unwrap(),
+    ];
+    for hold in holds {
+        let (partition, mut binder) = one_vp(&driver).await;
+        let mut processor = binder.access();
+        let lint0 = 0x700_u32.to_le_bytes();
+        processor.apic_write(&Pic::default(), 0xfee0_0350, &lint0);
+        let pic = Pic::with_vector(0x30);
 
-    processor.vp.set_registers(&debug, &[single_step]).unwrap();
-    let registers = &mut processor.vp.run_page().registers;
-    (registers.rflags, registers.cr8) = (IF_ON, 3);
-    processor.apic.halt(true, 3);
-    partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
-    assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
-    let control = processor.vp.run_page().control;
-    assert!(!control.injection.is_pending());
-    assert_eq!(
-        (control.interrupt_window, control.interrupt_priority),
-        (1, 0)
-    );
-    assert!(!pending_interruption(&mut processor).is_pending());
+        hold(&mut processor);
+        let registers = &mut processor.vp.run_page().registers;
+        (registers.rflags, registers.cr8) = (IF_ON, 3);
+        processor.apic.halt(true, 3);
+        partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
+        assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
+        let control = processor.vp.run_page().control;
+        assert!(!control.injection.is_pending());
+        assert_eq!(
+            (control.interrupt_window, control.interrupt_priority),
+            (1, 0)
+        );
+        assert!(!pending_interruption(&mut processor).is_pending());
 
-    processor.vp.set_registers(&debug, &[0]).unwrap();
-    let registers = &mut processor.vp.run_page().registers;
-    (registers.rflags, registers.cr8) = (IF_ON, 3);
-    processor.apic.open_window();
-    assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
-    assert_eq!(pending_interruption(&mut processor), interrupt(0x30));
+        let [_, exception, debug] = HV_EVENTS;
+        (processor.vp)
+            .set_registers(&[exception, debug], &[0, 0])
+            .unwrap();
+        let registers = &mut processor.vp.run_page().registers;
+        (registers.rflags, registers.cr8) = (IF_ON, 3);
+        processor.apic.open_window();
+        assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
+        assert_eq!(pending_interruption(&mut processor), interrupt(0x30));
+    }
 }
 
 // Test: In a stage B partition, scan its AP, which hv holds until its SIPI.

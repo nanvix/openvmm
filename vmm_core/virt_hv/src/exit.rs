@@ -194,8 +194,9 @@ impl VpAccess<'_> {
         _dev: &impl CpuIo,
         _exit: &InterruptionDeliverable,
     ) -> Result<(), VpHaltReason> {
-        // The next scan injects the event that waited for the window. In stage B, the window
-        // also says that the VP's APIC, which is hv's, accepts the PIC's interrupt.
+        // The next scan injects the event that waited for the window. The window also lets the
+        // PIC's interrupt in: in stage B, the VP's APIC, which is hv's, accepts it, and in stage A,
+        // no exception waits in hv.
         self.apic.open_window();
         Ok(())
     }
