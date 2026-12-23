@@ -367,6 +367,14 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             .x2apic_capable(caps.x2apic)
             .hyperv_enlightenments(hv1)
             .build();
+        // In stage A, the timer counts at the APICs' rate, which leaf 15h gives as the crystal's.
+        // The capabilities don't read that leaf. Stage B's timer is hv's, which has only
+        // TSC-deadline mode for now, so its leaf stays the root's.
+        let cpuid = if self.stage_b {
+            cpuid
+        } else {
+            cpuid::with_apic_crystal(cpuid, apics.frequency(), self.info.tsc_frequency)
+        };
         if fast_paths != FastPaths::default() {
             fast_path::set_msr_policy(&self.partition, fast_paths)?;
             fast_path::set_hypercall_policy(&self.partition, fast_paths)?;
