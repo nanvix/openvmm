@@ -88,11 +88,18 @@ impl vp::AccessVpState for VpAccess<'_> {
     // modes that it found when it booted, and each stage's APIC lacks the other's. The TSC deadline
     // tells which stage that was, since the CPUID policy reports TSC-deadline mode to every stage B
     // child and to no stage A one (`cpuid::policy`).
+    //
+    // An INIT or a SIPI that waited for the VP needs an hv that takes it: without it, a CPU that
+    // the guest was just starting could be missing after the restore.
     fn check_restore(&self, state: &vp::VpSavedState) -> Result<(), Error> {
         match (state.tsc_deadline().is_some(), self.partition.stage_b) {
-            (true, false) => Err(Error::SavedInStageB),
-            (false, true) => Err(Error::SavedInStageA),
-            (true, true) | (false, false) => Ok(()),
+            (true, false) => return Err(Error::SavedInStageB),
+            (false, true) => return Err(Error::SavedInStageA),
+            (true, true) | (false, false) => {}
+        }
+        match state.activity() {
+            Some(activity) => self.check_latched(activity.latched),
+            None => Ok(()),
         }
     }
 

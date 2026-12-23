@@ -374,6 +374,24 @@ pub struct Activity {
     pub pending_event: Option<PendingEvent>,
     #[mesh(6)]
     pub pending_interruption: Option<PendingInterruption>,
+    /// What the hypervisor's own APIC holds for the VP until it next runs.
+    /// Backends that can't read and write that leave it empty.
+    // Only nanvix/openvmm has this field, so its number is far from those that
+    // microsoft/openvmm may take next.
+    #[mesh(100)]
+    pub latched: LatchedInitSipi,
+}
+
+/// An INIT and a SIPI that a VP takes when it next runs, the INIT first.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Protobuf, Inspect, Default)]
+#[mesh(package = "virt.x86")]
+pub struct LatchedInitSipi {
+    #[mesh(1)]
+    pub init: bool,
+    /// The SIPI's vector.
+    #[mesh(2)]
+    #[inspect(hex)]
+    pub sipi: Option<u8>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Protobuf, Inspect, Default)]
@@ -391,7 +409,7 @@ pub enum MpState {
 }
 
 // N.B. This does not include the NMI pending bit, which must be get/set via the
-//      APIC page.
+//      APIC page, nor the latched INIT and SIPI.
 impl HvRegisterState<HvX64RegisterName, 4> for Activity {
     fn names(&self) -> &'static [HvX64RegisterName; 4] {
         &[
@@ -542,6 +560,7 @@ impl HvRegisterState<HvX64RegisterName, 4> for Activity {
             interrupt_shadow: interrupt_state.interrupt_shadow(),
             pending_event,
             pending_interruption,
+            latched: LatchedInitSipi::default(),
         };
     }
 }
@@ -566,6 +585,7 @@ impl StateElement<X86PartitionCapabilities, X86VpInfo> for Activity {
             interrupt_shadow: false,
             pending_event: None,
             pending_interruption: None,
+            latched: LatchedInitSipi::default(),
         }
     }
 }
@@ -2233,6 +2253,7 @@ mod tests {
                     parameter: 0xdead_b000,
                 }),
                 pending_interruption: Some(PendingInterruption::Interrupt { vector: 0x30 }),
+                ..Default::default()
             },
             Activity {
                 mp_state: MpState::WaitForSipi,
@@ -2241,6 +2262,7 @@ mod tests {
                 interrupt_shadow: true,
                 pending_event: Some(PendingEvent::ExtInt { vector: 0x21 }),
                 pending_interruption: Some(PendingInterruption::Nmi),
+                ..Default::default()
             },
             Activity {
                 mp_state: MpState::Idle,
@@ -2256,6 +2278,7 @@ mod tests {
                     vector: 13,
                     error_code: Some(0),
                 }),
+                ..Default::default()
             },
             Activity {
                 mp_state: MpState::Running,
@@ -2267,6 +2290,7 @@ mod tests {
                     vector: 6,
                     error_code: None,
                 }),
+                ..Default::default()
             },
         ] {
             assert_eq!(round_trip(&activity), activity);
@@ -2277,6 +2301,48 @@ mod tests {
             ..Default::default()
         };
         assert!(!round_trip(&with_nmi).nmi_pending);
+    }
+
+    // Test: Encode an activity as it was before it had `latched`, and decode it.
+    // Expected: The other fields have their values, and `latched` is empty.
+    #[test]
+    fn activity_decodes_from_before_it_had_latched() {
+        #[derive(Protobuf)]
+        #[mesh(package = "virt.x86")]
+        struct Before {
+            #[mesh(1)]
+            mp_state: MpState,
+            #[mesh(2)]
+            nmi_pending: bool,
+            #[mesh(3)]
+            nmi_masked: bool,
+            #[mesh(4)]
+            interrupt_shadow: bool,
+            #[mesh(5)]
+            pending_event: Option<PendingEvent>,
+            #[mesh(6)]
+            pending_interruption: Option<PendingInterruption>,
+        }
+
+        let encoded = mesh_protobuf::encode(Before {
+            mp_state: MpState::Halted,
+            nmi_pending: true,
+            nmi_masked: false,
+            interrupt_shadow: true,
+            pending_event: None,
+            pending_interruption: Some(PendingInterruption::Nmi),
+        });
+        let expected = Activity {
+            mp_state: MpState::Halted,
+            nmi_pending: true,
+            interrupt_shadow: true,
+            pending_interruption: Some(PendingInterruption::Nmi),
+            ..Default::default()
+        };
+        assert_eq!(
+            mesh_protobuf::decode::<Activity>(&encoded).unwrap(),
+            expected
+        );
     }
 
     // Test: Write a distinct value to every register of each u64-only VP state

@@ -846,6 +846,8 @@ pub enum Error {
     TopologyCpuid(#[source] virt::x86::topology::UnknownVendor),
     #[error("{0} is not supported on this architecture")]
     UnsupportedParameter(&'static str),
+    #[error("restoring a latched INIT or SIPI is not supported")]
+    LatchedInitSipi,
     #[error("WHP does not support nested virtualization on this host")]
     NestedVirtUnsupported,
     #[error("nested_virt requires the in-hypervisor APIC")]

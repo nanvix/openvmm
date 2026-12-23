@@ -192,6 +192,7 @@ impl WhpProcessor<'_> {
                     interrupt_shadow: activity.interrupt_shadow,
                     pending_event: activity.pending_event,
                     pending_interruption: activity.pending_interruption,
+                    latched: Default::default(),
                 }
             }
             LocalApicKind::Offloaded => {
@@ -208,6 +209,9 @@ impl WhpProcessor<'_> {
     }
 
     pub(crate) fn restore_activity(&mut self, vtl: Vtl, value: &vp::Activity) -> Result<(), Error> {
+        if value.latched != Default::default() {
+            return Err(Error::LatchedInitSipi);
+        }
         match self.vp.partition.vtlp(vtl).lapic {
             LocalApicKind::Emulated(_) => {
                 let lapic = self.state.vtls[vtl].lapic.as_mut().unwrap();
@@ -240,6 +244,7 @@ impl WhpProcessor<'_> {
                     interrupt_shadow: value.interrupt_shadow,
                     pending_event: value.pending_event,
                     pending_interruption: value.pending_interruption,
+                    latched: Default::default(),
                 };
 
                 self.vp.set_register_state(vtl, &value)?;

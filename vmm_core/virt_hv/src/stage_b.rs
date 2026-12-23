@@ -2,8 +2,9 @@
 // Licensed under the MIT License.
 
 //! Stage B's VP state, which hv keeps: the APIC, in hv's APIC state type and `ApicBase`, and the
-//! activity, in the TLFS internal activity register and the APIC state's pending NMI (hv's
-//! `docs/abi.md`, "Stage B: hv's APIC for children"). The APIC state is the TLFS
+//! activity, in the TLFS internal activity register, the APIC state's pending NMI, and hv's own
+//! register for the INIT and the SIPI that wait for the VP (hv's `docs/abi.md`, "Stage B: hv's
+//! APIC for children"). The APIC state is the TLFS
 //! `HV_X64_INTERRUPT_CONTROLLER_STATE`, which `virt`'s APIC registers convert as the MSHV backend
 //! uses them, but for the errors that no ESR write has latched yet: OpenVMM's saved state has no
 //! room for them, and the conversion fills them from the ESR, which would latch again errors that
@@ -16,6 +17,7 @@ use crate::Error;
 use crate::vp::VpAccess;
 use hvdef::HV_PAGE_SIZE;
 use hvdef::HvX64InterruptControllerState;
+use libhv::hv_abi::register::LatchedInitSipi;
 use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::vp::InterruptControllerState;
 use virt::x86::vp;
@@ -68,13 +70,15 @@ impl VpAccess<'_> {
         Ok(convert!(state => HvX64InterruptControllerState).into())
     }
 
-    /// Sets hv's APIC registers for the VP, with the pending NMI in IRR bit 2.
+    /// Sets hv's APIC registers for the VP, with the pending NMI in IRR bit 2. That drops the INIT
+    /// and the SIPI that wait for the VP in hv, so they go back afterwards.
     fn set_hv_apic_registers(&self, registers: ApicRegisters) -> Result<(), Error> {
+        let latched = self.hv_latched()?;
         let mut state = HvX64InterruptControllerState::from(registers);
         state.apic_error_status = 0;
-        Ok(self
-            .vp
-            .set_apic_state(&convert!(state => InterruptControllerState))?)
+        self.vp
+            .set_apic_state(&convert!(state => InterruptControllerState))?;
+        self.set_hv_latched(latched)
     }
 
     /// Stage B: the VP's APIC, without the pending NMI, which its activity holds.
@@ -143,8 +147,11 @@ impl VpAccess<'_> {
         Ok(self.vp.set_registers(&[RegisterName::CR8], &cr8)?)
     }
 
-    /// Stage B: the VP's activity state, and whether it has an NMI pending.
-    pub(crate) fn hv_activity(&mut self) -> Result<(vp::MpState, bool), Error> {
+    /// Stage B: the VP's activity state, whether it has an NMI pending, and what waits for its next
+    /// dispatch.
+    pub(crate) fn hv_activity(
+        &mut self,
+    ) -> Result<(vp::MpState, bool, vp::LatchedInitSipi), Error> {
         let mut activity = [0];
         let names = [RegisterName::INTERNAL_ACTIVITY_STATE];
         self.vp.get_registers(&names, &mut activity)?;
@@ -155,7 +162,49 @@ impl VpAccess<'_> {
         } else {
             vp::MpState::Running
         };
-        Ok((mp_state, self.hv_apic_registers()?.hv_apic_nmi_pending()))
+        let nmi_pending = self.hv_apic_registers()?.hv_apic_nmi_pending();
+        Ok((mp_state, nmi_pending, self.hv_latched()?))
+    }
+
+    /// Stage B: the INIT and the SIPI that wait in hv for the VP's next dispatch, or none on an
+    /// older hv, which doesn't say.
+    fn hv_latched(&self) -> Result<vp::LatchedInitSipi, Error> {
+        let mut value = [0];
+        if self.partition.latched_init_sipi {
+            let names = [RegisterName::LATCHED_INIT_SIPI];
+            self.vp.get_registers(&names, &mut value)?;
+        }
+        let vector = (value[0] >> LatchedInitSipi::VECTOR_SHIFT) as u8;
+        Ok(vp::LatchedInitSipi {
+            init: value[0] & LatchedInitSipi::INIT != 0,
+            sipi: (value[0] & LatchedInitSipi::SIPI != 0).then_some(vector),
+        })
+    }
+
+    /// Stage B: has `latched` wait in hv for the VP's next dispatch, in place of what waits there.
+    /// Setting the VP's activity drops it in hv, so that comes first.
+    pub(crate) fn set_hv_latched(&self, latched: vp::LatchedInitSipi) -> Result<(), Error> {
+        self.check_latched(latched)?;
+        if !self.partition.latched_init_sipi {
+            return Ok(());
+        }
+        let mut value = 0;
+        if latched.init {
+            value |= LatchedInitSipi::INIT;
+        }
+        if let Some(vector) = latched.sipi {
+            value |= LatchedInitSipi::SIPI | u128::from(vector) << LatchedInitSipi::VECTOR_SHIFT;
+        }
+        let names = [RegisterName::LATCHED_INIT_SIPI];
+        Ok(self.vp.set_registers(&names, &[value])?)
+    }
+
+    /// Fails if `latched` has an INIT or a SIPI, and hv is an older one, which can't take them.
+    pub(crate) fn check_latched(&self, latched: vp::LatchedInitSipi) -> Result<(), Error> {
+        if latched != Default::default() && !self.partition.latched_init_sipi {
+            return Err(Error::NoLatchedInitSipi);
+        }
+        Ok(())
     }
 
     /// Stage B: makes an NMI pending for the VP, or not, in its APIC state.

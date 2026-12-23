@@ -317,6 +317,7 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
             interrupt_shadow: events.interrupt.shadow != 0,
             pending_event: event,
             pending_interruption: interruption,
+            latched: Default::default(),
         })
     }
 
@@ -328,6 +329,7 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
             interrupt_shadow,
             pending_event,
             pending_interruption,
+            latched,
         } = *value;
 
         // KVM can neither report nor withdraw an extint queued with
@@ -340,6 +342,12 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
         if let Some(vp::PendingEvent::ExtInt { .. }) = pending_event {
             return Err(KvmError::InvalidState(
                 "restoring a pending ExtINT is not supported",
+            ));
+        }
+        // Nor does KVM's own state have these: its save applies them first.
+        if latched != Default::default() {
+            return Err(KvmError::InvalidState(
+                "restoring a latched INIT or SIPI is not supported",
             ));
         }
 

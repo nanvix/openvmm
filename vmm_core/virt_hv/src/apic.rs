@@ -954,7 +954,7 @@ impl VpAccess<'_> {
         }
         let interrupt_state = page.registers.interrupt_state.0;
         let [low, _] = undelivered.unwrap_or_default();
-        let (mp_state, nmi_pending) = if self.partition.stage_b {
+        let (mp_state, nmi_pending, latched) = if self.partition.stage_b {
             self.hv_activity()?
         } else {
             let state = &*self.apic;
@@ -965,7 +965,9 @@ impl VpAccess<'_> {
             } else {
                 vp::MpState::Running
             };
-            (mp_state, state.nmi_pending || low & HeldEvents::NMI != 0)
+            let nmi_pending = state.nmi_pending || low & HeldEvents::NMI != 0;
+            // The save had the VP take an INIT or a SIPI first (`flush_async_requests`).
+            (mp_state, nmi_pending, Default::default())
         };
         Ok(vp::Activity {
             mp_state,
@@ -974,6 +976,7 @@ impl VpAccess<'_> {
             interrupt_shadow: interrupt_state & InterruptState::INTERRUPT_SHADOW != 0,
             pending_event: None,
             pending_interruption: None,
+            latched,
         })
     }
 
@@ -984,6 +987,7 @@ impl VpAccess<'_> {
         if value.pending_event.is_some() || value.pending_interruption.is_some() {
             return Err(Error::NotSupported);
         }
+        self.check_latched(value.latched)?;
         let (startup_suspend, halted) = match value.mp_state {
             vp::MpState::Running => (false, false),
             vp::MpState::WaitForSipi => (true, false),
@@ -1012,7 +1016,8 @@ impl VpAccess<'_> {
         let count = if self.partition.stage_b { 2 } else { 1 };
         self.vp.set_registers(&names[..count], &values[..count])?;
         if self.partition.stage_b {
-            return self.set_hv_nmi_pending(value.nmi_pending);
+            self.set_hv_nmi_pending(value.nmi_pending)?;
+            return self.set_hv_latched(value.latched);
         }
         let state = &mut *self.apic;
         (state.startup_suspend, state.halted) = (startup_suspend, halted);

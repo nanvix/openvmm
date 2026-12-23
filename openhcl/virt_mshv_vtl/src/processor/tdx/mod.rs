@@ -3973,6 +3973,7 @@ impl AccessVpState for UhVpStateAccess<'_, '_, TdxBacked> {
                 || interruptibility.blocked_by_movss(),
             pending_event: None,        // TODO TDX
             pending_interruption: None, // TODO TDX
+            latched: Default::default(),
         })
     }
 
@@ -3984,6 +3985,7 @@ impl AccessVpState for UhVpStateAccess<'_, '_, TdxBacked> {
             interrupt_shadow,
             pending_event: _,        // TODO TDX
             pending_interruption: _, // TODO TDX
+            latched: _,
         } = value;
         self.vp.backing.cvm.lapics[self.vtl].activity = mp_state;
         self.vp.backing.cvm.lapics[self.vtl].nmi_pending = nmi_pending;

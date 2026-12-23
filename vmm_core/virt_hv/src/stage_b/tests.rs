@@ -2,9 +2,12 @@
 // Licensed under the MIT License.
 
 use crate::tests::build_two_vps;
+use crate::tests::fake_hv_with;
 use crate::tests::fake_hv_with_stage_b;
 use hvdef::Vtl;
+use libhv::hv_abi::discovery::Features;
 use libhv::hv_abi::register::RegisterName;
+use libhv_fake::FakeHv;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 use virt::BindProcessor;
@@ -59,12 +62,12 @@ async fn holds_the_ap_until_its_sipi(driver: DefaultDriver) {
     }
 }
 
-// Test: In a stage B partition, set VP 0's CR8, and its activity as halted with an NMI pending.
-//       Then restore its APIC as it is at reset, with an error that the ESR latched, and save the
-//       APIC and the activity.
+// Test: In a stage B partition, set VP 0's CR8, and its activity as halted with an NMI pending, and
+//       an INIT and a SIPI waiting. Then restore its APIC as it is at reset, with an error that the
+//       ESR latched, and save the APIC and the activity.
 // Expected: hv takes `ApicBase`, and an APIC state whose errors since the last ESR write are zero,
-//       with IRR bit 2, the pending NMI, kept. CR8 stays. The saved APIC is the restored one,
-//       without the NMI, which the saved activity holds, as halted.
+//       with IRR bit 2, the pending NMI, kept. CR8 stays, and so do the INIT and the SIPI. The
+//       saved APIC is the restored one, without the NMI, which the saved activity holds, as halted.
 #[async_test]
 async fn saves_and_restores_hvs_apic_and_activity(driver: DefaultDriver) {
     let fake = fake_hv_with_stage_b();
@@ -79,6 +82,10 @@ async fn saves_and_restores_hvs_apic_and_activity(driver: DefaultDriver) {
     let mut activity = vp::Activity::at_reset(access.caps(), &vp_info);
     activity.mp_state = vp::MpState::Halted;
     activity.nmi_pending = true;
+    activity.latched = vp::LatchedInitSipi {
+        init: true,
+        sipi: Some(0x9a),
+    };
     access.set_activity(&activity).unwrap();
     let mut apic = vp::Apic::at_reset(access.caps(), &vp_info);
     apic.registers[x86defs::apic::ApicRegister::ESR.0 as usize] = 0x40;
@@ -97,6 +104,10 @@ async fn saves_and_restores_hvs_apic_and_activity(driver: DefaultDriver) {
     assert_eq!(
         fake.register(id, 0, RegisterName::INTERNAL_ACTIVITY_STATE.0),
         2
+    );
+    assert_eq!(
+        fake.register(id, 0, RegisterName::LATCHED_INIT_SIPI.0),
+        0x9a03
     );
 }
 
@@ -149,6 +160,77 @@ async fn restores_a_state_only_in_the_stage_that_saved_it(driver: DefaultDriver)
             }
         }
     }
+}
+
+// Test: In stage B, save VP 1's state in the encoding that a snapshot has, while an INIT and a
+//       SIPI, only one of them, or neither waits for it. Restore each state on an hv that has their
+//       register, and on an older one.
+// Expected: The state has what waited, and so does hv after the restore. The older hv takes only
+//       the state in which neither waited: the other restores fail before they set anything, so
+//       `rip` stays as it was.
+#[async_test]
+async fn saves_and_restores_an_init_and_a_sipi_that_wait(driver: DefaultDriver) {
+    const SAVED_RIP: u64 = 0x1234;
+    let register = RegisterName::LATCHED_INIT_SIPI;
+    for (init, sipi, value) in [
+        (false, None, 0),
+        (true, None, 1),
+        (false, Some(0), 2),
+        (true, Some(0x9a), 0x9a03),
+    ] {
+        let fake = fake_hv_with_stage_b();
+        let (_id, _partition, mut vps) = build_two_vps(&driver, &fake, false).await;
+        let mut processor = vps[1].bind().unwrap();
+        let mut access = processor.access_state(Vtl::Vtl0);
+        let mut registers = access.registers().unwrap();
+        registers.rip = SAVED_RIP;
+        access.set_registers(&registers).unwrap();
+        access.vp.set_registers(&[register], &[value]).unwrap();
+        let encoded = SavedStateBlob::new(access.save_all().unwrap());
+        let state = encoded.parse::<VpSavedState>().unwrap();
+        let latched = vp::LatchedInitSipi { init, sipi };
+        assert_eq!(state.activity().unwrap().latched, latched);
+
+        let hvs: [fn() -> FakeHv; 2] = [fake_hv_with_stage_b, || fake_hv_with(Features::APIC)];
+        for (new_hv, hv) in [true, false].into_iter().zip(hvs) {
+            let fake = hv();
+            let (id, _partition, mut vps) = build_two_vps(&driver, &fake, false).await;
+            let mut processor = vps[1].bind().unwrap();
+            let before = fake.register(id, 1, RegisterName::RIP.0);
+            assert_ne!(before, SAVED_RIP.into());
+            let result = processor.access_state(Vtl::Vtl0).restore_all(&state);
+            let rip = fake.register(id, 1, RegisterName::RIP.0);
+            if new_hv || value == 0 {
+                result.unwrap();
+                assert_eq!(rip, SAVED_RIP.into(), "{latched:?}, new_hv {new_hv}");
+                assert_eq!(fake.register(id, 1, register.0), value);
+            } else {
+                let error = result.unwrap_err();
+                let error = std::error::Error::source(&error).unwrap().to_string();
+                assert!(error.contains("too old to take it"), "{error}");
+                assert_eq!(rip, before, "{latched:?}");
+            }
+        }
+    }
+}
+
+// Test: In stage B, save VP 1's state on an older hv, and restore it on one that has the register
+//       for an INIT and a SIPI that wait.
+// Expected: The state says that none waits, since the older hv doesn't tell, and it restores.
+#[async_test]
+async fn restores_an_older_hvs_state(driver: DefaultDriver) {
+    let fake = fake_hv_with(Features::APIC);
+    let (_id, _partition, mut vps) = build_two_vps(&driver, &fake, false).await;
+    let mut processor = vps[1].bind().unwrap();
+    let state = processor.access_state(Vtl::Vtl0).save_all().unwrap();
+    let latched = state.activity().unwrap().latched;
+    assert_eq!(latched, vp::LatchedInitSipi::default());
+
+    let fake = fake_hv_with_stage_b();
+    let (_id, _partition, mut vps) = build_two_vps(&driver, &fake, false).await;
+    let mut processor = vps[1].bind().unwrap();
+    let mut access = processor.access_state(Vtl::Vtl0);
+    access.restore_all(&state).unwrap();
 }
 
 // Test: In a stage B partition, set VP 1's TSC deadline, and read it back.

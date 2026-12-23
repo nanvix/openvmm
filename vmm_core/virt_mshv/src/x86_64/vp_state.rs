@@ -205,6 +205,9 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn set_activity(&mut self, value: &vp::Activity) -> Result<(), Self::Error> {
+        if value.latched != Default::default() {
+            return Err(ErrorInner::NotSupported.into());
+        }
         self.set_register_state(value)?;
         // The NMI pending bit is not part of the register state; it must
         // be set via the APIC page.
