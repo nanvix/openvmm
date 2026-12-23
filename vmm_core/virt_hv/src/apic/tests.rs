@@ -54,7 +54,9 @@ use std::task::Wake;
 use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
+use virt::BindProcessor;
 use virt::Partition;
+use virt::Processor;
 use virt::VpHaltReason;
 use virt::VpIndex;
 use virt::X86Partition;
@@ -62,6 +64,8 @@ use virt::io::CpuIo;
 use virt::irqcon::MsiRequest;
 use virt::x86::MsrError;
 use virt::x86::vp;
+use virt::x86::vp::AccessVpState;
+use virt::x86::vp::VpSavedState;
 use vm_topology::processor::TopologyBuilder;
 use vm_topology::processor::x86::X2ApicState;
 use vmcore::line_interrupt::LineInterrupt;
@@ -660,6 +664,96 @@ async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
     let [_, cs, ..] = registers.segments;
     assert_eq!(cs, segment(0x10000, 0xffff, 0x1000, 0x9b));
     assert_eq!(registers.rip, 0);
+}
+
+/// Saves a VP's state as OpenVMM does, which has the VP take what others asked of it first.
+fn save(binder: &mut HvProcessorBinder) -> VpSavedState {
+    let mut processor = binder.bind().unwrap();
+    processor.flush_async_requests();
+    processor.access_state(Vtl::Vtl0).save_all().unwrap()
+}
+
+// Test: In stage A, start VP 1 with INIT and SIPI. Then send it an NMI, and have VP 0 send it an
+//       INIT, and then a SIPI for page 10h, and save VP 1 after each, twice after the NMI. VP 1
+//       never scans its APIC for them, as when the VM stops just before.
+// Expected: Each saved state has the effect of what was asked: the NMI pending, both times; VP 1
+//       waiting for a SIPI with INIT's CS, without the NMI, which the INIT drops; and VP 1 running
+//       at the SIPI's page, 1000:0000.
+#[async_test]
+async fn a_saved_state_has_what_the_vp_hasnt_scanned(driver: DefaultDriver) {
+    let (partition, mut binders) = vps(&driver, 2).await;
+    let [bsp, ap] = &mut binders[..] else {
+        panic!("two VPs expected");
+    };
+    let apic_id = ap.access().apic.vp_info.apic_id;
+    send_ipi(&mut bsp.access(), apic_id, init());
+    send_ipi(&mut bsp.access(), apic_id, sipi(0x9a));
+    assert!(matches!(
+        scan(&mut ap.access(), &Pic::default()),
+        Poll::Ready(Ok(()))
+    ));
+
+    let nmi = MsiRequest {
+        address: 0xfee0_0000 | u64::from(apic_id) << 12,
+        data: 0x400,
+    };
+    partition.request_msi(Vtl::Vtl0, nmi);
+    let mut states = vec![save(ap), save(ap)];
+    for ipi in [init(), sipi(0x10)] {
+        send_ipi(&mut bsp.access(), apic_id, ipi);
+        states.push(save(ap));
+    }
+    let saved = states.iter().map(|state| {
+        let activity = state.activity().unwrap();
+        let cs = state.registers().unwrap().cs.selector;
+        (activity.mp_state, activity.nmi_pending, cs)
+    });
+    let nmi_waits = (vp::MpState::Running, true, 0x9a00);
+    let expected = [
+        nmi_waits,
+        nmi_waits,
+        (vp::MpState::WaitForSipi, false, 0xf000),
+        (vp::MpState::Running, false, 0x1000),
+    ];
+    assert_eq!(saved.collect::<Vec<_>>(), expected);
+}
+
+// Test: In stage A, save a VP: VP 0 with LINT0 in ExtINT mode, then with that masked, then with it in
+//       fixed mode, and VP 1 in ExtINT mode. Restore each in another partition. As in a VM's
+//       restore, the PIC comes first, and pulses VP 0's LINT0, which is still masked then.
+// Expected: only VP 0 in ExtINT mode, unmasked, asks the PIC for its interrupt afterwards, and its
+//       scan injects it: the PIC's line goes to VP 0 only.
+#[async_test]
+async fn asks_a_restored_pic_for_its_interrupt(driver: DefaultDriver) {
+    let cases = [
+        (0, 0x700, true),
+        (0, 0x1_0700, false),
+        (0, 0x30, false),
+        (1, 0x700, false),
+    ];
+    for (vp, lint0, asks) in cases {
+        let (_partition, mut binders) = vps(&driver, 2).await;
+        let mut processor = binders[vp].access();
+        for (offset, value) in [(0xf0, 0x1ff_u32), (0x350, lint0)] {
+            processor.apic_write(&Pic::default(), 0xfee0_0000 + offset, &value.to_le_bytes());
+        }
+        drop(processor);
+        let state = save(&mut binders[vp]);
+
+        let (partition, mut binders) = vps(&driver, 2).await;
+        partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
+        let mut processor = binders[vp].access();
+        processor.restore_all(&state).unwrap();
+        let asked = processor.apic.extint_pending;
+        assert_eq!(asked, asks, "VP {vp}, LINT0 {lint0:#x}");
+        if asks {
+            processor.vp.run_page().registers.rflags = IF_ON;
+            let pic = Pic::with_vector(0x20);
+            assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
+            let injection = processor.vp.run_page().control.injection;
+            assert_eq!(injection, interrupt(0x20));
+        }
+    }
 }
 
 // Test: Read VP 0's spurious-interrupt register and APIC base MSR, switch the APIC to x2APIC mode

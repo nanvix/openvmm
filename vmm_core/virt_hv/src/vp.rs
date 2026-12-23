@@ -237,7 +237,12 @@ impl virt::Processor for HvProcessor<'_> {
         self.0.access().run_vp(stop, dev).await
     }
 
-    fn flush_async_requests(&mut self) {}
+    // A save calls this first. hv refuses INIT's state only where the backend has a bug, for which
+    // the scan before the next dispatch would stop the VP too.
+    fn flush_async_requests(&mut self) {
+        let flushed = self.0.access().flush_apic();
+        flushed.expect("hv takes INIT's state");
+    }
 
     fn access_state(&mut self, vtl: Vtl) -> VpAccess<'_> {
         assert_eq!(vtl, Vtl::Vtl0);
