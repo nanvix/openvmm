@@ -14,6 +14,7 @@ mod tests;
 
 use crate::Error;
 use crate::vp::VpAccess;
+use hvdef::HV_PAGE_SIZE;
 use hvdef::HvX64InterruptControllerState;
 use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::vp::InterruptControllerState;
@@ -96,6 +97,35 @@ impl VpAccess<'_> {
         let base = base[0] as u64;
         let flags = ApicBase::from(base);
         (flags.enable() && !flags.x2apic()).then_some(base & XAPIC_PAGE)
+    }
+
+    /// Stage B: the value of the register at `offset` in hv's xAPIC page for the VP, as hv's MOV
+    /// would read it, from hv's APIC state, which holds each register as the page reads it. The
+    /// state has no TPR: it's CR8, the run page's, so the TPR reads with its sub-class 0, as
+    /// OpenVMM's own APIC reads it, and the PPR follows from it and the ISR, as hv derives it.
+    /// The reserved offsets read 0, and so do the write-only EOI and the counts, which the state
+    /// holds as 0.
+    pub(crate) fn hv_xapic_register(&mut self, offset: u64) -> u32 {
+        let mut registers = self
+            .hv_apic_registers()
+            .expect("hv reads a stage B VP's APIC state");
+        registers.set_hv_apic_nmi_pending(false);
+        registers.tpr = (self.vp.run_page().registers.cr8 as u32) << 4;
+        let isrv = (0..8)
+            .rev()
+            .find(|&k| registers.isr[k] != 0)
+            .map_or(0, |k| k as u32 * 32 + 31 - registers.isr[k].leading_zeros());
+        registers.ppr = if registers.tpr & 0xf0 >= isrv & 0xf0 {
+            registers.tpr
+        } else {
+            isrv & 0xf0
+        };
+        let index = (offset & (HV_PAGE_SIZE - 1)) / 16;
+        registers
+            .as_array()
+            .get(index as usize)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Stage B: sets the VP's APIC, keeping its pending NMI. hv takes `ApicBase` first, whose mode
