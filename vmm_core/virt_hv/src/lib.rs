@@ -121,8 +121,8 @@ pub struct Hv {
     hv: libhv::Hv,
     /// The root's CPUID, which a child's starts from.
     cpuid: cpuid::CpuidFn,
-    /// What the root's Linux says of TSA, for a child's CPUID on AMD's processors.
-    tsa: cpuid::TsaFn,
+    /// What the root's Linux says of a vulnerability, for a child's CPUID on AMD's processors.
+    vulnerability: cpuid::VulnerabilityFn,
     /// Reads the root's TSC, which a child's HV#1 reference time follows.
     rdtsc: fn() -> u64,
     /// The shortest period of a child's periodic synthetic timers.
@@ -158,7 +158,7 @@ impl Hv {
         Self {
             hv,
             cpuid: cpuid::native,
-            tsa: cpuid::tsa,
+            vulnerability: cpuid::vulnerability,
             rdtsc: safe_intrinsics::rdtsc,
             periodic_timer_floor: DEFAULT_PERIODIC_TIMER_FLOOR,
             keep_stage_a: DEFAULT_KEEP_STAGE_A,
@@ -224,7 +224,7 @@ impl virt::Hypervisor for Hv {
         if vp_count > info.max_vps {
             return Err(Error::TooManyVps(vp_count, info.max_vps));
         }
-        let supported = cpuid::Supported::query(&self.hv, self.cpuid, self.tsa)?;
+        let supported = cpuid::Supported::query(&self.hv, self.cpuid, self.vulnerability)?;
         kick::init()?;
         let (partition, stage) = self.create_partition(&info)?;
         Ok(HvProtoPartition {

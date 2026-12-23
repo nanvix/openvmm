@@ -69,7 +69,8 @@ fn root_tsc() -> u64 {
 
 /// The root's CPUID in the tests: an Intel CPU whose highest leaves are 0Dh and 8000_0008h, with
 /// two caches, performance monitoring, VMX, x2APIC, the TSC-deadline timer, XSAVE with AVX, and
-/// 46-bit physical addresses, on hv, which shows the root the hypervisor bit and its own leaves.
+/// 46-bit physical addresses. It also has hv's own leaves, and the hypervisor bit: hv hides that
+/// from the root, but here, it lets the tests see that no child gets the root's.
 fn host(leaf: u32, subleaf: u32) -> [u32; 4] {
     let [genu, inei, ntel] = [*b"Genu", *b"ineI", *b"ntel"].map(u32::from_le_bytes);
     let features = VMX | X2APIC | TSC_DEADLINE | XSAVE | AVX | HYPERVISOR;
@@ -166,12 +167,12 @@ pub(crate) fn build_on(
     build_from(test_hv(fake), vmtime, topology, leaves, hv_config)
 }
 
-/// The backend on `fake`, for `host`'s root, whose time stands still, and whose Linux says nothing of
-/// TSA.
+/// The backend on `fake`, for `host`'s root, whose time stands still, and whose Linux says nothing
+/// of its vulnerabilities.
 pub(crate) fn test_hv(fake: &FakeHv) -> Hv {
     Hv {
         cpuid: host,
-        tsa: || None,
+        vulnerability: |_| None,
         rdtsc: root_tsc,
         ..Hv::from_libhv(libhv::Hv::with_device(fake.clone()))
     }
