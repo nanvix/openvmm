@@ -44,6 +44,16 @@ fn root<const SIGNATURE: u32, const HIGHEST: u32, const EAX: u32, const ECX: u32
     }
 }
 
+/// A root on family 17h's `MODEL`, a Zen 1 or a Zen 2, which doesn't have leaf 8000_0021h.
+fn family_17h<const MODEL: u32>(leaf: u32, subleaf: u32) -> [u32; 4] {
+    let [eax, ebx, ecx, edx] = root::<0x0080_0f00, 0x8000_0020, ALL, ALL>(leaf, subleaf);
+    let model = match leaf {
+        1 => (MODEL >> 4) << 16 | (MODEL & 0xf) << 4,
+        _ => 0,
+    };
+    [eax | model, ebx, ecx, edx]
+}
+
 /// A Zen 5 root, family 1Ah, model 02h, with the leaf 8000_0021h that AMD's processor reference
 /// (PPR) lists, less the bits that hv hides from the root.
 const ZEN_5: CpuidFn = root::<0x00b0_0f21, 0x8000_0028, 0x591d_dfcf, 0>;
@@ -126,11 +136,12 @@ fn with_leaf(mut table: Vec<CpuidEntry>, [eax, ecx]: [u32; 2]) -> Vec<CpuidEntry
 // Test: Build a child of a root on each of AMD's families. Zen 3 to Zen 6 have the leaf 8000_0021h
 //       that AMD's processor references list for family 19h, models 01h and 11h, and family 1Ah,
 //       models 02h and C0h, less the bits that hv hides from the root, before and after AMD's fixes
-//       for TSA and SRSO. The older ones don't have the leaf: take family 16h, model 30h, a model
-//       each of Zen 1 and Zen 2, and Zen 2's A0h, the last three on AMD's list of those whose IBPB
-//       drops the predicted types of branches, Zen 2's 90h, which isn't, one without IBPB, and one
-//       under an older KVM, which gives the leaf without a word on either attack. Then take a
-//       processor that neither attack affects, and roots that hide the leaf, on Zen 3 and Zen 5.
+//       for TSA and SRSO. The older ones don't have the leaf: take family 16h, and family 17h's
+//       models at the edges of AMD's list of those whose IBPB drops the predicted types of
+//       branches, with a Zen 1 (01h) and a Zen 2 (31h) on it, and a Zen 2 off it (90h). Also take
+//       a Zen 2 without IBPB, and one under an older KVM, which gives the leaf without a word on
+//       either attack. Then take a processor that neither attack affects, and roots that hide the
+//       leaf, on Zen 3 and Zen 5.
 // Expected: the child gets the facts that its root's CPUID reports. It also gets VERW_CLEAR and
 //       IBPB_BRTYPE on Zen 3 and Zen 4 where its root's Linux found the fixes, and what AMD's lists
 //       say on the older ones without the leaf. Everything else in its CPUID stays as without the
@@ -140,14 +151,10 @@ fn with_leaf(mut table: Vec<CpuidEntry>, [eax, ecx]: [u32; 2]) -> Vec<CpuidEntry
 #[async_test]
 async fn gives_a_child_the_facts_about_its_roots_processor(driver: DefaultDriver) {
     const FAMILY_16H: CpuidFn = root::<0x0073_0f01, 0x8000_001e, ALL, ALL>;
-    const ZEN_1: CpuidFn = root::<0x0080_0f12, 0x8000_001f, ALL, ALL>;
-    const ZEN_2: CpuidFn = root::<0x0083_0f10, 0x8000_0020, ALL, ALL>;
-    const ZEN_2_A0H: CpuidFn = root::<0x008a_0f00, 0x8000_0020, ALL, ALL>;
-    const ZEN_2_90H: CpuidFn = root::<0x0089_0f02, 0x8000_0020, ALL, ALL>;
     const ZEN_2_UNDER_KVM: CpuidFn = root::<0x0083_0f10, LEAF, 0x244, 0>;
     const ZEN_2_WITHOUT_IBPB: CpuidFn = |leaf, subleaf| match leaf {
         0x8000_0008 => amd_host(leaf, subleaf),
-        _ => ZEN_2(leaf, subleaf),
+        _ => family_17h::<0x31>(leaf, subleaf),
     };
     const ZEN_3: CpuidFn = root::<0x00a0_0f11, 0x8000_0023, 0x4d, 0>;
     const ZEN_4: CpuidFn = root::<0x00a1_0f11, 0x8000_0028, 0x0004_0fcf, 0>;
@@ -169,14 +176,23 @@ async fn gives_a_child_the_facts_about_its_roots_processor(driver: DefaultDriver
         (name == "spec_rstack_overflow").then(|| "Mitigation: safe RET, no microcode\n".into())
     };
 
+    // What a child gets on family 17h's models, on AMD's list and off it.
+    const LISTED: Option<[u32; 2]> = Some([0x1000_0000, 0x86]);
+    const UNLISTED: Option<[u32; 2]> = Some([0, 0x86]);
+
     type Case = (CpuidFn, VulnerabilityFn, Option<[u32; 2]>);
-    let cases: [Case; 19] = [
-        (FAMILY_16H, |_| None, Some([0, 0x86])),
-        (ZEN_1, NO_TSA, Some([0x1000_0000, 0x86])),
-        (ZEN_2, NO_TSA, Some([0x1000_0000, 0x86])),
-        (ZEN_2_A0H, NO_TSA, Some([0x1000_0000, 0x86])),
-        (ZEN_2_90H, NO_TSA, Some([0, 0x86])),
-        (ZEN_2_WITHOUT_IBPB, NO_TSA, Some([0, 0x86])),
+    let cases: [Case; 24] = [
+        (FAMILY_16H, |_| None, UNLISTED),
+        (family_17h::<0x01>, NO_TSA, LISTED),
+        (family_17h::<0x31>, NO_TSA, LISTED),
+        (family_17h::<0x7f>, NO_TSA, LISTED),
+        (family_17h::<0x80>, NO_TSA, UNLISTED),
+        (family_17h::<0x90>, NO_TSA, UNLISTED),
+        (family_17h::<0x9f>, NO_TSA, UNLISTED),
+        (family_17h::<0xa0>, NO_TSA, LISTED),
+        (family_17h::<0xaf>, NO_TSA, LISTED),
+        (family_17h::<0xb0>, NO_TSA, UNLISTED),
+        (ZEN_2_WITHOUT_IBPB, NO_TSA, UNLISTED),
         (ZEN_2_UNDER_KVM, NO_TSA, Some([0x44, 0])),
         (ZEN_3, NOT_FIXED, Some([0x44, 0])),
         (ZEN_3, SRSO_FIXED, Some([0x1000_0044, 0])),

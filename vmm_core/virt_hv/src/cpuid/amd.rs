@@ -129,7 +129,8 @@ fn ibpb_drops_types(srso: &str) -> bool {
 /// Before family 19h, IBPB_BRTYPE and TSA's three bits come from AMD's lists of models and
 /// families. Those processors don't have the leaf, so where the root has it, it's an outer
 /// hypervisor's, which may show an older processor than the real one, and which knows what holds
-/// there. A child then gets the facts that it reports.
+/// there. A child then gets the facts that it reports. Where such a hypervisor hides the leaf, the
+/// lists' answer is for the processor that it shows.
 pub(super) fn leaf(native: CpuidFn, vulnerability: VulnerabilityFn) -> Option<[u32; 4]> {
     let [_, ebx, ecx, edx] = native(CpuidFunction::VendorAndMaxFunction.0, 0);
     if Vendor::from_ebx_ecx_edx(ebx, ecx, edx) != Vendor::AMD {
