@@ -1659,10 +1659,7 @@ impl LocalApic {
 
         let shift = dcr_divider_shift(Dcr::from(self.timer_dcr));
 
-        // VM time goes backwards when the VM is reset or restored. The state may
-        // be read, for inspection, before this APIC is reset or restored too.
-        let elapsed = now.checked_sub(self.last_time).unwrap_or_default();
-        let raw_nanos = elapsed.as_nanos() as u64;
+        let raw_nanos = now.checked_sub(self.last_time).unwrap().as_nanos() as u64;
         let counts = (raw_nanos / NANOS_PER_TICK) >> shift;
 
         let lvt = Lvt::from(self.lvt_timer);
@@ -1824,7 +1821,13 @@ impl LocalApic {
 
         // Bring the timer's current count up to date, as a guest read of it
         // does. This may request the timer's interrupt.
-        self.eval_time(now);
+        //
+        // VM time goes backwards when the VM is reset or restored. The state may
+        // be read, for inspection, before this APIC is reset or restored too, so
+        // leave the count alone then.
+        if !now.is_before(self.last_time) {
+            self.eval_time(now);
+        }
 
         // Ensure any pending interrupt requests have been pulled into the local
         // state.
@@ -3182,13 +3185,13 @@ mod tests {
         assert_eq!(pending(&mut restored, &mut client), None);
     }
 
-    /// Starts `apic`'s timer on vector 0x40 at `client`'s time: 5 us, as 1000
-    /// counts of the 200 MHz timer.
+    /// Starts `apic`'s timer on vector 0x40 at `client`'s time: 8 us, as 100
+    /// counts of the 200 MHz timer divided by 16.
     fn start_timer(apic: &mut LocalApic, client: &mut TestClient, mode: u32) {
         for (reg, value) in [
-            (ApicRegister::TIMER_DCR, 0xb),
+            (ApicRegister::TIMER_DCR, 0x3),
             (ApicRegister::LVT_TIMER, 0x40 | mode),
-            (ApicRegister::TIMER_ICR, 1000),
+            (ApicRegister::TIMER_ICR, 100),
         ] {
             write_reg(apic, client, reg, value);
         }
@@ -3213,9 +3216,9 @@ mod tests {
         // Test: save an APIC 2 us after its timer started, in one-shot and in
         // periodic mode, restore it into a new APIC at that VM time, and scan
         // both.
-        // Expected: neither timer has expired by 4.9 us, both expire after 5 us,
-        // and only the periodic one goes on, for its next 5 us.
-        for (mode, next) in [(0, None), (LVT_PERIODIC, Some(1100))] {
+        // Expected: neither timer has expired by 7.9 us, both expire after 8 us,
+        // and only the periodic one goes on, for its next 8 us.
+        for (mode, next) in [(0, None), (LVT_PERIODIC, Some(1160))] {
             let set = LocalApicSet::builder().build();
             let mut client = TestClient {
                 now_100ns: 1000,
@@ -3224,16 +3227,16 @@ mod tests {
             let mut apic = add_enabled(&set, 0, 0, &mut client);
             start_timer(&mut apic, &mut client, mode);
             let saved = apic.save(VmTime::from_100ns(1020));
-            assert_eq!(saved.registers[ApicRegister::TIMER_CCR.0 as usize], 600);
+            assert_eq!(saved.registers[ApicRegister::TIMER_CCR.0 as usize], 75);
 
             let set = LocalApicSet::builder().build();
             let mut restored = set.add_apic(&vp(0, 0), false);
             restored.restore(&saved, VmTime::from_100ns(1020)).unwrap();
             for mut apic in [apic, restored] {
-                for now in [1020, 1049] {
-                    assert_eq!(scan_at(&driver, &mut apic, now).await, (None, Some(1050)));
+                for now in [1020, 1079] {
+                    assert_eq!(scan_at(&driver, &mut apic, now).await, (None, Some(1080)));
                 }
-                assert_eq!(scan_at(&driver, &mut apic, 1051).await, (Some(0x40), next));
+                assert_eq!(scan_at(&driver, &mut apic, 1081).await, (Some(0x40), next));
             }
         }
     }
@@ -3252,9 +3255,9 @@ mod tests {
         start_timer(&mut apic, &mut client, 0);
         let mut state = apic.save(client.now());
         for (mode, initial, count, expected) in [
-            (0, 1000, 0, (Some(0x40), None)),
-            (LVT_PERIODIC, 1000, 0, (None, Some(1050))),
-            (0, 1000, 2000, (None, Some(1050))),
+            (0, 100, 0, (Some(0x40), None)),
+            (LVT_PERIODIC, 100, 0, (None, Some(1080))),
+            (0, 100, 200, (None, Some(1080))),
             (0, 0, 0, (None, None)),
             (LVT_PERIODIC, 0, 5, (None, None)),
         ] {
@@ -3290,7 +3293,7 @@ mod tests {
         };
         let mut apic = add_enabled(&set, 0, 0, &mut client);
         start_timer(&mut apic, &mut client, 0);
-        for (now, count, irr) in [(0, 1000, 0), (1050, 0, 1)] {
+        for (now, count, irr) in [(0, 100, 0), (1080, 0, 1)] {
             let saved = apic.save(VmTime::from_100ns(now));
             assert_eq!(saved.registers[ApicRegister::TIMER_CCR.0 as usize], count);
             assert_eq!(saved.registers[ApicRegister::IRR0.0 as usize + 2], irr);
