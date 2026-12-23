@@ -998,12 +998,14 @@ async fn gives_hv_the_pics_extint_whatever_cr8_is(driver: DefaultDriver) {
 
 // Test: Leave hv each exception that it may hold for a halted VP, with CR8 at the class of the PIC's
 //       vector: a single step, as a HLT under RFLAGS.TF leaves it, and an exception that an exit's
-//       handler raised. Have the PIC raise its ExtINT, and scan. Then have hv deliver the exception
-//       and open the interrupt window, as the next exit shows, and scan again.
+//       handler raised. Have the PIC raise its ExtINT, and scan. Then have hv deliver the exception,
+//       but keep a breakpoint that DR7 doesn't enable, and open the interrupt window, as the next
+//       exit shows, and scan again.
 // Expected: with the interrupt as the pending interruption too, hv would lose the single step, and
 //       refuse to run the VP with the other exception. So the first scan leaves the interrupt in
 //       the PIC, asks hv for an interrupt window (class 0), and dispatches the VP, which the
-//       exception wakes. The second scan gives hv the interrupt.
+//       exception wakes. The second scan gives hv the interrupt, since the window says that hv
+//       won't deliver what's still pending.
 #[async_test]
 async fn the_pics_extint_waits_for_an_exception_that_hv_holds(driver: DefaultDriver) {
     let holds: [fn(&mut VpAccess<'_>); 2] = [
@@ -1036,8 +1038,9 @@ async fn the_pics_extint_waits_for_an_exception_that_hv_holds(driver: DefaultDri
         assert!(!pending_interruption(&mut processor).is_pending());
 
         let [_, exception, debug] = HV_EVENTS;
+        let breakpoint_0 = 1;
         (processor.vp)
-            .set_registers(&[exception, debug], &[0, 0])
+            .set_registers(&[exception, debug], &[0, breakpoint_0])
             .unwrap();
         let registers = &mut processor.vp.run_page().registers;
         (registers.rflags, registers.cr8) = (IF_ON, 3);
@@ -1061,18 +1064,20 @@ async fn leaves_an_ap_to_hv_in_stage_b(driver: DefaultDriver) {
 }
 
 // Test: In a stage B partition, have the PIC raise its interrupt through the BSP's LINT0, and scan
-//       with interrupts on; then open the interrupt window, as hv's window exit does, and scan
-//       again, then once more.
+//       with interrupts on and CR8 at the vector's class; then open the interrupt window, as hv's
+//       window exit does, and scan again, then once more.
 // Expected: the pulse reaches hv's LINT0 too. The first scan asks hv for the interrupt window at
 //       class 0, since only hv knows whether the VP's APIC accepts the PIC's interrupt, and injects
-//       nothing. The second injects the vector that the PIC gives, and asks for no window; the
-//       third asks for none either.
+//       nothing. The second injects the vector that the PIC gives in the run page, whose interrupt
+//       hv takes for the PIC's whatever CR8 is, and asks for no window; the third asks for none
+//       either.
 #[async_test]
 async fn injects_the_pics_interrupt_at_hvs_window_in_stage_b(driver: DefaultDriver) {
     let fake = fake_hv_with_stage_b();
     let (id, partition, mut binders) = build_two_vps(&driver, &fake, false).await;
     let mut processor = binders[0].access();
-    processor.vp.run_page().registers.rflags = IF_ON;
+    let registers = &mut processor.vp.run_page().registers;
+    (registers.rflags, registers.cr8) = (IF_ON, 2);
     let pic = Pic::with_vector(0x20);
 
     partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
