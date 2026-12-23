@@ -192,6 +192,7 @@ impl WhpProcessor<'_> {
                     interrupt_shadow: activity.interrupt_shadow,
                     pending_event: activity.pending_event,
                     pending_interruption: activity.pending_interruption,
+                    latched: Default::default(),
                 }
             }
             LocalApicKind::Offloaded => {
@@ -240,6 +241,7 @@ impl WhpProcessor<'_> {
                     interrupt_shadow: value.interrupt_shadow,
                     pending_event: value.pending_event,
                     pending_interruption: value.pending_interruption,
+                    latched: Default::default(),
                 };
 
                 self.vp.set_register_state(vtl, &value)?;

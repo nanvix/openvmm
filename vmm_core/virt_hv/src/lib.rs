@@ -113,6 +113,13 @@ pub enum Error {
          the VMM's: restore it with `--hypervisor hv:stage=b`, where hv offers stage B"
     )]
     SavedInStageB,
+    /// The state to restore has an INIT or a SIPI that waits for its VP, which an older hv doesn't
+    /// take.
+    #[error(
+        "the state was saved while an INIT or a SIPI waited for its VP, and this hv is too old to \
+         take it: restore it on a newer hv"
+    )]
+    NoLatchedInitSipi,
 }
 
 /// The hv backend: an open `/dev/hv`, through which the VMM creates and runs its child
@@ -430,6 +437,8 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             partition: self.partition,
             stage_b: self.stage_b,
             held_events: !self.stage_b && self.info.features.0 & Features::HELD_EVENTS.0 != 0,
+            latched_init_sipi: self.stage_b
+                && self.info.features.0 & Features::LATCHED_INIT_SIPI.0 != 0,
             apic_ids: topology.vps_arch().map(|vp| vp.apic_id).collect(),
             caps,
             vps: vps.iter().map(|_| Arc::new(HvVpInner::new())).collect(),
@@ -479,6 +488,9 @@ struct HvPartitionInner {
     /// hv gives the VMM the events that it holds for the VPs, in registers that only stage A has
     /// (`apic::HELD_EVENTS`). An older hv holds them too, but doesn't say what it holds.
     held_events: bool,
+    /// hv gives the VMM the INIT and the SIPI that wait for a VP, in a register that only stage B
+    /// has. An older hv holds them too, but doesn't say what it holds.
+    latched_init_sipi: bool,
     /// The VPs' APIC IDs, by VP index.
     #[inspect(skip)]
     apic_ids: Vec<u32>,

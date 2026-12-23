@@ -317,6 +317,7 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
             interrupt_shadow: events.interrupt.shadow != 0,
             pending_event: event,
             pending_interruption: interruption,
+            latched: Default::default(),
         })
     }
 
@@ -328,6 +329,7 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
             interrupt_shadow,
             pending_event,
             pending_interruption,
+            latched: _,
         } = *value;
 
         // KVM can neither report nor withdraw an extint queued with
