@@ -213,7 +213,8 @@ immediately with a clear error if any active device does not support it.
   found when it booted, and those differ. In the other stage, the restore
   fails before the guest runs, and the error names the option to pass,
   `--hypervisor hv:stage=a` or `--hypervisor hv:stage=b`. The snapshot stays
-  usable.
+  usable. A snapshot from before stage B was the default needs `hv:stage=a`,
+  unless its VM asked for stage B.
 - `--memory` and `--processors` must be specified on restore and match the
   snapshot manifest values. A future version may read these from the snapshot
   automatically.

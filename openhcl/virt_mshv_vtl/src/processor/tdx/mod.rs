@@ -4011,15 +4011,17 @@ impl AccessVpState for UhVpStateAccess<'_, '_, TdxBacked> {
 
     fn apic(&mut self) -> Result<vp::Apic, Self::Error> {
         self.vp.access_apic_without_offload(self.vtl, |vp| {
-            Ok(vp.backing.cvm.lapics[self.vtl].lapic.save())
+            let now = vp.vmtime.now();
+            Ok(vp.backing.cvm.lapics[self.vtl].lapic.save(now))
         })
     }
 
     fn set_apic(&mut self, value: &vp::Apic) -> Result<(), Self::Error> {
         self.vp.access_apic_without_offload(self.vtl, |vp| {
+            let now = vp.vmtime.now();
             vp.backing.cvm.lapics[self.vtl]
                 .lapic
-                .restore(value)
+                .restore(value, now)
                 .map_err(vp_state::Error::InvalidApicBase)?;
 
             Ok(())
