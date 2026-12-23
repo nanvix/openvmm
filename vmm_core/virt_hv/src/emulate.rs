@@ -19,8 +19,8 @@
 //! which it reads while the VP doesn't run, as a save does: the VP gets what hv's MOV would give
 //! it, but for the TPR's sub-class, which CR8 doesn't keep. It drops every other access, where no
 //! APIC and no device sees it: a write, which can have effects that only hv's APIC could apply,
-//! and a read of a register's other 12 bytes, which gives zeros. It warns of each, since a guest
-//! whose access is lost misbehaves later.
+//! and a read that goes past a register's 4 bytes, which gives zeros. It warns of each, since a
+//! guest whose access is lost misbehaves later.
 
 use crate::memory::MappingsView;
 use crate::vp::VpAccess;
@@ -417,8 +417,8 @@ impl<D: CpuIo> EmulatorSupport for Emulation<'_, '_, D> {
     fn lapic_read(&mut self, address: u64, data: &mut [u8]) {
         if self.processor.partition.stage_b {
             // hv's registers are 4 bytes at the start of 16: a read within them, such as an `AND`
-            // or a `TEST` whose source is a register, gets hv's value, but a read of the rest has
-            // no value to get, as on a processor, where it's undefined.
+            // or a `TEST` whose source is a register, gets hv's value, but a read that goes past
+            // them has no value to get, as on a processor, where it's undefined.
             let byte = (address & 0xf) as usize;
             if byte + data.len() <= 4 {
                 let value = self.processor.hv_xapic_register(address);

@@ -985,12 +985,14 @@ async fn drops_and_warns_of_the_xapic_page_accesses_that_reach_it_in_stage_b(
 //       and a pending NMI, which the state holds in IRR bit 2, with CR8 3. Run VP 0 in 32-bit
 //       protected mode through reads that hv leaves the VMM: `and ecx, [eax+0F0h]`, with ECX
 //       FFFF_FF0Fh, as UEFI's firmware reads the register; `and ecx, [eax]` at LINT1 and at IRR
-//       bits 31:0, with ECX all ones; and byte reads (`mov cl, [eax]`) of the TPR and the PPR,
-//       with ECX 0. Then the VP triple faults.
-// Expected: Each read gets hv's register, as hv's MOV would: the first `AND` keeps 10Fh of 1FFh,
-//       and the others 400h, and 0, since the pending NMI is no vector; the TPR is CR8's class,
-//       30h, and the PPR the in-service vector's class, 50h, which is higher. None warns or reaches
-//       a device.
+//       bits 31:0, with ECX all ones; byte reads (`mov cl, [eax]`) of the TPR, the PPR, and the
+//       SVR's byte 1, with ECX 0; and a 4-byte read at the SVR's byte 2 (`mov ecx, [eax]`), with
+//       ECX all ones. Then the VP triple faults.
+// Expected: Each read within a register's 4 bytes gets hv's register, as hv's MOV would: the
+//       first `AND` keeps 10Fh of 1FFh, and the others 400h, and 0, since the pending NMI is no
+//       vector; the TPR is CR8's class, 30h, the PPR the in-service vector's class, 50h, which is
+//       higher, and the SVR's byte 1 is 01h. None of them warns. The read that goes past the SVR's
+//       4 bytes gives zeros, with a warning. No read reaches a device.
 #[async_test]
 async fn answers_the_xapic_page_reads_from_hvs_apic_in_stage_b(driver: DefaultDriver) {
     let fake = fake_hv_with_stage_b();
@@ -1010,7 +1012,7 @@ async fn answers_the_xapic_page_reads_from_hvs_apic_in_stage_b(driver: DefaultDr
         access.vp.set_apic_state(&state).unwrap();
     }
     // Each read: the instruction, the address that it reads, EAX, ECX before, and ECX after.
-    let reads: [(&[u8], u64, u64, u64, u64); 5] = [
+    let reads: [(&[u8], u64, u64, u64, u64); 7] = [
         (
             &[0x23, 0x88, 0xf0, 0, 0, 0],
             0xfee0_00f0,
@@ -1022,6 +1024,8 @@ async fn answers_the_xapic_page_reads_from_hvs_apic_in_stage_b(driver: DefaultDr
         (&[0x23, 0x08], 0xfee0_0200, 0xfee0_0200, 0xffff_ffff, 0),
         (&[0x8a, 0x08], 0xfee0_0080, 0xfee0_0080, 0, 0x30),
         (&[0x8a, 0x08], 0xfee0_00a0, 0xfee0_00a0, 0, 0x50),
+        (&[0x8a, 0x08], 0xfee0_00f1, 0xfee0_00f1, 0, 0x01),
+        (&[0x8b, 0x08], 0xfee0_00f2, 0xfee0_00f2, 0xffff_ffff, 0),
     ];
     let mut rip = 0x1000;
     let mut expected = None;
@@ -1054,10 +1058,12 @@ async fn answers_the_xapic_page_reads_from_hvs_apic_in_stage_b(driver: DefaultDr
         run(binder, &dev).await
     };
     assert!(matches!(reason, VpHaltReason::TripleFault { .. }));
-    assert!(warnings.0.lock().is_empty());
+    let past = "vp=0 address=4276093170 len=4 direction=\"read\"";
+    assert_eq!(*warnings.0.lock(), [past]);
     assert!(dev.mmio.borrow().is_empty());
     assert!(dev.errors.borrow().is_empty());
 }
+
 // Test: Run VP 0 of a stage A partition, and VP 0 of a stage B partition whose hv's APIC is in
 //       x2APIC mode, in 32-bit protected mode, each writing a byte to FEE0_0080h, the TPR in the
 //       xAPIC page (`mov [ebx], al`), and then triple faulting.
