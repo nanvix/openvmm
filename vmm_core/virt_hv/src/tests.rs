@@ -166,10 +166,12 @@ pub(crate) fn build_on(
     build_from(test_hv(fake), vmtime, topology, leaves, hv_config)
 }
 
-/// The backend on `fake`, for `host`'s root, whose time stands still.
+/// The backend on `fake`, for `host`'s root, whose time stands still, and whose Linux says nothing of
+/// TSA.
 pub(crate) fn test_hv(fake: &FakeHv) -> Hv {
     Hv {
         cpuid: host,
+        tsa: || None,
         rdtsc: root_tsc,
         ..Hv::from_libhv(libhv::Hv::with_device(fake.clone()))
     }

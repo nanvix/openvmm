@@ -9,10 +9,15 @@
 //! leaves of the partition's configuration and the topology leaves go over it, though they can't
 //! change the vendor, which always stays the root's, and each VP's table has the VP's APIC ID. hv
 //! refuses a table that sets a feature that it doesn't support for children, so the
-//! configuration's leaves can take features away, not add them.
+//! configuration's leaves can take features away, not add them. On AMD's processors, a child also
+//! gets leaf 8000_0021h's facts about the processor (`amd`), which hv leaves to the VMM.
 
+mod amd;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use amd::TsaFn;
+pub(crate) use amd::tsa;
 
 use crate::Error;
 use libhv::hv_abi::policy::CpuidEntry;
@@ -33,7 +38,8 @@ use x86defs::cpuid::VersionAndFeaturesEcx;
 /// The highest standard leaf that a child gets: 1Fh, the V2 extended topology leaf, which the
 /// topology fills if the root has it.
 const MAX_LEAF: u32 = 0x1f;
-/// The highest extended leaf that a child gets: 8000_0008h, the address widths.
+/// The highest extended leaf that a child gets: 8000_0008h, the address widths. On AMD's
+/// processors, a child also gets leaf 8000_0021h (`amd::leaf`), and none of the leaves in between.
 const MAX_EXTENDED_LEAF: u32 = 0x8000_0008;
 /// Leaf 16h, the processor's frequencies, which `CpuidFunction` doesn't name.
 const FREQUENCIES: u32 = 0x16;
@@ -62,14 +68,15 @@ pub(crate) struct Supported {
     /// children, and leaf 0Dh's XSAVE layout as hv reports it.
     pub(crate) base: CpuidLeafSet,
     /// What hv reports at the same leaves: the features and address widths that it supports for
-    /// children, which bound the VMM's leaves too.
+    /// children, which bound the VMM's leaves too. AMD's leaf 8000_0021h, which hv leaves to the
+    /// VMM, is bounded by the facts that a child gets there.
     hv: CpuidLeafSet,
 }
 
 impl Supported {
     /// Asks hv what it supports for children at the leaves that a child gets, given the root's
-    /// CPUID, `native`.
-    pub(crate) fn query(hv: &libhv::Hv, native: CpuidFn) -> Result<Self, Error> {
+    /// CPUID, `native`, and what the root's Linux says of TSA, `tsa`.
+    pub(crate) fn query(hv: &libhv::Hv, native: CpuidFn, tsa: TsaFn) -> Result<Self, Error> {
         let root = |leaf, subleaf| root_cpuid(native, leaf, subleaf);
         let keys = keys(&root);
         let queries = keys.iter().map(|&(leaf, subleaf)| CpuidQuery {
@@ -102,9 +109,20 @@ impl Supported {
             restrict(function, subleaf, &mut result, supported);
             Some(cpuid_leaf(key, result))
         });
+        let mut base: Vec<_> = base.collect();
+        let mut bounds = reported.into_leaves();
+        if let Some(facts) = amd::leaf(native, tsa) {
+            // The leaves between 8000_0008h and this one get no entry, so a child reads them as it
+            // would without it: as zeros, but for what the topology fills in at leaf 8000_001Eh.
+            let highest = [amd::LEAF, 0, 0, 0];
+            let highest = CpuidLeaf::new(CpuidFunction::ExtendedMaxFunction.0, highest);
+            let facts = CpuidLeaf::new(amd::LEAF, facts);
+            base.extend([highest.masked([!0, 0, 0, 0]), facts]);
+            bounds.push(facts);
+        }
         Ok(Self {
-            base: CpuidLeafSet::new(base.collect()),
-            hv: reported,
+            base: CpuidLeafSet::new(base),
+            hv: CpuidLeafSet::new(bounds),
         })
     }
 }
@@ -251,7 +269,8 @@ pub(crate) fn answer(policy: &CpuidLeafSet, leaf: u32, subleaf: u32) -> [u32; 4]
 
 /// Clears from `result`, of leaf `leaf` and subleaf `subleaf`, what hv doesn't support for
 /// children, given what it reports as `supported`: the features that hv-abi's `feature_bits` and
-/// `XSAVE_COMPONENTS` name, and leaf 8000_0008h's address widths beyond hv's.
+/// `XSAVE_COMPONENTS` name, and leaf 8000_0008h's address widths beyond hv's. For AMD's leaf
+/// 8000_0021h, `supported` is the facts that a child gets, and everything else goes.
 fn restrict(leaf: u32, subleaf: u32, result: &mut [u32; 4], supported: [u32; 4]) {
     if HYPERVISOR_LEAVES.contains(&leaf) {
         return;
@@ -276,6 +295,11 @@ fn restrict(leaf: u32, subleaf: u32, result: &mut [u32; 4], supported: [u32; 4])
             let narrowed =
                 [0, 8].map(|shift| width(result[0], shift).min(width(supported[0], shift)));
             result[0] = result[0] & !0xffff | narrowed[0] | narrowed[1] << 8;
+        }
+        CpuidFunction::ExtendedFeatures2 => {
+            for (value, supported) in result.iter_mut().zip(supported) {
+                *value &= supported;
+            }
         }
         _ => {}
     }
