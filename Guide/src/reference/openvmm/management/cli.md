@@ -114,7 +114,7 @@ describes the source definitions.
       start in x2APIC mode (`--x2apic on`; nanvix/hv#2883);
     * auto-EOI for a synthetic interrupt, which the Hyper-V enlightenments tell
       guests not to use;
-    * MSIs whose delivery mode isn't fixed, lowest priority, or NMI.
+    * MSIs that deliver an INIT, a SIPI, or an ExtINT.
 
     A snapshot restores only in the stage that saved it.
 

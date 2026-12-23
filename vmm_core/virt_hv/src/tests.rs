@@ -528,9 +528,15 @@ fn falls_back_to_stage_a_where_hvdrv_refuses_stage_b() {
 //       as it is by default.
 // Expected: the backend says which stage each partition got, and why it's stage A where it is:
 //       stage B, by default too; stage A, which the backend keeps; and stage A, since hv doesn't
-//       offer stage B. Only a stage B partition takes hv's destination-based call.
+//       offer stage B. Only a stage B partition takes hv's destination-based call. The first two
+//       have the words that nanvix/hv's scenarios match in the log.
 #[test]
 fn says_which_stage_it_chose() {
+    assert!(Stage::B.to_string().starts_with("stage B"));
+    assert_eq!(
+        Stage::Kept.to_string(),
+        "stage A, the VMM's APICs, which the backend keeps"
+    );
     let cases = [
         (fake_hv_with_stage_b(), None, Stage::B),
         (fake_hv_with_stage_b(), Some(false), Stage::B),
