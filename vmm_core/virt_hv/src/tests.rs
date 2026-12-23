@@ -14,6 +14,7 @@ use libhv::hv_abi::event::InterruptControl;
 use libhv::hv_abi::event::InterruptType;
 use libhv::hv_abi::hypercall::Status;
 use libhv::hv_abi::policy::CpuidEntry;
+use libhv::hv_abi::policy::CpuidResult;
 use libhv::hv_abi::register::RegisterName;
 use libhv_fake::FakeHv;
 use libhv_fake::VirtualInterruptCall;
@@ -359,6 +360,84 @@ async fn hides_x2apic_without_it_in_the_topology(driver: DefaultDriver) {
     assert_eq!(leaf.result.ecx & features, 0);
     let caps = virt::Partition::caps(&partition);
     assert!(!caps.x2apic && !caps.tsc_deadline);
+}
+
+/// The root's CPUID in the tests of leaf 15h: [`host`]'s, but with leaves 15h and 16h, for a TSC
+/// that counts at 2,995.2 MHz, 156/2 times a crystal of 38.4 MHz. Leaf 15h gives that ratio where
+/// `RATIO` holds, and the crystal's rate where `CRYSTAL` does. A ratio alone is a processor's
+/// before the 11th generation, which Linux completes with leaf 16h's base frequency; a crystal
+/// alone is a leaf without a ratio, which guests ignore.
+fn crystal_host<const RATIO: bool, const CRYSTAL: bool>(leaf: u32, subleaf: u32) -> [u32; 4] {
+    match leaf {
+        0 => {
+            let [_, ebx, ecx, edx] = host(leaf, subleaf);
+            [0x16, ebx, ecx, edx]
+        }
+        0x15 => {
+            let [eax, ebx] = if RATIO { [2, 156] } else { [0, 0] };
+            [eax, ebx, if CRYSTAL { 38_400_000 } else { 0 }, 0]
+        }
+        0x16 => [2995, 3000, 100, 0],
+        _ => host(leaf, subleaf),
+    }
+}
+
+// Test: Build stage A partitions on roots whose leaf 15h gives a crystal of 38.4 MHz and the ratio,
+//       only the ratio, or only the crystal, and a stage B one on the first, on an hv whose TSC
+//       counts at the root's leaf's rate.
+// Expected: in stage A, the VP's leaf 15h gives a crystal that counts at the VMM's APIC timer's
+//       rate, with a ratio that keeps the TSC's; with only the ratio, zeros, so that the child
+//       measures both rates; with only the crystal, the root's, which guests ignore. In stage B,
+//       the leaf stays the root's: hv's timer has only TSC-deadline mode.
+#[async_test]
+async fn gives_a_stage_a_child_its_apics_crystal(driver: DefaultDriver) {
+    let tsc_hz = 2_995_200_000;
+    let apic_hz = virt_support_apic::LocalApicSet::builder()
+        .build()
+        .frequency();
+    let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+    let vmtime = keeper.builder().build(&driver).await.unwrap();
+    let topology = TopologyBuilder::new_x86().build(1).unwrap();
+    enum Leaf {
+        Apics,
+        Zeros,
+        Roots,
+    }
+    let roots: [(fn(u32, u32) -> [u32; 4], bool, Leaf); 4] = [
+        (crystal_host::<true, true>, true, Leaf::Apics),
+        (crystal_host::<true, false>, true, Leaf::Zeros),
+        (crystal_host::<false, true>, true, Leaf::Roots),
+        (crystal_host::<true, true>, false, Leaf::Roots),
+    ];
+    for (root, keep_stage_a, expected) in roots {
+        let fake = fake_hv();
+        fake.set_info(libhv::uapi::Info {
+            version: libhv::uapi::VERSION,
+            features: Features::APIC.0,
+            max_vps: 256,
+            gpa_width: 48,
+            max_partitions: 256,
+            tsc_frequency: tsc_hz,
+            ..Default::default()
+        });
+        let mut hv = Hv {
+            cpuid: root,
+            ..test_hv(&fake)
+        };
+        hv.set_keep_stage_a(keep_stage_a);
+        let (_partition, _vps) = build_from(hv, &vmtime, &topology, &[], None).unwrap();
+
+        let entries = fake.cpuid(fake.partitions()[0], 0);
+        let CpuidResult { eax, ebx, ecx, edx } = entry(&entries, 0x15, 0).result;
+        match expected {
+            Leaf::Apics => {
+                assert_eq!(u64::from(ecx), apic_hz);
+                assert_eq!(u64::from(ecx) * u64::from(ebx), tsc_hz * u64::from(eax));
+            }
+            Leaf::Zeros => assert_eq!([eax, ebx, ecx, edx], [0; 4]),
+            Leaf::Roots => assert_eq!([eax, ebx, ecx, edx], root(0x15, 0)),
+        }
+    }
 }
 
 // Test: Ask for more VPs than hv allows a partition.

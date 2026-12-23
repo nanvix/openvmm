@@ -10,9 +10,12 @@
 //! change the vendor, which always stays the root's, and each VP's table has the VP's APIC ID. hv
 //! refuses a table that sets a feature that it doesn't support for children, so the
 //! configuration's leaves can take features away, not add them. On AMD's processors, a child also
-//! gets leaf 8000_0021h's facts about the processor (`amd`), which hv leaves to the VMM.
+//! gets leaf 8000_0021h's facts about the processor (`amd`), which hv leaves to the VMM. In stage
+//! A, a child's leaf 15h gives the VMM's APIC timer as the core crystal clock (`crystal`), or
+//! nothing where the root's gives the TSC's ratio to the crystal without the crystal's rate.
 
 mod amd;
+mod crystal;
 #[cfg(test)]
 mod tests;
 
@@ -224,6 +227,35 @@ pub(crate) fn policy(
         }
     }
     Ok(CpuidLeafSet::new(leaves))
+}
+
+/// `policy`, with a leaf 15h whose core crystal clock is a stage A child's APIC timer, which counts
+/// at `apic_hz`, for a TSC that counts at `tsc_hz` (`crystal::leaf`). Guests take the crystal's
+/// rate from leaf 15h's ECX, from leaf 16h, or from the processor's model, and Linux then takes it
+/// as the APIC timer's (`native_calibrate_tsc`), so the root's crystal would make the timer's
+/// interrupts come early or late. Only a leaf that gives the TSC's ratio to the crystal changes:
+/// guests ignore one that doesn't. Where it gives the ratio but not the crystal's rate, the child
+/// gets zeros, which guests ignore too: `tsc_hz` then comes from leaf 16h's base frequency, which
+/// isn't the TSC's rate on those processors, and Linux would trust it rather than refine it, while
+/// guests that take the crystal from the processor's model would get the root's.
+pub(crate) fn with_apic_crystal(policy: CpuidLeafSet, apic_hz: u64, tsc_hz: u64) -> CpuidLeafSet {
+    let mut leaves = policy.into_leaves();
+    for leaf in &mut leaves {
+        if leaf.function != CpuidFunction::CoreCrystalClockInformation.0 {
+            continue;
+        }
+        let mut result = [0; 4];
+        leaf.apply(&mut result);
+        if result[0] != 0 && result[1] != 0 {
+            leaf.result = if result[2] != 0 {
+                crystal::leaf(apic_hz, tsc_hz)
+            } else {
+                [0; 4]
+            };
+            leaf.mask = [!0; 4];
+        }
+    }
+    CpuidLeafSet::new(leaves)
 }
 
 /// `leaf` without a change to the vendor, leaf 00h's EBX, EDX, and ECX, which a child gets from
