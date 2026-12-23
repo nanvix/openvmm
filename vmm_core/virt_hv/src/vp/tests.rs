@@ -868,8 +868,17 @@ async fn raises_the_emulators_exceptions(driver: DefaultDriver) {
 
 /// A tracing subscriber that records each warning's fields, as `name=value` pairs, but for the
 /// message and the rate limiter's count.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl Warnings {
+    /// Turns the rate limiter off, for the whole process: it drops a warning while another test's
+    /// thread logs the same one.
+    fn new() -> Self {
+        tracelimit::disable_rate_limiting(true);
+        Self(Arc::default())
+    }
+}
 
 impl tracing::Subscriber for Warnings {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
@@ -960,7 +969,7 @@ async fn drops_and_warns_of_the_xapic_page_accesses_that_reach_it_in_stage_b(
         *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
     });
     let dev = Devices::default();
-    let warnings = Warnings::default();
+    let warnings = Warnings::new();
     let reason = {
         let _default = tracing::subscriber::set_default(warnings.clone());
         run(binder, &dev).await
@@ -1064,7 +1073,7 @@ async fn answers_the_xapic_page_reads_from_hvs_apic_in_stage_b(driver: DefaultDr
         *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
     });
     let dev = Devices::default();
-    let warnings = Warnings::default();
+    let warnings = Warnings::new();
     let reason = {
         let _default = tracing::subscriber::set_default(warnings.clone());
         run(binder, &dev).await
@@ -1106,7 +1115,7 @@ async fn sends_the_xapic_page_to_the_apic_that_owns_it(driver: DefaultDriver) {
             *run.message = zeros(MessageType::UNRECOVERABLE_EXCEPTION);
         });
         let dev = Devices::default();
-        let warnings = Warnings::default();
+        let warnings = Warnings::new();
         let reason = {
             let _default = tracing::subscriber::set_default(warnings.clone());
             run(binder, &dev).await
