@@ -4,6 +4,7 @@
 use crate::Error;
 use crate::HvPartition;
 use crate::HvProcessorBinder;
+use crate::apic::HELD_EVENTS;
 use crate::apic::HV_EVENTS;
 use crate::apic::PicPorts;
 use crate::apic::Pics;
@@ -15,6 +16,7 @@ use crate::tests::build;
 use crate::tests::build_on;
 use crate::tests::build_two_vps;
 use crate::tests::fake_hv;
+use crate::tests::fake_hv_with_held_events;
 use crate::tests::fake_hv_with_stage_b;
 use crate::vp::VpAccess;
 use chipset::pic::DualPic;
@@ -37,6 +39,7 @@ use libhv::hv_abi::register::PendingInterruption;
 use libhv::hv_abi::register::RegisterName;
 use libhv::hv_abi::register::SegmentRegister;
 use libhv::hv_abi::run_page::RegisterPage;
+use libhv_fake::FakeHv;
 use libhv_fake::message;
 use pal_async::DefaultDriver;
 use pal_async::DefaultPool;
@@ -95,9 +98,17 @@ fn interrupt(vector: u8) -> PendingInterruption {
 /// A partition with `count` VPs, whose guest has enabled VP 0's APIC, as it does through the
 /// spurious-interrupt register, and has interrupts on there.
 async fn vps(driver: &DefaultDriver, count: u32) -> (HvPartition, Vec<HvProcessorBinder>) {
-    let fake = fake_hv();
+    vps_on(driver, &fake_hv(), count).await
+}
+
+/// A partition as [`vps`] makes it, on `fake`.
+async fn vps_on(
+    driver: &DefaultDriver,
+    fake: &FakeHv,
+    count: u32,
+) -> (HvPartition, Vec<HvProcessorBinder>) {
     let topology = TopologyBuilder::new_x86().build(count).unwrap();
-    let (partition, mut binders) = build(driver, &fake, &topology, &[]).await.unwrap();
+    let (partition, mut binders) = build(driver, fake, &topology, &[]).await.unwrap();
     {
         let mut processor = binders[0].access();
         processor.apic_write(&Pic::default(), 0xfee0_00f0, &0x1ff_u32.to_le_bytes());
@@ -369,6 +380,193 @@ fn hlt_with(rflags: u64, cr8: u8) -> Message {
         rflags,
     };
     message(MessageType::X64_HALT, header)
+}
+
+/// A one-VP partition, as [`vps`] makes it, on an hv that gives the VMM the events that it holds.
+async fn one_vp_with_held_events(driver: &DefaultDriver) -> (HvPartition, HvProcessorBinder) {
+    let (partition, mut binders) = vps_on(driver, &fake_hv_with_held_events(), 1).await;
+    (partition, binders.remove(0))
+}
+
+/// Starts a dispatch as hv does, which takes the run page's event, and then holds `vectors`, the
+/// NMI as vector 2.
+fn hold(processor: &mut VpAccess<'_>, vectors: &[u8]) {
+    let mut events = [0; 2];
+    for &vector in vectors {
+        events[usize::from(vector) / 128] |= 1 << (vector % 128);
+    }
+    processor.vp.set_registers(&HELD_EVENTS, &events).unwrap();
+    processor.vp.run_page().control.injection = PendingInterruption::default();
+}
+
+/// Whether hv holds an event for the VP.
+fn holds(processor: &mut VpAccess<'_>) -> bool {
+    let mut events = [0; 2];
+    (processor.vp)
+        .get_registers(&HELD_EVENTS, &mut events)
+        .unwrap();
+    events != [0; 2]
+}
+
+// Test: Give hv an interrupt, and have it hold several events, or none. Then halt the VP, with
+//       interrupts on or off, NMIs blocked or not, and CR8 below the class of what hv holds or at
+//       it, and scan.
+// Expected: the VP doesn't halt while hv holds an event that its next entry delivers, an NMI that
+//       nothing blocks, or with interrupts on, an interrupt whose class is above CR8: the scan
+//       dispatches it. Otherwise it halts, and the scan waits.
+#[async_test]
+async fn a_halt_asks_hv_what_it_holds(driver: DefaultDriver) {
+    let masked = InterruptState(InterruptState::NMI_MASKED);
+    let open = InterruptState::default();
+    let cases: [(&[u8], u64, InterruptState, u8, bool); 9] = [
+        (&[], IF_ON, open, 0, true),
+        (&[0x30], IF_ON, open, 2, false),
+        (&[0x30], IF_ON, open, 3, true),
+        (&[0x30], IF_OFF, open, 0, true),
+        (&[0x30, 0x90], IF_ON, open, 8, false),
+        (&[0x30, 0x90], IF_ON, open, 9, true),
+        (&[0xff], IF_ON, open, 15, true),
+        (&[2], IF_OFF, open, 15, false),
+        (&[2], IF_OFF, masked, 15, true),
+    ];
+    for (vectors, rflags, blocking, cr8, waits) in cases {
+        let (partition, mut binder) = one_vp_with_held_events(&driver).await;
+        let mut processor = binder.access();
+        let dev = Pic::default();
+        processor.vp.run_page().registers.rflags = IF_ON;
+        partition.request_msi(Vtl::Vtl0, msi(0x30));
+        assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
+
+        hold(&mut processor, vectors);
+        let page = processor.vp.run_page();
+        (page.registers.rflags, page.registers.cr8) = (rflags, cr8.into());
+        page.registers.interrupt_state = blocking;
+        page.control.message = hlt_with(rflags, cr8);
+        assert!(processor.handle_exit(&dev).await.is_ok());
+        let waited = scan(&mut processor, &dev).is_pending();
+        assert_eq!(
+            waited, waits,
+            "{vectors:x?}, RFLAGS {rflags:#x}, {blocking:?}, CR8 {cr8}"
+        );
+    }
+}
+
+// Test: Post an interrupt to a VP with interrupts off, have hv hold it, and leave an NMI in the run
+//       page, as a cancelled dispatch does. Save the VP's activity and APIC, and restore both; then
+//       scan with interrupts on, twice.
+// Expected: the saved state has the NMI pending, and the interrupt requested rather than in
+//       service, while the running VP keeps it in service. The restore drops what hv held, and the
+//       scans inject the NMI, and then the interrupt.
+#[async_test]
+async fn saves_what_hv_holds_in_the_apic(driver: DefaultDriver) {
+    let (partition, mut binder) = one_vp_with_held_events(&driver).await;
+    let mut processor = binder.access();
+    let dev = Pic::default();
+    processor.vp.run_page().registers.rflags = IF_OFF;
+    partition.request_msi(Vtl::Vtl0, msi(0x30));
+    assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
+    hold(&mut processor, &[0x30]);
+    let nmi = PendingInterruption::new(PendingInterruption::NMI, 2);
+    processor.vp.run_page().control.injection = nmi;
+
+    let activity = processor.save_activity().unwrap();
+    let apic = processor.save_apic().unwrap();
+    assert!(activity.nmi_pending);
+    let bit = 1 << (0x30 % 32);
+    assert_eq!((apic.registers().isr[1], apic.registers().irr[1]), (0, bit));
+    assert_eq!(isr(&mut processor, 1), bit);
+
+    processor.restore_activity(&activity).unwrap();
+    processor.restore_apic(&apic).unwrap();
+    assert!(!holds(&mut processor));
+    processor.vp.run_page().registers.rflags = IF_ON;
+    for injection in [nmi, interrupt(0x30)] {
+        assert!(!processor.vp.run_page().control.injection.is_pending());
+        assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
+        let control = &mut processor.vp.run_page().control;
+        assert_eq!(control.injection, injection);
+        control.injection = PendingInterruption::default();
+    }
+}
+
+// Test: Have the PIC raise an ExtINT with vector 30h to a VP whose CR8 lets the vector in, and to
+//       one whose CR8 doesn't, which hv gets as the pending interruption; scan, and save the VP's
+//       activity. Then have hv hold the interrupt, as it does once an exception goes ahead of it,
+//       and save again. Do the same with the PIC's next one, 31h, which the VP takes while hv still
+//       holds 30h. Halt the VP with CR8 at 0, and scan. Last, give hv an MSI with vector 30h, as a
+//       guest that moved on to its APIC may have, and save the APIC.
+// Expected: each save of the activity fails, since the saved state has no place for the PIC's
+//       interrupt. The VP doesn't halt, since hv delivers the interrupt at its next entry. The last
+//       save has the MSI requested.
+#[async_test]
+async fn hv_holds_the_pics_interrupt(driver: DefaultDriver) {
+    for cr8 in [0, 3] {
+        let (partition, mut binder) = one_vp_with_held_events(&driver).await;
+        let mut processor = binder.access();
+        let dev = Pic::default();
+        processor.apic_write(&dev, 0xfee0_0350, &0x700_u32.to_le_bytes());
+        for vector in [0x30, 0x31] {
+            let registers = &mut processor.vp.run_page().registers;
+            (registers.rflags, registers.cr8) = (IF_ON, cr8);
+            partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
+            let pic = Pic::with_vector(vector);
+            assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
+            assert!(!processor.apic.extint_pending);
+            let saved = processor.save_activity();
+            assert!(matches!(saved, Err(Error::NotSupported)), "{saved:?}");
+
+            hold(&mut processor, &[0x30]);
+            let name = [RegisterName::PENDING_INTERRUPTION];
+            processor.vp.set_registers(&name, &[0]).unwrap();
+            let saved = processor.save_activity();
+            assert!(matches!(saved, Err(Error::NotSupported)), "{saved:?}");
+        }
+
+        let page = processor.vp.run_page();
+        page.registers.cr8 = 0;
+        page.control.message = hlt(0);
+        assert!(processor.handle_exit(&dev).await.is_ok());
+        assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
+
+        hold(&mut processor, &[]);
+        partition.request_msi(Vtl::Vtl0, msi(0x30));
+        assert!(matches!(scan(&mut processor, &dev), Poll::Ready(Ok(()))));
+        hold(&mut processor, &[0x30]);
+        let apic = processor.save_apic().unwrap();
+        assert_eq!(apic.registers().irr[1], 1 << (0x30 % 32));
+    }
+}
+
+// Test: Have the VP take an interrupt of the PIC's. Then halt it while hv holds nothing, or save
+//       and restore its activity. Give hv an MSI with the same vector, which the guest ends early,
+//       with an EOI for another interrupt, and save the APIC.
+// Expected: the vector is the PIC's no more, so the save has the MSI requested.
+#[async_test]
+async fn a_halt_and_a_restore_forget_the_pics_vectors(driver: DefaultDriver) {
+    for halts in [true, false] {
+        let (partition, mut binder) = one_vp_with_held_events(&driver).await;
+        let mut processor = binder.access();
+        let pic = Pic::with_vector(0x30);
+        processor.apic_write(&pic, 0xfee0_0350, &0x700_u32.to_le_bytes());
+        partition.pulse_lint(VpIndex::BSP, Vtl::Vtl0, 0);
+        assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
+        hold(&mut processor, &[]);
+        if halts {
+            processor.halt(IF_ON.into(), 0).unwrap();
+        } else {
+            let activity = processor.save_activity().unwrap();
+            processor.restore_activity(&activity).unwrap();
+        }
+
+        processor.vp.run_page().registers.rflags = IF_ON;
+        partition.request_msi(Vtl::Vtl0, msi(0x30));
+        assert!(matches!(scan(&mut processor, &pic), Poll::Ready(Ok(()))));
+        assert_eq!(processor.vp.run_page().control.injection, interrupt(0x30));
+        hold(&mut processor, &[0x30]);
+        processor.apic_write(&pic, 0xfee0_00b0, &0_u32.to_le_bytes());
+        let apic = processor.save_apic().unwrap();
+        assert_eq!(apic.registers().irr[1], 1 << (0x30 % 32));
+    }
 }
 
 // Test: Ask for each breakpoint with each of DR7's enable bits set on its own, and for a single step
@@ -723,6 +921,28 @@ async fn restarts_a_running_ap_with_init_and_sipi(driver: DefaultDriver) {
     let [_, cs, ..] = registers.segments;
     assert_eq!(cs, segment(0x10000, 0xffff, 0x1000, 0x9b));
     assert_eq!(registers.rip, 0);
+}
+
+// Test: Start VP 1 with INIT and SIPI, have hv hold an NMI and an interrupt for it, and have VP 0
+//       send it INIT; then scan VP 1.
+// Expected: INIT drops both events in hv, which would deliver them once VP 1 runs again.
+#[async_test]
+async fn init_drops_what_hv_holds(driver: DefaultDriver) {
+    let (_partition, mut binders) = vps_on(&driver, &fake_hv_with_held_events(), 2).await;
+    let [bsp, ap] = &mut binders[..] else {
+        panic!("two VPs expected");
+    };
+    let (mut bsp, mut ap) = (bsp.access(), ap.access());
+    let dev = Pic::default();
+    let apic_id = ap.apic.vp_info.apic_id;
+    send_ipi(&mut bsp, apic_id, init());
+    send_ipi(&mut bsp, apic_id, sipi(0x9a));
+    assert!(matches!(scan(&mut ap, &dev), Poll::Ready(Ok(()))));
+    hold(&mut ap, &[2, 0x90]);
+
+    send_ipi(&mut bsp, apic_id, init());
+    assert!(scan(&mut ap, &dev).is_pending());
+    assert!(!holds(&mut ap));
 }
 
 /// Saves a VP's state as OpenVMM does, which has the VP take what others asked of it first.
@@ -1150,22 +1370,30 @@ async fn gives_hv_the_pics_extint_whatever_cr8_is(driver: DefaultDriver) {
 }
 
 // Test: Leave hv each exception that it may hold for a halted VP, with CR8 at the class of the PIC's
-//       vector: a single step, as a HLT under RFLAGS.TF leaves it, and an exception that an exit's
-//       handler raised. Have the PIC raise its ExtINT, and scan. Then have hv deliver the exception,
-//       but keep a breakpoint that DR7 doesn't enable; halt the VP with interrupts off, and scan;
-//       and turn interrupts on, and scan again.
-// Expected: with the interrupt as the pending interruption too, hv would lose the single step, and
-//       refuse to run the VP with the other exception. So the first scan leaves the interrupt in
-//       the PIC, asks hv for an interrupt window (class 0), and dispatches the VP, which the
-//       exception wakes. hv delivers nothing for the breakpoint, so the second scan leaves the VP
-//       halted, and the third gives hv the interrupt.
+//       vector: a single step, as a HLT under RFLAGS.TF leaves it, a breakpoint that DR7 enables,
+//       and an exception that an exit's handler raised. Have the PIC raise its ExtINT, and scan.
+//       Then have hv deliver the exception, but keep a breakpoint that DR7 doesn't enable; halt the
+//       VP with interrupts off, and scan; and turn interrupts on, and scan again.
+// Expected: with the interrupt as the pending interruption too, hv would lose the single step or the
+//       enabled breakpoint, and refuse to run the VP with the raised exception. So the first scan
+//       leaves the interrupt in the PIC, asks hv for an interrupt window (class 0), and dispatches
+//       the VP, which the exception wakes. hv delivers nothing for the other breakpoint, so the
+//       second scan leaves the VP halted, and the third gives hv the interrupt.
 #[async_test]
 async fn the_pics_extint_waits_for_an_exception_that_hv_holds(driver: DefaultDriver) {
-    let holds: [fn(&mut VpAccess<'_>); 2] = [
+    let holds: [fn(&mut VpAccess<'_>); 3] = [
         |processor| {
             let name = [RegisterName::PENDING_DEBUG_EXCEPTION];
             let single_step = PendingDebugException::SINGLE_STEP.into();
             processor.vp.set_registers(&name, &[single_step]).unwrap();
+        },
+        |processor| {
+            // Breakpoint 3, with its global enable.
+            let names = [RegisterName::DR7, RegisterName::PENDING_DEBUG_EXCEPTION];
+            processor
+                .vp
+                .set_registers(&names, &[1 << 7, 1 << 3])
+                .unwrap();
         },
         |processor| processor.inject_exception(13, Some(0)).unwrap(),
     ];

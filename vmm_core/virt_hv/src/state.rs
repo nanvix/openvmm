@@ -161,7 +161,7 @@ impl vp::AccessVpState for VpAccess<'_> {
         if self.partition.stage_b {
             return self.hv_apic();
         }
-        Ok(self.save_apic())
+        self.save_apic()
     }
 
     fn set_apic(&mut self, value: &vp::Apic) -> Result<(), Error> {
