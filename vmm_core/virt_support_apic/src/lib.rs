@@ -1659,7 +1659,10 @@ impl LocalApic {
 
         let shift = dcr_divider_shift(Dcr::from(self.timer_dcr));
 
-        let raw_nanos = now.checked_sub(self.last_time).unwrap().as_nanos() as u64;
+        // VM time goes backwards when the VM is reset or restored. The state may
+        // be read, for inspection, before this APIC is reset or restored too.
+        let elapsed = now.checked_sub(self.last_time).unwrap_or_default();
+        let raw_nanos = elapsed.as_nanos() as u64;
         let counts = (raw_nanos / NANOS_PER_TICK) >> shift;
 
         let lvt = Lvt::from(self.lvt_timer);
@@ -1815,9 +1818,13 @@ impl LocalApic {
         mutable.logical_cluster_mode += slot.cluster_mode as usize;
     }
 
-    /// Returns the APIC register state.
-    pub fn save(&mut self) -> virt::x86::vp::Apic {
+    /// Returns the APIC register state as of `now`, the current VM time.
+    pub fn save(&mut self, now: VmTime) -> virt::x86::vp::Apic {
         assert!(!self.is_offloaded, "failed to disable offload before save");
+
+        // Bring the timer's current count up to date, as a guest read of it
+        // does. This may request the timer's interrupt.
+        self.eval_time(now);
 
         // Ensure any pending interrupt requests have been pulled into the local
         // state.
@@ -1856,7 +1863,7 @@ impl LocalApic {
             lvt_lint1: self.lvt_lint[1],
             lvt_error: self.lvt_error,
             timer_icr: self.timer_icr,
-            timer_ccr: 0,
+            timer_ccr: self.timer_ccr,
             reserved_3a: [0; 4],
             timer_dcr: self.timer_dcr,
             reserved_3f: 0,
@@ -1864,8 +1871,13 @@ impl LocalApic {
         virt::x86::vp::Apic::new(self.apic_base.into(), registers, self.auto_eoi)
     }
 
-    /// Restores the APIC register state.
-    pub fn restore(&mut self, state: &virt::x86::vp::Apic) -> Result<(), InvalidApicBase> {
+    /// Restores the APIC register state. The timer counts on from `now`, the
+    /// current VM time.
+    pub fn restore(
+        &mut self,
+        state: &virt::x86::vp::Apic,
+        now: VmTime,
+    ) -> Result<(), InvalidApicBase> {
         assert!(!self.is_offloaded);
 
         let virt::x86::vp::Apic {
@@ -1908,7 +1920,7 @@ impl LocalApic {
             lvt_lint1,
             lvt_error,
             timer_icr,
-            timer_ccr: _,
+            timer_ccr,
             reserved_3a: _,
             timer_dcr,
             reserved_3f: _,
@@ -1943,6 +1955,20 @@ impl LocalApic {
         self.lvt_error = self.effective_lvt(lvt_error);
         self.timer_icr = timer_icr;
         self.timer_dcr = timer_dcr;
+        // A count of zero with a nonzero initial count means that a one-shot
+        // timer expired, or that the state comes from a version that didn't
+        // save the count. As in KVM, a one-shot timer then expires right away,
+        // at worst once too often, so that no guest waits for it forever, and a
+        // periodic timer starts a new period.
+        self.timer_ccr = if timer_ccr != 0 {
+            timer_ccr.min(timer_icr)
+        } else if TimerMode(Lvt::from(self.lvt_timer).timer_mode()) == TimerMode::ONE_SHOT {
+            timer_icr.min(1)
+        } else {
+            timer_icr
+        };
+        self.last_time = now;
+        self.update_timeout(now);
         self.update_slot();
         self.needs_offload_reeval = true;
         Ok(())
@@ -3116,12 +3142,12 @@ mod tests {
         apic.acknowledge_interrupt(0x45);
         fixed_msi(&set, 0, 0x61, false);
         fixed_msi(&set, 0, 0x32, false);
-        let saved = apic.save();
+        let saved = apic.save(client.now());
 
         let set = LocalApicSet::builder().build();
         let mut restored = set.add_apic(&vp(0, 0), false);
-        restored.restore(&saved).unwrap();
-        assert_eq!(restored.save(), saved);
+        restored.restore(&saved, client.now()).unwrap();
+        assert_eq!(restored.save(client.now()), saved);
         assert_eq!(
             read_reg(&mut restored, &mut client, ApicRegister::LVT_LINT0),
             0x700
@@ -3139,7 +3165,7 @@ mod tests {
         disabled.apic_base = apic_base(false);
         let set = LocalApicSet::builder().build();
         let mut restored = set.add_apic(&vp(0, 0), false);
-        restored.restore(&disabled).unwrap();
+        restored.restore(&disabled, client.now()).unwrap();
         assert_eq!(restored.base_address(), None);
         restored
             .access(&mut client)
@@ -3154,6 +3180,121 @@ mod tests {
             LVT_MASKED
         );
         assert_eq!(pending(&mut restored, &mut client), None);
+    }
+
+    /// Starts `apic`'s timer on vector 0x40 at `client`'s time: 5 us, as 1000
+    /// counts of the 200 MHz timer.
+    fn start_timer(apic: &mut LocalApic, client: &mut TestClient, mode: u32) {
+        for (reg, value) in [
+            (ApicRegister::TIMER_DCR, 0xb),
+            (ApicRegister::LVT_TIMER, 0x40 | mode),
+            (ApicRegister::TIMER_ICR, 1000),
+        ] {
+            write_reg(apic, client, reg, value);
+        }
+    }
+
+    /// Scans `apic` at a VM time, and returns the interrupt that it reports and
+    /// the VM time at which it needs another scan.
+    async fn scan_at(
+        driver: &pal_async::DefaultDriver,
+        apic: &mut LocalApic,
+        now_100ns: u64,
+    ) -> (Option<u8>, Option<u64>) {
+        let keeper = vmcore::vmtime::VmTimeKeeper::new(driver, VmTime::from_100ns(now_100ns));
+        let source = keeper.builder().build(driver).await.unwrap();
+        let mut vmtime = source.access("apic");
+        let interrupt = apic.scan(&mut vmtime, true).interrupt;
+        (interrupt, vmtime.get_timeout().map(|time| time.as_100ns()))
+    }
+
+    #[pal_async::async_test]
+    async fn restored_timer_counts_on(driver: pal_async::DefaultDriver) {
+        // Test: save an APIC 2 us after its timer started, in one-shot and in
+        // periodic mode, restore it into a new APIC at that VM time, and scan
+        // both.
+        // Expected: neither timer has expired by 4.9 us, both expire after 5 us,
+        // and only the periodic one goes on, for its next 5 us.
+        for (mode, next) in [(0, None), (LVT_PERIODIC, Some(1100))] {
+            let set = LocalApicSet::builder().build();
+            let mut client = TestClient {
+                now_100ns: 1000,
+                ..Default::default()
+            };
+            let mut apic = add_enabled(&set, 0, 0, &mut client);
+            start_timer(&mut apic, &mut client, mode);
+            let saved = apic.save(VmTime::from_100ns(1020));
+            assert_eq!(saved.registers[ApicRegister::TIMER_CCR.0 as usize], 600);
+
+            let set = LocalApicSet::builder().build();
+            let mut restored = set.add_apic(&vp(0, 0), false);
+            restored.restore(&saved, VmTime::from_100ns(1020)).unwrap();
+            for mut apic in [apic, restored] {
+                for now in [1020, 1049] {
+                    assert_eq!(scan_at(&driver, &mut apic, now).await, (None, Some(1050)));
+                }
+                assert_eq!(scan_at(&driver, &mut apic, 1051).await, (Some(0x40), next));
+            }
+        }
+    }
+
+    #[pal_async::async_test]
+    async fn restored_timer_count_fits_the_initial_count(driver: pal_async::DefaultDriver) {
+        // Test: restore states whose timer count is zero, or above the initial
+        // count, and scan the APIC 0.1 us later.
+        // Expected: as in KVM, a one-shot timer at zero expires right away, a
+        // periodic one starts a new period, and a count above the initial count
+        // becomes the initial count. A timer whose initial count is zero stays
+        // off, whatever its count.
+        let set = LocalApicSet::builder().build();
+        let mut client = TestClient::default();
+        let mut apic = add_enabled(&set, 0, 0, &mut client);
+        start_timer(&mut apic, &mut client, 0);
+        let mut state = apic.save(client.now());
+        for (mode, initial, count, expected) in [
+            (0, 1000, 0, (Some(0x40), None)),
+            (LVT_PERIODIC, 1000, 0, (None, Some(1050))),
+            (0, 1000, 2000, (None, Some(1050))),
+            (0, 0, 0, (None, None)),
+            (LVT_PERIODIC, 0, 5, (None, None)),
+        ] {
+            for (reg, value) in [
+                (ApicRegister::LVT_TIMER, 0x40 | mode),
+                (ApicRegister::TIMER_ICR, initial),
+                (ApicRegister::TIMER_CCR, count),
+            ] {
+                state.registers[reg.0 as usize] = value;
+            }
+            let set = LocalApicSet::builder().build();
+            let mut restored = set.add_apic(&vp(0, 0), false);
+            restored.restore(&state, VmTime::from_100ns(1000)).unwrap();
+            assert_eq!(
+                scan_at(&driver, &mut restored, 1001).await,
+                expected,
+                "mode {mode:#x}, initial count {initial}, count {count}"
+            );
+        }
+    }
+
+    #[test]
+    fn save_evaluates_the_timer() {
+        // Test: save an APIC at a VM time before its one-shot timer started, as
+        // an inspection may while the VM is reset, and then once the timer is
+        // due, without a scan in between.
+        // Expected: the first save leaves the count alone. The second one holds
+        // the timer's interrupt, and a count of zero.
+        let set = LocalApicSet::builder().build();
+        let mut client = TestClient {
+            now_100ns: 1000,
+            ..Default::default()
+        };
+        let mut apic = add_enabled(&set, 0, 0, &mut client);
+        start_timer(&mut apic, &mut client, 0);
+        for (now, count, irr) in [(0, 1000, 0), (1050, 0, 1)] {
+            let saved = apic.save(VmTime::from_100ns(now));
+            assert_eq!(saved.registers[ApicRegister::TIMER_CCR.0 as usize], count);
+            assert_eq!(saved.registers[ApicRegister::IRR0.0 as usize + 2], irr);
+        }
     }
 
     #[test]
@@ -3722,10 +3863,10 @@ mod tests {
             assert_eq!(read_dfr(&mut apic, &mut client), mode.0);
         }
 
-        let mut state = apic.save();
+        let mut state = apic.save(client.now());
         state.registers[ApicRegister::DFR.0 as usize] = 0x5fff_ffff;
         let (_set, mut restored) = new_apic();
-        restored.restore(&state).unwrap();
+        restored.restore(&state, client.now()).unwrap();
         assert_eq!(read_dfr(&mut restored, &mut client), Dfr::FLAT_MODE.0);
     }
 }

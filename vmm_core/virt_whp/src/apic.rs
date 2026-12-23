@@ -272,7 +272,7 @@ impl WhpProcessor<'_> {
         let apic = match self.vp.partition.vtlp(vtl).lapic {
             LocalApicKind::Emulated(_) => {
                 let lapic = self.state.vtls[vtl].lapic.as_mut().unwrap();
-                lapic.apic.save()
+                lapic.apic.save(self.state.vmtime.now())
             }
             LocalApicKind::Offloaded => {
                 let mut apic = vp::ApicRegisters::from_page(
@@ -298,7 +298,10 @@ impl WhpProcessor<'_> {
         match self.vp.partition.vtlp(vtl).lapic {
             LocalApicKind::Emulated(_) => {
                 let lapic = self.state.vtls[vtl].lapic.as_mut().unwrap();
-                lapic.apic.restore(value).map_err(Error::InvalidApicBase)?;
+                lapic
+                    .apic
+                    .restore(value, self.state.vmtime.now())
+                    .map_err(Error::InvalidApicBase)?;
             }
             LocalApicKind::Offloaded => {
                 // Preserve NMI pending.
