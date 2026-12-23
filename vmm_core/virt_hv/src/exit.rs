@@ -180,12 +180,12 @@ impl VpAccess<'_> {
     /// `HLT`, which hv completed.
     async fn handle_halt(
         &mut self,
-        _dev: &impl CpuIo,
+        dev: &impl CpuIo,
         exit: &InterceptHeader,
     ) -> Result<(), VpHaltReason> {
         let cr8 = exit.instruction_length_and_cr8 >> 4;
-        (self.apic).halt(RFlags::from(exit.rflags).interrupt_enable(), cr8.into());
-        Ok(())
+        self.halt(RFlags::from(exit.rflags), cr8.into())
+            .map_err(|e| dev.fatal_error(e.into()))
     }
 
     /// The VP can take the kind of event whose window the run page requested.
