@@ -112,9 +112,10 @@ describes the source definitions.
       guests not to use;
     * MSIs that deliver an INIT, a SIPI, or an ExtINT.
 
-    On an older hv, one without `APIC_FREQUENCY` (nanvix/hv#2803), the timer of
-    hv's APICs has only TSC-deadline mode. There, a guest that uses the one-shot
-    or periodic mode gets no timer interrupts in stage B, and needs `stage=a`.
+    On an older hv or driver, one without `APIC_FREQUENCY` (nanvix/hv#2803), the
+    timer of hv's APICs has only TSC-deadline mode. There, a guest that uses the
+    one-shot or periodic mode gets no timer interrupts in stage B, and needs
+    `stage=a`.
 
     A snapshot restores only in the stage that saved it.
 

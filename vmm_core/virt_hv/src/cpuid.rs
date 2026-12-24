@@ -10,9 +10,10 @@
 //! change the vendor, which always stays the root's, and each VP's table has the VP's APIC ID. hv
 //! refuses a table that sets a feature that it doesn't support for children, so the
 //! configuration's leaves can take features away, not add them. On AMD's processors, a child also
-//! gets leaf 8000_0021h's facts about the processor (`amd`), which hv leaves to the VMM. In stage
-//! A, a child's leaf 15h gives the VMM's APIC timer as the core crystal clock (`crystal`), or
-//! nothing where the root's gives the TSC's ratio to the crystal without the crystal's rate.
+//! gets leaf 8000_0021h's facts about the processor (`amd`), which hv leaves to the VMM. Where the
+//! VMM chooses the rate of a child's APIC timer, in stage A and on an hv with `APIC_FREQUENCY`,
+//! leaf 15h gives that timer as the core crystal clock (`crystal`), or nothing where the root's
+//! gives the TSC's ratio to the crystal without the crystal's rate.
 
 mod amd;
 mod crystal;

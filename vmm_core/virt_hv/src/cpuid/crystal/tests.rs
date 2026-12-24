@@ -3,7 +3,7 @@
 
 use super::leaf;
 
-/// The VMM's APIC timer's rate, which a stage A child's crystal takes.
+/// The VMM's APIC timer's rate, which a child's crystal takes.
 const APIC_HZ: u64 = 200_000_000;
 
 /// The TSC's rate in kHz that Linux takes from leaf 15h `leaf` (`native_calibrate_tsc`), in its

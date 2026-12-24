@@ -86,9 +86,10 @@ impl vp::AccessVpState for VpAccess<'_> {
 
     // A state restores only in the stage that saved it: the guest keeps using the APIC timer's
     // modes that it found when it booted. Stage A's APIC lacks TSC-deadline mode, and hv's lacks
-    // the others where hv has no `APIC_FREQUENCY`. The TSC deadline tells which stage that was,
-    // since the CPUID policy reports TSC-deadline mode to every stage B child and to no stage A one
-    // (`cpuid::policy`).
+    // the others where hv has no `APIC_FREQUENCY`. Where it has it, hv's could run a stage A state's
+    // timer, but no test restores one there, so it's refused all the same. The TSC deadline tells
+    // which stage that was, since the CPUID policy reports TSC-deadline mode to every stage B child
+    // and to no stage A one (`cpuid::policy`).
     //
     // An INIT or a SIPI that waited for the VP needs an hv that takes it: without it, a CPU that
     // the guest was just starting could be missing after the restore.
