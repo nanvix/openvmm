@@ -107,8 +107,8 @@ impl VpAccess<'_> {
     /// would read it, from hv's APIC state, which holds each register as the page reads it. The
     /// state has no TPR: it's CR8, the run page's, so the TPR reads with its sub-class 0, as
     /// OpenVMM's own APIC reads it, and the PPR follows from it and the ISR, as hv derives it.
-    /// The reserved offsets read 0, and so do the write-only EOI and the counts, which the state
-    /// holds as 0.
+    /// The reserved offsets read 0, and so does the write-only EOI. The timer's current count reads
+    /// as what it has left when hv gives the state.
     pub(crate) fn hv_xapic_register(&mut self, offset: u64) -> u32 {
         let mut registers = self
             .hv_apic_registers()

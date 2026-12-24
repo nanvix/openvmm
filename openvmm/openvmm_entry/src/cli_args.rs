@@ -1083,8 +1083,7 @@ flags:
     ///   stage=<a|b>          - the guest's local APICs: `b`, the default, takes
     ///                          stage B, hv's own APICs, where hv offers them, and
     ///                          `a` keeps stage A, OpenVMM's. Try `a` if a guest
-    ///                          hangs: in stage B, one that uses its APIC timer in
-    ///                          one-shot or periodic mode gets no timer interrupts.
+    ///                          hangs.
     ///
     /// Examples:
     ///   --hypervisor whp

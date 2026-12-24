@@ -7,12 +7,14 @@ use crate::HvPartition;
 use crate::HvProcessorBinder;
 use crate::Stage;
 use guestmem::GuestMemory;
+use hvdef::HV_X64_MSR_APIC_FREQUENCY;
 use hvdef::Vtl;
 use libhv::VirtualInterrupt;
 use libhv::hv_abi::discovery::Features;
 use libhv::hv_abi::event::InterruptControl;
 use libhv::hv_abi::event::InterruptType;
 use libhv::hv_abi::hypercall::Status;
+use libhv::hv_abi::partition::Property;
 use libhv::hv_abi::policy::CpuidEntry;
 use libhv::hv_abi::policy::CpuidResult;
 use libhv::hv_abi::register::RegisterName;
@@ -382,19 +384,19 @@ fn crystal_host<const RATIO: bool, const CRYSTAL: bool>(leaf: u32, subleaf: u32)
     }
 }
 
-// Test: Build stage A partitions on roots whose leaf 15h gives a crystal of 38.4 MHz and the ratio,
-//       only the ratio, or only the crystal, and a stage B one on the first, on an hv whose TSC
-//       counts at the root's leaf's rate.
-// Expected: in stage A, the VP's leaf 15h gives a crystal that counts at the VMM's APIC timer's
-//       rate, with a ratio that keeps the TSC's; with only the ratio, zeros, so that the child
-//       measures both rates; with only the crystal, the root's, which guests ignore. In stage B,
-//       the leaf stays the root's: hv's timer has only TSC-deadline mode.
+// Test: Build stage A partitions with the HV#1 interface on roots whose leaf 15h gives a crystal of
+//       38.4 MHz and the ratio, only the ratio, or only the crystal, and stage B ones on the first,
+//       on an hv whose timer has all its modes, at the partition's `APIC_FREQUENCY`, and on one
+//       without the property. hv's TSC counts at the root's leaf's rate.
+// Expected: where the timer counts at a rate that the VMM chooses, in stage A and on the first hv,
+//       the VP's leaf 15h gives a crystal that counts at the rate that `HV_X64_MSR_APIC_FREQUENCY`
+//       reads, with a ratio that keeps the TSC's; with only the ratio, zeros, so that the child
+//       measures both rates; with only the crystal, the root's, which guests ignore. hv gets the
+//       same rate for its own timer, in stage B alone. On the second hv, whose timer has only
+//       TSC-deadline mode, the leaf stays the root's.
 #[async_test]
-async fn gives_a_stage_a_child_its_apics_crystal(driver: DefaultDriver) {
+async fn gives_a_child_one_rate_for_its_apic_timer(driver: DefaultDriver) {
     let tsc_hz = 2_995_200_000;
-    let apic_hz = virt_support_apic::LocalApicSet::builder()
-        .build()
-        .frequency();
     let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
     let vmtime = keeper.builder().build(&driver).await.unwrap();
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
@@ -403,17 +405,20 @@ async fn gives_a_stage_a_child_its_apics_crystal(driver: DefaultDriver) {
         Zeros,
         Roots,
     }
-    let roots: [(fn(u32, u32) -> [u32; 4], bool, Leaf); 4] = [
-        (crystal_host::<true, true>, true, Leaf::Apics),
-        (crystal_host::<true, false>, true, Leaf::Zeros),
-        (crystal_host::<false, true>, true, Leaf::Roots),
-        (crystal_host::<true, true>, false, Leaf::Roots),
+    let old = Features::APIC.0;
+    let new = old | Features::APIC_FREQUENCY.0;
+    let roots: [(fn(u32, u32) -> [u32; 4], bool, u32, Leaf); 5] = [
+        (crystal_host::<true, true>, true, new, Leaf::Apics),
+        (crystal_host::<true, false>, true, new, Leaf::Zeros),
+        (crystal_host::<false, true>, true, new, Leaf::Roots),
+        (crystal_host::<true, true>, false, new, Leaf::Apics),
+        (crystal_host::<true, true>, false, old, Leaf::Roots),
     ];
-    for (root, keep_stage_a, expected) in roots {
+    for (root, keep_stage_a, features, expected) in roots {
         let fake = fake_hv();
         fake.set_info(libhv::uapi::Info {
             version: libhv::uapi::VERSION,
-            features: Features::APIC.0,
+            features,
             max_vps: 256,
             gpa_width: 48,
             max_partitions: 256,
@@ -425,8 +430,21 @@ async fn gives_a_stage_a_child_its_apics_crystal(driver: DefaultDriver) {
             ..test_hv(&fake)
         };
         hv.set_keep_stage_a(keep_stage_a);
-        let (_partition, _vps) = build_from(hv, &vmtime, &topology, &[], None).unwrap();
+        let hv_config = HvConfig {
+            allow_device_assignment: false,
+            vtl2: None,
+        };
+        let (partition, mut vps) =
+            build_from(hv, &vmtime, &topology, &[], Some(hv_config)).unwrap();
 
+        let msr = HV_X64_MSR_APIC_FREQUENCY;
+        let Ok(apic_hz) = vps[0].access().read_msr(&Pic::default(), msr) else {
+            panic!("the guest can't read its APIC timer's rate");
+        };
+        if features == new {
+            let set = partition.inner.partition.property(Property::APIC_FREQUENCY);
+            assert_eq!(set.unwrap(), if keep_stage_a { 0 } else { apic_hz });
+        }
         let entries = fake.cpuid(fake.partitions()[0], 0);
         let CpuidResult { eax, ebx, ecx, edx } = entry(&entries, 0x15, 0).result;
         match expected {
@@ -462,7 +480,8 @@ async fn refuses_more_vps_than_hv_allows(driver: DefaultDriver) {
 /// and the SIPI that wait for a VP, which only stage B's do.
 pub(crate) fn fake_hv_with_stage_b() -> FakeHv {
     let registers = Features::HELD_EVENTS.0 | Features::LATCHED_INIT_SIPI.0;
-    fake_hv_with(Features(Features::APIC.0 | registers))
+    let apic = Features::APIC.0 | Features::APIC_FREQUENCY.0;
+    fake_hv_with(Features(apic | registers))
 }
 
 /// A fake hv as [`fake_hv`]'s that gives the VMM the events that it holds for a stage A VP.

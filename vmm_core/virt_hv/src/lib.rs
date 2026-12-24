@@ -174,8 +174,8 @@ impl Hv {
 
     /// Sets whether the partitions created from now on keep stage A, the VMM's APIC, even where hv
     /// offers stage B, its own APIC for children (hv's `docs/abi.md`, "Stage B"): for comparisons,
-    /// and for guests that need what hv's APIC lacks, such as its timer's one-shot and periodic
-    /// modes (nanvix/hv#2803). The default is [`DEFAULT_KEEP_STAGE_A`].
+    /// and for guests that need what hv's APIC lacks, such as auto-EOI. The default is
+    /// [`DEFAULT_KEEP_STAGE_A`].
     pub fn set_keep_stage_a(&mut self, keep: bool) {
         self.keep_stage_a = keep;
     }
@@ -378,10 +378,17 @@ impl virt::ProtoPartition for HvProtoPartition<'_> {
             .x2apic_capable(caps.x2apic)
             .hyperv_enlightenments(hv1)
             .build();
-        // In stage A, the timer counts at the APICs' rate, which leaf 15h gives as the crystal's.
-        // The capabilities don't read that leaf. Stage B's timer is hv's, which has only
-        // TSC-deadline mode for now, so its leaf stays the root's.
-        let cpuid = if self.stage_b {
+        // The guest takes the rate of its APIC's timer from the APICs' `HV_X64_MSR_APIC_FREQUENCY`
+        // or from leaf 15h, as the crystal's, so the timer counts at the APICs' rate in both
+        // stages. In stage B, it's hv's timer, which takes the rate before the first VP exists. An
+        // hv without `APIC_FREQUENCY` has only the timer's TSC-deadline mode, and the leaf stays
+        // the root's there. The capabilities don't read that leaf.
+        let hv_timer_counts = self.info.features.0 & Features::APIC_FREQUENCY.0 != 0;
+        if self.stage_b && hv_timer_counts {
+            self.partition
+                .set_property(Property::APIC_FREQUENCY, apics.frequency())?;
+        }
+        let cpuid = if self.stage_b && !hv_timer_counts {
             cpuid
         } else {
             cpuid::with_apic_crystal(cpuid, apics.frequency(), self.info.tsc_frequency)
