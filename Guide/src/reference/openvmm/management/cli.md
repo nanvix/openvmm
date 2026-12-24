@@ -102,13 +102,8 @@ describes the source definitions.
     Where hv doesn't offer stage B, or its driver refuses it, the guest keeps
     stage A; OpenVMM logs the stage that the partition runs in, and why.
 
-    **If a guest hangs, try `stage=a`.** In stage B, a guest that uses its APIC
-    timer in one-shot or periodic mode gets no timer interrupts, until hv's
-    APICs have those modes (nanvix/hv#2803). Their timer has only TSC-deadline
-    mode, which the guest's CPUID reports, and which Linux uses.
-
-    Stage A also serves guests that need one of these, which stage B doesn't
-    have. OpenVMM warns when a guest tries one:
+    **If a guest hangs, try `stage=a`.** It serves guests that need one of
+    these, which stage B doesn't have. OpenVMM warns when a guest tries one:
     * writes to the APIC's page other than aligned 4-byte `MOV`s, and reads
       from it that go past a register's 4 bytes. Other reads, such as the two
       that a UEFI guest's firmware makes in each boot, get the register's
@@ -116,6 +111,10 @@ describes the source definitions.
     * auto-EOI for a synthetic interrupt, which the Hyper-V enlightenments tell
       guests not to use;
     * MSIs that deliver an INIT, a SIPI, or an ExtINT.
+
+    On an older hv, one without `APIC_FREQUENCY` (nanvix/hv#2803), the timer of
+    hv's APICs has only TSC-deadline mode. There, a guest that uses the one-shot
+    or periodic mode gets no timer interrupts in stage B, and needs `stage=a`.
 
     A snapshot restores only in the stage that saved it.
 

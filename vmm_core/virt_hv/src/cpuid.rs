@@ -229,7 +229,7 @@ pub(crate) fn policy(
     Ok(CpuidLeafSet::new(leaves))
 }
 
-/// `policy`, with a leaf 15h whose core crystal clock is a stage A child's APIC timer, which counts
+/// `policy`, with a leaf 15h whose core crystal clock is the child's APIC timer, which counts
 /// at `apic_hz`, for a TSC that counts at `tsc_hz` (`crystal::leaf`). Guests take the crystal's
 /// rate from leaf 15h's ECX, from leaf 16h, or from the processor's model, and Linux then takes it
 /// as the APIC timer's (`native_calibrate_tsc`), so the root's crystal would make the timer's

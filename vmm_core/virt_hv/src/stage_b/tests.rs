@@ -19,6 +19,7 @@ use virt::x86::vp::AccessVpState;
 use virt::x86::vp::VpSavedState;
 use vm_topology::processor::TopologyBuilder;
 use vmcore::save_restore::SavedStateBlob;
+use x86defs::apic::ApicRegister;
 
 // Test: Build a two-VP stage B partition.
 // Expected: hv gets each VP's APIC ID from the topology, in setup.
@@ -63,11 +64,13 @@ async fn holds_the_ap_until_its_sipi(driver: DefaultDriver) {
 }
 
 // Test: In a stage B partition, set VP 0's CR8, and its activity as halted with an NMI pending, and
-//       an INIT and a SIPI waiting. Then restore its APIC as it is at reset, with an error that the
-//       ESR latched, and save the APIC and the activity.
+//       an INIT and a SIPI waiting. Then restore its APIC as it is at reset, but with an error that
+//       the ESR latched, and with its timer in periodic mode, 40 of 100 counts from its end, and
+//       save the APIC and the activity.
 // Expected: hv takes `ApicBase`, and an APIC state whose errors since the last ESR write are zero,
-//       with IRR bit 2, the pending NMI, kept. CR8 stays, and so do the INIT and the SIPI. The
-//       saved APIC is the restored one, without the NMI, which the saved activity holds, as halted.
+//       with IRR bit 2, the pending NMI, kept, and with the timer's counts. CR8 stays, and so do
+//       the INIT and the SIPI. The saved APIC is the restored one, without the NMI, which the saved
+//       activity holds, as halted.
 #[async_test]
 async fn saves_and_restores_hvs_apic_and_activity(driver: DefaultDriver) {
     let fake = fake_hv_with_stage_b();
@@ -88,7 +91,15 @@ async fn saves_and_restores_hvs_apic_and_activity(driver: DefaultDriver) {
     };
     access.set_activity(&activity).unwrap();
     let mut apic = vp::Apic::at_reset(access.caps(), &vp_info);
-    apic.registers[x86defs::apic::ApicRegister::ESR.0 as usize] = 0x40;
+    for (register, value) in [
+        (ApicRegister::ESR, 0x40),
+        (ApicRegister::LVT_TIMER, 0x2_0041),
+        (ApicRegister::TIMER_ICR, 100),
+        (ApicRegister::TIMER_CCR, 40),
+        (ApicRegister::TIMER_DCR, 0xb),
+    ] {
+        apic.registers[register.0 as usize] = value;
+    }
 
     access.set_apic(&apic).unwrap();
     assert_eq!(
@@ -98,6 +109,10 @@ async fn saves_and_restores_hvs_apic_and_activity(driver: DefaultDriver) {
     assert_eq!(fake.register(id, 0, RegisterName::CR8.0), 5);
     let state = access.vp.apic_state().unwrap();
     assert_eq!((state.apic_esr, state.apic_error_status), (0x40, 0));
+    assert_eq!(state.apic_lvt_timer, 0x2_0041);
+    assert_eq!(state.apic_initial_count, 100);
+    assert_eq!(state.apic_counter_value, 40);
+    assert_eq!(state.apic_divide_configuration, 0xb);
     assert_eq!(state.apic_irr[0], 1 << 2);
     assert_eq!(access.apic().unwrap(), apic);
     assert_eq!(access.activity().unwrap(), activity);
